@@ -66,6 +66,44 @@ PHP;
     }
 })->with([0, 23]);
 
+it('root artisan never writes through a log link the app user planted', function () {
+    // Storage belongs to the app user, who can replace laravel.log with a link to a file only root can write.
+    $root = sys_get_temp_dir().'/root-artisan-log-'.bin2hex(random_bytes(8));
+    $files = new Filesystem;
+    $files->makeDirectory($root.'/scripts', 0700, true);
+    $files->makeDirectory($root.'/storage/logs', 0700, true);
+    $victim = $root.'/victim';
+    file_put_contents($victim, 'original');
+    symlink($victim, $root.'/storage/logs/laravel.log');
+    file_put_contents($root.'/scripts/root-artisan', str_replace(['EUID != 0', 'php_bin="/usr/bin/php"'], ['EUID != '.posix_geteuid(), 'php_bin='.escapeshellarg(PHP_BINARY)], file_get_contents(base_path('scripts/root-artisan'))));
+    $artisan = <<<'PHP'
+<?php
+require %s;
+$app = new Illuminate\Foundation\Application(getcwd());
+$app->instance('config', new Illuminate\Config\Repository(['logging' => require %s]));
+(new Illuminate\Log\LogManager($app))->warning('written by root');
+echo json_encode(['storage' => $app->storagePath(), 'logs' => is_dir($app->storagePath('logs'))]);
+PHP;
+    file_put_contents($root.'/artisan', sprintf($artisan, var_export(base_path('vendor/autoload.php'), true), var_export(config_path('logging.php'), true)));
+
+    try {
+        (new Process([PHP_BINARY, 'artisan'], $root, ['LOG_CHANNEL' => 'single']))->mustRun();
+        expect(file_get_contents($victim))->toContain('written by root'); // Positive control: plain artisan follows the link.
+        file_put_contents($victim, 'original');
+
+        $wrapped = new Process(['bash', '-p', $root.'/scripts/root-artisan'], sys_get_temp_dir(), ['LOG_CHANNEL' => 'single']);
+        $wrapped->mustRun();
+        $result = json_decode($wrapped->getOutput(), true, flags: JSON_THROW_ON_ERROR); // Nothing but the command's own output.
+        expect(file_get_contents($victim))->toBe('original')
+            ->and($wrapped->getErrorOutput())->toContain('written by root')
+            ->and($result['storage'])->not->toStartWith(realpath($root))
+            ->and($result['logs'])->toBeTrue() // Laravel's emergency logger needs the directory.
+            ->and(is_dir($result['storage']))->toBeFalse();
+    } finally {
+        $files->deleteDirectory($root);
+    }
+});
+
 it('root artisan refuses an unprivileged caller', function () {
     $process = new Process(['bash', base_path('scripts/root-artisan'), 'list'], sys_get_temp_dir());
     $process->run();

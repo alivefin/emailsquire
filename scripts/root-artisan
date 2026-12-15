@@ -20,6 +20,10 @@ cache_dir="$(mktemp -d /tmp/emailsquire-root-artisan.XXXXXXXXXX)"
 trap 'rm -rf -- "$cache_dir"' EXIT
 chmod 0700 "$cache_dir"
 mkdir -m 0700 "$cache_dir/views"
+# The release's storage belongs to the service account, which can replace logs/laravel.log with a link to a
+# file only root can write. Root uses storage of its own and logs to stderr; logs/ must exist for Laravel's
+# emergency logger.
+mkdir -p -m 0700 "$cache_dir/storage/logs"
 
 # The command-scoped administrator credentials of docs/install.md step 5 are the only caller values kept.
 passthrough=()
@@ -42,5 +46,7 @@ cd -- "$release_dir"
     APP_ROUTES_CACHE="$cache_dir/routes-v7.php" \
     APP_EVENTS_CACHE="$cache_dir/events.php" \
     VIEW_COMPILED_PATH="$cache_dir/views" \
+    LARAVEL_STORAGE_PATH="$cache_dir/storage" \
+    LOG_CHANNEL=stderr \
     ${passthrough[@]+"${passthrough[@]}"} \
     "$php_bin" artisan "$@")

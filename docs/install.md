@@ -134,7 +134,6 @@ Before you start, point a DNS name for the console (here `admin.example.org`) at
    sed -i "s/CHANGE-ME/$DB_PASS/g" /root/emailsquire-grants.sql
    less /root/emailsquire-grants.sql
    mariadb < /root/emailsquire-grants.sql && rm /root/emailsquire-grants.sql
-   chown -R emailsquire:emailsquire /var/lib/emailsquire/storage /var/lib/emailsquire/cache
    for cache in config route event view; do runuser -u emailsquire -- php artisan "$cache:cache"; done
    chmod -R go-rwx /var/lib/emailsquire/cache
    ```
@@ -232,7 +231,6 @@ Before you start, point a DNS name for the console (here `admin.example.org`) at
 
     ```sh
     scripts/root-artisan emailsquire:doctor --require-server
-    chown -R emailsquire:emailsquire /var/lib/emailsquire/storage
     systemctl enable --now emailsquire-queue.service emailsquire-schedule.timer \
         emailsquire-maildir.timer emailsquire-maildir-purge.timer emailsquire-dkim.timer
     ```
@@ -512,7 +510,7 @@ Next: [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it,
 
 ## 5. Migrate and apply grants
 
-Root must never run plain `php artisan` in a release: Laravel loads executable PHP caches owned by `emailsquire`, allowing a compromised service account to execute code as root. Use the shipped, root-owned `scripts/root-artisan` wrapper for every privileged command; it overrides all bootstrap caches and compiled views with a fresh root-only temporary directory, removed when the command exits.
+Root must never run plain `php artisan` in a release: Laravel loads executable PHP caches owned by `emailsquire`, allowing a compromised service account to execute code as root. Use the shipped, root-owned `scripts/root-artisan` wrapper for every privileged command; it replaces all bootstrap caches, compiled views and storage with a fresh root-only temporary directory, removed when the command exits. What such a command logs appears in the terminal (stderr), not in `laravel.log`. Run `artisan down` and `up` as `emailsquire`: through the wrapper they would act on the temporary directory, not on the app.
 
 1. Run migrations as the schema administrator before serving requests:
 
@@ -561,10 +559,9 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
    Correct existing accounts' authentication/passwords and revoke excess privileges separately. A schema-wide grant cannot be narrowed by a table-level revoke; replace broad grants with generated per-table grants. Protect and remove the SQL file through your normal secret-handling process after use.
 
-3. Repair root-owned runtime files, then build caches as the app user:
+3. Build caches as the app user:
 
    ```sh
-   chown -R emailsquire:emailsquire /var/lib/emailsquire/storage /var/lib/emailsquire/cache
    cd /opt/emailsquire/current
    runuser -u emailsquire -- php artisan config:cache
    runuser -u emailsquire -- php artisan route:cache
@@ -992,7 +989,6 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
    ```sh
    scripts/root-artisan emailsquire:doctor --require-server
-   chown -R emailsquire:emailsquire /var/lib/emailsquire/storage
    ```
 
    Keep the app-user results for every other access check. Review warnings and skips, explicitly verify `fs.dkim_dir` and `fs.dkim_selector_map`, and resolve all other failures before activation; a root-only pass does not prove app access.
@@ -1105,7 +1101,6 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    ```sh
    cd /opt/emailsquire/current
    scripts/root-artisan emailsquire:doctor --require-server
-   chown -R emailsquire:emailsquire /var/lib/emailsquire/storage
    ```
 
    Retain the app-user results for other access checks; root alone does not prove app access. `fs.dkim_dir` and `fs.dkim_selector_map` are not classified as server checks in current code, so `--require-server` does not turn their skips into failures. Check them explicitly. Doctor does not test TLS origin, actual delivery, every helper grant or systemd sandboxes.
@@ -1119,7 +1114,6 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    ```sh
    cd /opt/emailsquire/current
    scripts/root-artisan emailsquire:import-ima --database=migrator
-   chown -R emailsquire:emailsquire /var/lib/emailsquire/storage
    ```
 
    It copies `mailserver.blacklist_email` into `emailsquire.blocked_addresses`, decodes HTML entities once, trims values and limits reasons to 255 characters. Already-blocked addresses are skipped; invalid ones are listed as refused. The app account cannot normally see `blacklist_email`, so default-connection “No table visible” is not proof it is absent. Use `migrator`.
@@ -1128,7 +1122,6 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
    ```sh
    scripts/root-artisan emailsquire:import-ima --database=migrator --drop
-   chown -R emailsquire:emailsquire /var/lib/emailsquire/storage
    ```
 
    `--drop` deletes only `blacklist_email` and refuses if any row was refused. There is no dry-run or guard against IMA writes between read/drop. Keep IMA unavailable for writes throughout. The command does not import console users or old permissions.
@@ -1324,7 +1317,7 @@ Existing installations must add `doveadm_allowed_commands = "quota get" kick use
 
    Older transitions: phase 2b added `admin_setup_tokens`; 2c added invitation fields; 2d added an audit index; phase 3 added `sessions.mailbox_address` and **must migrate before new code serves requests**, because every session writes it; phase 4 added DKIM/DNS tables and task result fields; passkeys added credential storage. Current migrations/grants are authoritative; do not hand-create app tables from old plans.
 
-4. Restore runtime ownership if root wrote files, then build the new release's caches as `emailsquire` using step 5 with unchanged `APP_KEY`. Add needed mail/portal/DNS settings, match helper options, and install updated shipped units/filter/jail. Ensure the rspamd map-directory move and DKIM timer are installed when upgrading from before phase 4.
+4. If the old release was installed before December 2026, its root commands may have left root-owned files in storage. Run `chown -R emailsquire:emailsquire /var/lib/emailsquire/storage` once; `root-artisan` no longer writes there. Build the new release's caches as `emailsquire` using step 5 with unchanged `APP_KEY`. Add needed mail/portal/DNS settings, match helper options, and install updated shipped units/filter/jail. Ensure the rspamd map-directory move and DKIM timer are installed when upgrading from before phase 4.
 
 5. Switch `current` using a new temporary symlink and rename on this layout:
 
