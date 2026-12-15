@@ -74,7 +74,7 @@ it('uses the configured sender and the local Postfix defaults', function () {
         ->and(config('emailsquire.mail_from'))->toStartWith('emailsquire@')
         ->and(config('mail.mailers.smtp.host'))->toBe('127.0.0.1')
         ->and(config('mail.mailers.smtp.port'))->toBe(25)
-        ->and(config('mail.mailers.smtp.auto_tls'))->toBeFalse();
+        ->and(config('mail.mailers.smtp.verify_peer'))->toBeFalse();
 });
 
 it('delivers the notice in Finnish to a Finnish user and in English to an English one', function (string $locale, string $subject, string $body, string $notYou) {

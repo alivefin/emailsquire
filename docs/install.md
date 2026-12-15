@@ -1382,7 +1382,7 @@ Existing installations must add `doveadm_allowed_commands = "quota get" kick use
    runuser -u emailsquire -- php artisan queue:failed
    ```
 
-   Mail jobs try three times with 30-second and 120-second backoffs. After restoring Postfix, retry deliberately (this can send mail):
+   Mail jobs try three times with 30-second and 120-second backoffs. After restoring Postfix, retry deliberately (this can send mail). If the mail failed longer ago, resend it as section 16 explains instead: reset links expire after 30 minutes and invitations after 72 hours.
 
    ```sh
    runuser -u emailsquire -- php artisan queue:retry all
