@@ -109,6 +109,15 @@ it('is Ok when the server accepts the sender, and sends no message', function ()
         ->and($commands)->not->toContain('DATA');
 });
 
+it('offers a non-ASCII sender domain as punycode, as the app sends it', function () {
+    config()->set('emailsquire.mail_from', 'emailsquire@ylläpito.example');
+
+    [$result, $commands] = smtpCheckAgainst(['220 test ESMTP', '250 test', '250 2.1.0 Ok', '250 2.0.0 Ok', '221 Bye']);
+
+    expect($result->status)->toBe(Status::Ok)
+        ->and($commands)->toContain('MAIL FROM:<emailsquire@xn--yllpito-7wa.example>');
+});
+
 it('fails with the server\'s answer when it refuses the sender', function () {
     [$result] = smtpCheckAgainst(['220 test ESMTP', '250 test', '530 5.7.0 Must issue a STARTTLS command first', '221 Bye']);
 
@@ -137,11 +146,24 @@ it('gives up on a server that goes silent', function () {
         ->and(microtime(true) - $start)->toBeLessThan(10.0);
 });
 
-it('fails when the sender is not a valid address', function () {
-    config()->set('emailsquire.mail_from', 'emailsquire@');
+it('fails when the app cannot send from the sender address', function (string $sender) {
+    config()->set('emailsquire.mail_from', $sender);
 
     $result = app(MailSmtp::class)->run();
     expect($result->status)->toBe(Status::Fail)->and($result->detail)->toContain('EMAILSQUIRE_MAIL_FROM');
+})->with([
+    'empty' => '',
+    'no domain' => 'emailsquire@',
+    // Symfony refuses to send from a non-ASCII local part; a non-ASCII domain is sent as punycode.
+    'a non-ASCII local part' => 'ylläpito@example.org',
+]);
+
+it('rejects a MAIL_URL the app could not send through', function () {
+    config()->set('mail.mailers.smtp.url', 'smtps://127.0.0.1:25');
+    app()->instance(SmtpProbe::class, new SmtpProbe);
+
+    // Doctor reports an exception as a failed check.
+    expect(fn () => app(MailSmtp::class)->run())->toThrow(InvalidArgumentException::class, 'Unsupported mail transport [smtps]');
 });
 
 it('checks the server MAIL_URL names, which is the one the app sends through', function () {

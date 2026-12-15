@@ -44,11 +44,17 @@ class SmtpProbe
         return null;
     }
 
-    /** @return array<string, mixed> the smtp mailer's settings, with MAIL_URL's parts applied as Laravel does */
+    /** @return array<string, mixed> the smtp mailer's settings, with MAIL_URL's parts applied as MailManager::getConfig() does */
     private function config(): array
     {
         $config = array_filter(config()->array('mail.mailers.smtp'), is_string(...), ARRAY_FILTER_USE_KEY);
 
-        return ['transport' => 'smtp'] + (new ConfigurationUrlParser)->parseConfiguration($config);
+        if (isset($config['url'])) {
+            $config = (new ConfigurationUrlParser)->parseConfiguration($config);
+            // The URL's scheme names the transport; anything but smtp:// cannot send.
+            $config = ['transport' => $config['driver'] ?? null] + $config;
+        }
+
+        return $config;
     }
 }

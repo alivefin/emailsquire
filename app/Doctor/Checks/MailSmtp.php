@@ -31,13 +31,18 @@ final class MailSmtp extends BaseCheck
 
     public function run(): CheckResult
     {
-        $sender = config()->string('emailsquire.mail_from');
+        $configured = config()->string('emailsquire.mail_from');
         try {
-            $sender = (new Address($sender))->getEncodedAddress();
+            $address = new Address($configured);
         } catch (RfcComplianceException) {
-            return $this->result(Status::Fail, "EMAILSQUIRE_MAIL_FROM is not a valid address: “{$sender}”");
+            $address = null;
+        }
+        // Symfony's Envelope refuses a sender with a non-ASCII local part, whatever the server supports.
+        if ($address === null || $address->hasUnicodeLocalpart()) {
+            return $this->result(Status::Fail, "EMAILSQUIRE_MAIL_FROM is not an address EmailSquire can send from: “{$configured}”");
         }
 
+        $sender = $address->getEncodedAddress();
         $server = $this->probe->server();
         $refusal = $this->probe->refusal($sender);
 
