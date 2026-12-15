@@ -24,7 +24,7 @@ beforeEach(function () {
 /** Whether Postfix accepts RCPT TO $to, read through the SMTP dialogue. */
 function catchAllRcptAccepted(string $to): bool
 {
-    $process = new Process(['swaks', '--server', 'localhost', '--to', $to, '--from', 'sender@example.net', '--quit-after', 'RCPT']);
+    $process = new Process(['swaks', '--tls', '--server', 'localhost', '--to', $to, '--from', 'sender@example.net', '--quit-after', 'RCPT']);
     $process->run();
 
     return $process->isSuccessful();

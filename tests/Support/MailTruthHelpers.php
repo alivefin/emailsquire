@@ -103,7 +103,7 @@ function waitForMaildirMessages(string $local, int $seconds): array
 
 function sendMail(string $to): void
 {
-    (new Process(['swaks', '--server', 'localhost', '--to', $to, '--silent']))->mustRun();
+    (new Process(['swaks', '--tls', '--server', 'localhost', '--to', $to, '--silent']))->mustRun();
 }
 
 function guideCount(string $table): int

@@ -1,5 +1,7 @@
 <?php
 
+use App\Support\LoopbackHost;
+
 return [
 
     /*
@@ -46,8 +48,10 @@ return [
             'username' => env('MAIL_USERNAME'),
             'password' => env('MAIL_PASSWORD'),
             'timeout' => null,
-            // Loopback to the local Postfix: no STARTTLS upgrade (its certificate would not match 127.0.0.1).
-            'auto_tls' => false,
+            // STARTTLS is used whenever the server offers it; ispmail.sh makes Postfix require it. On this
+            // machine the certificate is not checked: it never names 127.0.0.1, and the connection stays on
+            // the host. MAIL_URL's host, when set, is the one Laravel connects to.
+            'verify_peer' => ! LoopbackHost::matches((string) (parse_url((string) env('MAIL_URL'), PHP_URL_HOST) ?: env('MAIL_HOST', '127.0.0.1'))),
             'local_domain' => env('MAIL_EHLO_DOMAIN', parse_url((string) env('APP_URL', 'http://localhost'), PHP_URL_HOST)),
         ],
 

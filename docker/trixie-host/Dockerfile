@@ -4,7 +4,7 @@ RUN echo "postfix postfix/main_mailer_type select Internet Site" | debconf-set-s
  && echo "postfix postfix/mailname string mail.example.test" | debconf-set-selections \
  && apt-get update && apt-get install -y --no-install-recommends \
     mariadb-server postfix postfix-mysql dovecot-core dovecot-imapd dovecot-lmtpd dovecot-mysql rspamd \
-    swaks ssl-cert ca-certificates curl jq procps \
+    swaks libnet-ssleay-perl ssl-cert ca-certificates curl jq procps \
     php8.4-cli php8.4-mysql php8.4-intl php8.4-mbstring php8.4-xml php8.4-curl \
  && rm -rf /var/lib/apt/lists/*
 COPY setup.sh entrypoint.sh /usr/local/sbin/

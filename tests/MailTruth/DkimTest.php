@@ -102,7 +102,7 @@ function dktSend(string $subject): string
 {
     $local = apiLocal('dkim');
     insertMailbox("{$local}@example.org", 'x');
-    (new Process(['swaks', '--server', 'localhost', '--from', 'john@example.org', '--to', "{$local}@example.org",
+    (new Process(['swaks', '--tls', '--server', 'localhost', '--from', 'john@example.org', '--to', "{$local}@example.org",
         '--header', "Subject: {$subject}", '--body', "Signed by rspamd.\nSecond line.  With  spaces.\n", '--silent']))->mustRun();
     $messages = waitForMaildirMessages($local, 30);
     expect($messages)->toHaveCount(1);

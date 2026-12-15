@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds a mail host configured like the ISPmail Trixie installer (https://workaround.org/ispmail.sh,
 # v0.5 of 2026-08-03), for tests. Deviations from the installer, all test-only:
-#  - snakeoil certs instead of Let's Encrypt; smtpd_tls_security_level=may instead of encrypt
+#  - snakeoil certs instead of Let's Encrypt
 #  - fixed DB password 'mailserver-test'; no Roundcube, Apache or quota warning script
 #  - rspamd without Redis (no Bayes training), Sieve learning scripts or web interface password
 #  - postfix logs to /var/log/postfix.log (no syslog in the container)
@@ -23,7 +23,7 @@ postconf virtual_alias_maps=mysql:/etc/postfix/mariadb-virtual-alias-maps.cf,mys
 postconf smtpd_sender_login_maps=mysql:/etc/postfix/mariadb-email2email.cf
 postconf virtual_transport=lmtp:unix:private/dovecot-lmtp
 postconf smtpd_tls_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem smtpd_tls_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
-postconf smtpd_tls_security_level=may maillog_file=/var/log/postfix.log
+postconf smtpd_tls_security_level=encrypt maillog_file=/var/log/postfix.log
 # --- rspamd: mirrors rspamd_config (the milters) and dkim_config (the key directory and dkim_signing.conf).
 # EmailSquire's install step moves selector_map into a directory of its own (below).
 postconf smtpd_milters=inet:127.0.0.1:11332 non_smtpd_milters=inet:127.0.0.1:11332

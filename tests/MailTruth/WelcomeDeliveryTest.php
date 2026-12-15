@@ -12,7 +12,7 @@ beforeEach(function () {
 });
 
 it('delivers a mailbox\'s setup instructions through the local Postfix into the recipient\'s Maildir', function () {
-    // The app's own SMTP mailer (config/mail.php: 127.0.0.1:25, no STARTTLS), not phpunit's array mailer.
+    // The app's own SMTP mailer (config/mail.php: 127.0.0.1:25 with STARTTLS), not phpunit's array mailer.
     // The queue is sync here, so the queued mailable goes out within the request.
     config([
         'mail.default' => 'smtp',

@@ -421,7 +421,7 @@ If doveadm is unreachable, the app still works and usage shows as "unavailable".
 
 ### Postfix
 
-No integration beyond the tables. Outgoing invitation and reset emails go through Laravel Mail over SMTP to `localhost:25`, queued, from `EMAILSQUIRE_MAIL_FROM` (default `emailsquire@<hostname>`). Optionally the sender can be a real mailbox, so DKIM and SPF pass.
+No integration beyond the tables. Outgoing invitation and reset emails go through Laravel Mail over SMTP to `localhost:25`, queued, from `EMAILSQUIRE_MAIL_FROM` (default `emailsquire@<hostname>`). The connection uses STARTTLS when Postfix offers it, because `ispmail.sh` sets `smtpd_tls_security_level=encrypt`; the certificate is checked only when the server is not this machine. Optionally the sender can be a real mailbox, so DKIM and SPF pass.
 
 ### rspamd DKIM (phase 4, as built)
 

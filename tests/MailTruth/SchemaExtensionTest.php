@@ -129,7 +129,7 @@ function sxtAlias(string $source, string $destination): void
 /** @return array{ok: bool, output: string} Postfix's answer to RCPT TO, read through the SMTP dialogue. */
 function sxtRcpt(string $to): array
 {
-    $process = new Process(['swaks', '--server', 'localhost', '--to', $to, '--from', 'sender@example.net', '--quit-after', 'RCPT']);
+    $process = new Process(['swaks', '--tls', '--server', 'localhost', '--to', $to, '--from', 'sender@example.net', '--quit-after', 'RCPT']);
     $process->run();
 
     return ['ok' => $process->isSuccessful(), 'output' => $process->getOutput().$process->getErrorOutput()];
@@ -154,7 +154,7 @@ function sxtSendAndLog(string $to, string $recipient): string
 
 /**
  * Whether Postfix's submission service (587, STARTTLS, SASL PLAIN as $login) accepts a message from $from
- * for $to. A small SMTP client of its own, because the host's swaks has no TLS support.
+ * for $to. A small SMTP client of its own, so a refusal at any step is a plain false.
  */
 function sxtSubmit(string $login, string $to, ?string $from = null): bool
 {

@@ -215,7 +215,7 @@ it('defers mail in a forward-only loop through a shared alias, and delivers it o
         ->and(postmapQuery($owner, 'virtual-alias-maps'))->toBe($team);
 
     $logBefore = (int) filesize('/var/log/postfix.log');
-    $swaks = new Process(['swaks', '--server', 'localhost', '--to', $team]);
+    $swaks = new Process(['swaks', '--tls', '--server', 'localhost', '--to', $team]);
     $swaks->run();
     clearstatcache();
     $log = (string) file_get_contents('/var/log/postfix.log', false, null, $logBefore);
@@ -225,7 +225,7 @@ it('defers mail in a forward-only loop through a shared alias, and delivers it o
 
     // Postfix's cleanup gives up after virtual_alias_recursion_limit and does not take the message:
     // the SMTP client gets a temporary error (4xx), so the sender's server retries and finally bounces.
-    expect($swaks->getOutput())->toContain('<** 451 4.6.0 Alias expansion error')
+    expect($swaks->getOutput())->toContain('<~* 451 4.6.0 Alias expansion error')
         ->and($log)->toContain('unreasonable virtual_alias_maps map nesting');
 
     // With a copy kept the owner's address expands to itself, Postfix marks it "been here", and it stops.

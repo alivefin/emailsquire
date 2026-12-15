@@ -12,7 +12,7 @@ beforeEach(function () {
 });
 
 it('delivers an invitation mail through the local Postfix into the invitee\'s Maildir', function () {
-    // The app's own SMTP mailer (config/mail.php: 127.0.0.1:25, no STARTTLS), not phpunit's array mailer.
+    // The app's own SMTP mailer (config/mail.php: 127.0.0.1:25 with STARTTLS), not phpunit's array mailer.
     config(['mail.default' => 'smtp']);
 
     $local = apiLocal('invitee');
