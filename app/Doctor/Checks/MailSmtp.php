@@ -6,8 +6,10 @@ use App\Doctor\BaseCheck;
 use App\Doctor\CheckResult;
 use App\Doctor\SmtpProbe;
 use App\Doctor\Status;
+use Symfony\Component\Mime\Address;
+use Symfony\Component\Mime\Exception\RfcComplianceException;
 
-/** The SMTP server the app sends through (the local Postfix) answers with a 220 greeting. */
+/** The SMTP server the app sends through (the local Postfix) takes mail from the app's sender. No message is sent. */
 final class MailSmtp extends BaseCheck
 {
     public function __construct(private readonly SmtpProbe $probe) {}
@@ -29,15 +31,18 @@ final class MailSmtp extends BaseCheck
 
     public function run(): CheckResult
     {
-        $host = config()->string('mail.mailers.smtp.host');
-        $port = config()->integer('mail.mailers.smtp.port');
+        $sender = config()->string('emailsquire.mail_from');
+        try {
+            $sender = (new Address($sender))->getEncodedAddress();
+        } catch (RfcComplianceException) {
+            return $this->result(Status::Fail, "EMAILSQUIRE_MAIL_FROM is not a valid address: “{$sender}”");
+        }
 
-        $banner = $this->probe->banner($host, $port, 3.0);
+        $server = $this->probe->server();
+        $refusal = $this->probe->refusal($sender);
 
-        return match (true) {
-            $banner === null => $this->result(Status::Fail, "No SMTP greeting from {$host}:{$port}. Is Postfix running?"),
-            str_starts_with($banner, '220') => $this->result(Status::Ok, "{$host}:{$port} greets with 220"),
-            default => $this->result(Status::Warn, "{$host}:{$port} greeted with “".mb_substr($banner, 0, 80).'” instead of 220'),
-        };
+        return $refusal === null
+            ? $this->result(Status::Ok, "{$server} accepts mail from {$sender}")
+            : $this->result(Status::Fail, "{$server} does not accept EmailSquire's mail: {$refusal}");
     }
 }

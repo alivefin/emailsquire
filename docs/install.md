@@ -1094,7 +1094,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    | `runtime.caches` | Build active release config/route caches as `emailsquire`. Do not ship a build-machine config cache. |
    | `runtime.fpm_ini` | Fix ini path/readability, all six process-function disables and `zend.exception_ignore_args=On`. Confirm FPM actually loads it and restart. |
    | `mail.queue_worker` | Start/restart worker; inspect logs/failed jobs. This checks overdue `jobs`, not systemd liveness or configured driver; a quiet queue can pass with no worker. |
-   | `mail.smtp` | Check local Postfix and SMTP host/port for a 220 greeting. It checks SMTP config even if `MAIL_MAILER` changes; this does not prove delivery. |
+   | `mail.smtp` | EmailSquire connects as it does when sending, with STARTTLS, and offers `EMAILSQUIRE_MAIL_FROM` as the sender, but sends no message. A failure shows the server's answer: check that Postfix runs, `MAIL_HOST`/`MAIL_PORT`, the sender address and Postfix's TLS certificate and key. It checks SMTP config even if `MAIL_MAILER` changes; this does not prove delivery. |
    | `mail.host` | Set a reachable full hostname on the mail TLS certificate, not a bare name or IP. |
    | `mail.webmail_url` | Use an HTTPS webmail URL in production, or empty. The check accepts HTTP too and does not establish TLS safety; invalid values are omitted from welcome mail and portal. |
    | `auth.require_two_factor` | Set `admins` or `everyone` and rebuild config. Treat unexpected values as mistakes although code falls back to admins. |

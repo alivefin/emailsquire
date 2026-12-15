@@ -2,21 +2,53 @@
 
 namespace App\Doctor;
 
-/** Opens a TCP connection and reads the greeting line. A seam so tests need no real server. */
+use Illuminate\Config\Repository;
+use Illuminate\Support\ConfigurationUrlParser;
+use Illuminate\Support\Facades\Mail;
+use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
+use Symfony\Component\Mailer\Transport\Smtp\SmtpTransport;
+use UnexpectedValueException;
+
+/**
+ * Opens an SMTP connection exactly as the app's mailer does and asks whether the server takes mail from a
+ * sender, without sending any. A seam so tests need no real server.
+ */
 class SmtpProbe
 {
-    /** @return string|null the first line the server sent (without the line break), or null when it connected to nothing or sent nothing */
-    public function banner(string $host, int $port, float $timeout = 3.0): ?string
+    /** The server the app sends through, as host:port. */
+    public function server(): string
     {
-        $socket = @stream_socket_client("tcp://{$host}:{$port}", $errorCode, $errorMessage, $timeout);
-        if ($socket === false) {
-            return null;
+        $config = new Repository($this->config());
+
+        return $config->string('host').':'.$config->integer('port');
+    }
+
+    /** @return string|null why the server does not take mail from $sender, on one line, or null when it does */
+    public function refusal(string $sender, float $timeout = 3.0): ?string
+    {
+        $transport = Mail::createSymfonyTransport(['timeout' => $timeout] + $this->config());
+        if (! $transport instanceof SmtpTransport) {
+            throw new UnexpectedValueException('The smtp mailer does not use SMTP.');
         }
 
-        stream_set_timeout($socket, (int) $timeout, (int) (($timeout - (int) $timeout) * 1_000_000));
-        $line = fgets($socket, 512);
-        fclose($socket);
+        try {
+            $transport->start();
+            $transport->executeCommand("MAIL FROM:<{$sender}>\r\n", [250]);
+            $transport->executeCommand("RSET\r\n", [250]);
+        } catch (TransportExceptionInterface $e) {
+            return trim((string) preg_replace('/\s+/', ' ', $e->getMessage()));
+        } finally {
+            $transport->stop();
+        }
 
-        return $line === false ? null : rtrim($line, "\r\n");
+        return null;
+    }
+
+    /** @return array<string, mixed> the smtp mailer's settings, with MAIL_URL's parts applied as Laravel does */
+    private function config(): array
+    {
+        $config = array_filter(config()->array('mail.mailers.smtp'), is_string(...), ARRAY_FILTER_USE_KEY);
+
+        return ['transport' => 'smtp'] + (new ConfigurationUrlParser)->parseConfiguration($config);
     }
 }

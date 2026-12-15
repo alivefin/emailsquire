@@ -1,5 +1,6 @@
 <?php
 
+use App\Doctor\CheckResult;
 use App\Doctor\Checks\MailHost;
 use App\Doctor\Checks\MailQueueWorker;
 use App\Doctor\Checks\MailSmtp;
@@ -17,16 +18,39 @@ function queueJob(int $minutesOld): void
     DB::table('jobs')->insert(['queue' => 'default', 'payload' => '{}', 'attempts' => 0, 'reserved_at' => null, 'available_at' => $at, 'created_at' => $at]);
 }
 
-/** A throwaway server in a child process; it greets one client with $greeting and exits. */
-function greetingServer(string $greeting): array
+/**
+ * Runs the smtp check against a throwaway server in a child process. The server sends the first reply as its
+ * greeting and one more for each line it reads, then holds the connection open for $hold seconds and exits.
+ *
+ * @param  list<string>  $replies
+ * @return array{0: CheckResult, 1: string} the result, and the lines the server received
+ */
+function smtpCheckAgainst(array $replies, int $hold = 0): array
 {
-    $script = '$s = stream_socket_server("tcp://127.0.0.1:0"); '
-        .'echo substr(strrchr(stream_socket_get_name($s, false), ":"), 1), "\n"; '
-        .'$c = stream_socket_accept($s, 10); if ($c) { fwrite($c, '.var_export($greeting."\r\n", true).'); sleep(1); }';
-    $process = proc_open([PHP_BINARY, '-r', $script], [1 => ['pipe', 'w']], $pipes);
-    $port = (int) trim((string) fgets($pipes[1]));
+    $log = (string) tempnam(sys_get_temp_dir(), 'smtp');
+    $script = <<<'PHP'
+        [, $log, $replies, $hold] = $argv;
+        $server = stream_socket_server("tcp://127.0.0.1:0");
+        echo substr(strrchr(stream_socket_get_name($server, false), ":"), 1), "\n";
+        $client = stream_socket_accept($server, 10);
+        foreach (json_decode($replies) as $i => $reply) {
+            if ($i > 0) {
+                file_put_contents($log, (string) fgets($client), FILE_APPEND);
+            }
+            fwrite($client, $reply."\r\n");
+        }
+        sleep((int) $hold);
+        PHP;
+    $process = proc_open([PHP_BINARY, '-r', $script, '--', $log, json_encode($replies), (string) $hold], [1 => ['pipe', 'w']], $pipes);
+    try {
+        probeAt((int) trim((string) fgets($pipes[1])));
 
-    return [$process, $port];
+        return [app(MailSmtp::class)->run(), (string) file_get_contents($log)];
+    } finally {
+        proc_terminate($process);
+        proc_close($process);
+        unlink($log);
+    }
 }
 
 function probeAt(int $port): void
@@ -72,23 +96,60 @@ it('fails when nothing listens on the smtp port', function () {
     expect(app(MailSmtp::class)->run()->status)->toBe(Status::Fail);
 });
 
-it('is Ok against a server that greets with 220', function () {
-    [$process, $port] = greetingServer('220 test ESMTP');
-    probeAt($port);
+it('is Ok when the server accepts the sender, and sends no message', function () {
+    config()->set('emailsquire.mail_from', 'emailsquire@mail.example.org');
 
-    expect(app(MailSmtp::class)->run()->status)->toBe(Status::Ok);
-    proc_terminate($process);
-    proc_close($process);
+    [$result, $commands] = smtpCheckAgainst(['220 test ESMTP', '250 test', '250 2.1.0 Ok', '250 2.0.0 Ok', '221 Bye']);
+
+    expect($result->status)->toBe(Status::Ok)
+        ->and($result->detail)->toContain('emailsquire@mail.example.org')
+        ->and($commands)->toContain('MAIL FROM:<emailsquire@mail.example.org>')
+        ->and($commands)->toContain('RSET')
+        ->and($commands)->not->toContain('RCPT')
+        ->and($commands)->not->toContain('DATA');
 });
 
-it('warns when the banner is not 220', function () {
-    [$process, $port] = greetingServer('554 go away');
-    probeAt($port);
+it('fails with the server\'s answer when it refuses the sender', function () {
+    [$result] = smtpCheckAgainst(['220 test ESMTP', '250 test', '530 5.7.0 Must issue a STARTTLS command first', '221 Bye']);
+
+    expect($result->status)->toBe(Status::Fail)
+        ->and($result->detail)->toContain('530 5.7.0 Must issue a STARTTLS command first');
+});
+
+it('fails when the greeting is not 220', function () {
+    [$result] = smtpCheckAgainst(['554 go away']);
+
+    expect($result->status)->toBe(Status::Fail)->and($result->detail)->toContain('554 go away');
+});
+
+it('fails when STARTTLS is offered but does not work', function () {
+    [$result] = smtpCheckAgainst(['220 test ESMTP', "250-test\r\n250 STARTTLS", '220 Ready to start TLS']);
+
+    expect($result->status)->toBe(Status::Fail)->and($result->detail)->toContain('STARTTLS');
+});
+
+it('gives up on a server that goes silent', function () {
+    $start = microtime(true);
+    [$result] = smtpCheckAgainst(['220 test ESMTP'], 20);
+
+    expect($result->status)->toBe(Status::Fail)
+        ->and($result->detail)->toContain('timed out')
+        ->and(microtime(true) - $start)->toBeLessThan(10.0);
+});
+
+it('fails when the sender is not a valid address', function () {
+    config()->set('emailsquire.mail_from', 'emailsquire@');
 
     $result = app(MailSmtp::class)->run();
-    expect($result->status)->toBe(Status::Warn)->and($result->detail)->toContain('554');
-    proc_terminate($process);
-    proc_close($process);
+    expect($result->status)->toBe(Status::Fail)->and($result->detail)->toContain('EMAILSQUIRE_MAIL_FROM');
+});
+
+it('checks the server MAIL_URL names, which is the one the app sends through', function () {
+    config()->set('mail.mailers.smtp.url', 'smtp://127.0.0.1:1');
+    app()->instance(SmtpProbe::class, new SmtpProbe);
+
+    $result = app(MailSmtp::class)->run();
+    expect($result->status)->toBe(Status::Fail)->and($result->detail)->toContain('127.0.0.1:1 ');
 });
 
 it('warns when the mail host for the welcome email has no dot', function (string $host) {

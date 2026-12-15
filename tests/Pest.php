@@ -61,12 +61,12 @@ function isolateDoctorFromHost(bool $fakeDoveadm = true): void
     ]);
     app()->forgetInstance(DoveadmClient::class);
     app()->forgetInstance(DovecotAuthClient::class);
-    // No real Postfix in tests: the SMTP check sees a greeting.
+    // No real Postfix in tests: the SMTP check sees a server that accepts the sender.
     app()->instance(SmtpProbe::class, new class extends SmtpProbe
     {
-        public function banner(string $host, int $port, float $timeout = 3.0): ?string
+        public function refusal(string $sender, float $timeout = 3.0): ?string
         {
-            return '220 test';
+            return null;
         }
     });
 
