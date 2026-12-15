@@ -58,6 +58,15 @@ function registerExample() {
 }
 
 describe('Sidebar', () => {
+    it('shows the shield beside the product name, hidden from screen readers', async () => {
+        serve(DASHBOARD);
+        renderRoutes([{ path: '/', element: <Sidebar /> }], '/');
+
+        const mark = (await screen.findByText('EmailSquire')).querySelector('img');
+        expect(mark).toHaveAttribute('src', '/favicon.svg');
+        expect(mark).toHaveAttribute('alt', '');
+    });
+
     it('lists pinned domains with their mailbox counts and the counts', async () => {
         serve(DASHBOARD);
         renderRoutes([{ path: '/', element: <Sidebar /> }], '/');

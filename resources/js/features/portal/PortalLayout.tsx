@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Link, NavLink, Outlet, useNavigate } from 'react-router';
 import { apiFetch } from '../../api/client';
+import { BrandMark } from '../../components/ui/BrandMark';
 import { Button } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { LanguageSwitch } from '../../components/ui/LanguageSwitch';
@@ -44,7 +45,7 @@ export function PortalLayout() {
         <div className="min-h-dvh bg-canvas text-ink">
             <header className="border-b border-line bg-white">
                 <div className="mx-auto flex h-16 max-w-[1040px] items-center gap-3 px-4 md:h-[72px] md:px-6">
-                    <span aria-hidden="true" className="size-[30px] flex-none rounded-md bg-linear-135 from-teal to-teal-dark max-md:hidden" />
+                    <BrandMark className="size-[30px] max-md:hidden" />
                     <span className="min-w-0 flex-1 truncate text-[15px] font-bold md:text-base" title={address}>
                         {address}
                     </span>

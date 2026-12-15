@@ -46,6 +46,15 @@ beforeEach(() => {
 });
 
 describe('SignInPage', () => {
+    it('shows the shield beside the product name, hidden from screen readers', async () => {
+        mockApi(() => Promise.resolve(ME));
+        renderRoutes(routes, '/signin');
+
+        const mark = (await screen.findByText('EmailSquire')).querySelector('img');
+        expect(mark).toHaveAttribute('src', '/favicon.svg');
+        expect(mark).toHaveAttribute('alt', '');
+    });
+
     it('shows the card with a subtitle for every role and the forgot-password link', async () => {
         mockApi(() => Promise.resolve(ME));
         renderRoutes(routes, '/signin');

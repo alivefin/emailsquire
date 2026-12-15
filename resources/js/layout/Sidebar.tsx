@@ -3,6 +3,7 @@ import { Trans, useTranslation } from 'react-i18next';
 import { Link, useLocation } from 'react-router';
 import { useLocale } from '../i18n';
 import { formatBytes } from '../lib/format';
+import { BrandMark } from '../components/ui/BrandMark';
 import { cx } from '../components/ui/cx';
 import { useMe } from '../features/auth/useMe';
 import { isServerAdmin } from '../lib/roles';
@@ -57,7 +58,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
     return (
         <nav aria-label={t('nav.main')} className="flex h-full flex-col overflow-y-auto bg-white px-4 pt-[22px] pb-4 text-sm">
             <div className="flex items-center gap-2.5 px-1 text-lg font-extrabold">
-                <div aria-hidden="true" className="size-7 rounded-[7px] bg-linear-to-br from-teal to-teal-dark" />
+                <BrandMark className="size-7" />
                 {t('app.name')}
             </div>
             <div className="mt-[22px] mb-1.5 px-1 text-[12.5px] text-muted">{t('nav.mainMenu')}</div>

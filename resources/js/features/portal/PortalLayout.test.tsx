@@ -53,6 +53,7 @@ describe('PortalLayout', () => {
 
         const header = await screen.findByRole('banner');
         expect(within(header).getByText('anna@bücher.example')).toBeInTheDocument();
+        expect(header.querySelector('img')).toHaveAttribute('src', '/favicon.svg');
         expect(within(header).getByRole('button', { name: 'Suomeksi' })).toBeInTheDocument();
         expect(within(header).getByRole('button', { name: 'Sign out' })).toBeInTheDocument();
 
