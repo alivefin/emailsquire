@@ -153,3 +153,15 @@ it('keeps a hostile version from breaking out of the stylesheet link', function 
     expect($html)->not->toContain('<img src=x>');
     expect($html)->toContain('href="/modules/evil/e.css?v=1%22%3E%3Cimg%20src%3Dx%3E"');
 });
+
+it('links icons that exist in public/ and are not empty', function () {
+    $html = $this->get('/')->assertOk()->getContent();
+
+    preg_match_all('/<link rel="(icon|apple-touch-icon)" href="([^"]+)"/', $html, $links);
+    expect($links[2])->toBe(['/favicon.ico', '/favicon.svg', '/apple-touch-icon.png']);
+
+    $signatures = ['/favicon.ico' => "\0\0\1\0", '/favicon.svg' => '<svg', '/apple-touch-icon.png' => "\x89PNG"];
+    foreach ($signatures as $path => $signature) {
+        expect((string) file_get_contents(base_path('public'.$path)))->toStartWith($signature);
+    }
+});
