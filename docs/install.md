@@ -1260,6 +1260,8 @@ To upgrade a module, extract the new release beside the old one and repeat steps
 
 ## 16. Upgrade EmailSquire
 
+Releases before December 2026 could not send EmailSquire's own mail (invitations, reset links, welcome mail and security notices) through a Postfix that requires TLS, which is how `ispmail.sh` sets it up. If yours is one, `runuser -u emailsquire -- php artisan queue:failed` lists the messages that were never sent. Do not run `queue:retry all` for them: reset links are valid for 30 minutes and invitations for 72 hours, so people would get links that no longer work. Resend the invitations from the console, send welcome mail again where it is still needed, and let people request a new reset link. Then remove the old entries with `queue:forget <id>`.
+
 Existing installations must add `doveadm_allowed_commands = "quota get" kick user` to `/etc/dovecot/conf.d/99-emailsquire.conf` and run `doveadm reload` before the post-upgrade doctor check. This confines the shared key to the three commands EmailSquire uses.
 
 1. Read the release notes and the upgrade notes in this section. Back up first. Build/verify a fresh artifact and extract to a new root-owned release directory as in step 3. Link existing `.env` and storage without copying over either. Move the new bootstrap cache into a separate protected `/var/lib/emailsquire/cache/<release>` directory; do not reuse old caches.
