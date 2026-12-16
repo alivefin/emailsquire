@@ -104,8 +104,9 @@ if ! grep -q -x -F "VERSION" "$listing"; then
     echo "FAIL: VERSION is missing from the release" >&2
     status=1
 else
+    # awk reads to the end: stopping early would kill paste with SIGPIPE, which pipefail turns into a failure.
     # The raw name is whatever form tar stored (VERSION, ./VERSION or inside the wrapper).
-    raw_version="$(paste -d' ' "$listing.entries" "$listing.raw" | awk '$5 == "VERSION" { print $6; exit }')"
+    raw_version="$(paste -d' ' "$listing.entries" "$listing.raw" | awk '$5 == "VERSION" && !found { print $6; found = 1 }')"
     version="$(tar ${list_options[@]+"${list_options[@]}"} -xzOf "$tarball" "$raw_version" 2>/dev/null || true)"
     if [ -z "$version" ] || [ "$(printf '%s\n' "$version" | wc -l)" -ne 1 ] \
         || ! grep -q -E '^[A-Za-z0-9._-]+$' <<< "$version"; then
