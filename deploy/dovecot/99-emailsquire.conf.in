@@ -1,0 +1,19 @@
+# EmailSquire's Dovecot additions (install.md section 9). Mode 0600, owned by root: it holds the API key.
+doveadm_api_key = @DOVEADM_API_KEY@
+# Quota reads, session kicks and user lookups only. Keep "quota get" quoted and space-separated from
+# kick user: a comma-separated list blocks quota reads.
+doveadm_allowed_commands = "quota get" kick user
+service doveadm {
+  inet_listener http {
+    # Keep the API on loopback.
+    listen = 127.0.0.1
+    port = @DOVEADM_PORT@
+  }
+}
+service auth {
+  # Creates /run/dovecot/emailsquire-auth for portal password checks. Do not widen the mode.
+  unix_listener emailsquire-auth {
+    mode = 0600
+    user = emailsquire
+  }
+}

@@ -1,6 +1,7 @@
 [Unit]
 Description=EmailSquire maildir helper (purge)
 After=mariadb.service
+ConditionPathExists=!/var/lib/emailsquire/maintenance
 
 [Service]
 Type=oneshot

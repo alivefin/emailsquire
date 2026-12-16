@@ -1,6 +1,7 @@
 [Unit]
 Description=EmailSquire DKIM helper (run)
 After=mariadb.service
+ConditionPathExists=!/var/lib/emailsquire/maintenance
 
 [Service]
 Type=oneshot

@@ -1,5 +1,6 @@
 [Unit]
 Description=Run the EmailSquire scheduler every minute
+ConditionPathExists=!/var/lib/emailsquire/maintenance
 
 [Timer]
 OnCalendar=minutely

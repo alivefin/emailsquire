@@ -1,5 +1,6 @@
 [Unit]
 Description=Purge expired EmailSquire maildir archives daily
+ConditionPathExists=!/var/lib/emailsquire/maintenance
 
 [Timer]
 OnCalendar=daily

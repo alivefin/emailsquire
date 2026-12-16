@@ -1,6 +1,7 @@
 [Unit]
 Description=EmailSquire queue worker (artisan queue:work)
 After=mariadb.service postfix.service
+ConditionPathExists=!/var/lib/emailsquire/maintenance
 
 [Service]
 Type=simple

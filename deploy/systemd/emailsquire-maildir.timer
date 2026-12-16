@@ -1,5 +1,6 @@
 [Unit]
 Description=Run the EmailSquire maildir helper every minute
+ConditionPathExists=!/var/lib/emailsquire/maintenance
 
 [Timer]
 OnBootSec=1min
