@@ -7,6 +7,8 @@ use EmailSquire\Helpers\MaildirHelper;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
+use Symfony\Component\Console\Output\BufferedOutput;
+use Symfony\Component\Console\Output\OutputInterface;
 use Tests\Support\GuideFixture;
 use Tests\Support\TempTree;
 
@@ -36,6 +38,12 @@ it('prints per-table grants with audit_log insert-only', function () {
         ->not->toMatch('/GRANT [^;]*(INSERT|UPDATE|DELETE)[^;]*`migrations`/')
         ->not->toContain('ALL PRIVILEGES')
         ->not->toMatch('/GRANT [^;]*UPDATE[^;]*`audit_log`/');
+});
+
+it('prints exactly the SQL kept in tests/fixtures/grants.sql', function () {
+    expect(Artisan::call('emailsquire:grants'))->toBe(0);
+
+    expect(Artisan::output())->toBe(file_get_contents(__DIR__.'/../fixtures/grants.sql'));
 });
 
 it('grants read and write on the usage, server storage and pinned domain tables', function () {
@@ -236,4 +244,129 @@ it('defines the migrator connection over the local socket', function () {
         ->and($migrator['username'])->toBe('root')
         ->and($migrator['database'])->toBe('emailsquire_test')
         ->and($migrator['collation'])->toBe(config('database.connections.mysql.collation'));
+});
+
+/**
+ * Runs $test against throwaway accounts (es_apply_test, es_vmail_test, es_rspamd_test) and a root
+ * connection named grants_apply_root. CREATE USER and GRANT commit implicitly, so the accounts are
+ * dropped in finally. The configured password of the app's own connection is $password: the command
+ * reads it from there and never needs to log in with it.
+ */
+function withGrantsApplyAccounts(Closure $test, string $password = 'Apply-Test-Pw-1'): void
+{
+    GuideFixture::load('trixie');
+    $drop = function (): void {
+        foreach (["'es_apply_test'@'%'", "'es_apply_test'@'localhost'", "'es_vmail_test'@'localhost'", "'es_rspamd_test'@'localhost'"] as $account) {
+            DB::statement("DROP USER IF EXISTS {$account}");
+        }
+    };
+    $drop();
+    $original = config('database.connections.mysql');
+    config([
+        'database.connections.grants_apply_root' => $original,
+        'database.connections.mysql.password' => $password,
+        'emailsquire.vmail_user' => 'es_vmail_test',
+        'emailsquire.rspamd_user' => 'es_rspamd_test',
+    ]);
+
+    try {
+        $test($password);
+    } finally {
+        DB::purge('grants_apply_root');
+        DB::purge('grants_apply_login');
+        DB::purge('grants_apply_limited');
+        $drop();
+    }
+}
+
+/** @return array<string, mixed> */
+function grantsApplyArguments(array $extra = []): array
+{
+    return ['--database' => 'grants_apply_root', '--app-user' => 'es_apply_test', '--host' => '%', '--apply' => true, ...$extra];
+}
+
+it('applies the grants with the password from the configuration', function () {
+    withGrantsApplyAccounts(function (string $password) {
+        expect(Artisan::call('emailsquire:grants', grantsApplyArguments()))->toBe(0);
+        expect(Artisan::output())->toBe("Grants applied for 3 accounts.\n");
+
+        config(['database.connections.grants_apply_login' => [
+            ...config('database.connections.grants_apply_root'), 'username' => 'es_apply_test', 'password' => $password,
+        ]]);
+        $login = DB::connection('grants_apply_login');
+
+        expect($login->table(GuideSchema::table('virtual_domains'))->count())->toBeGreaterThan(0);
+        expect(fn () => $login->update("UPDATE audit_log SET action = 'tampered'"))
+            ->toThrow(fn (QueryException $e) => expect($e->getCode())->toBe('42000'));
+        expect(DB::select("SELECT COUNT(*) AS n FROM mysql.user WHERE User IN ('es_vmail_test', 'es_rspamd_test')")[0]->n)->toBe(2);
+    });
+});
+
+it('can be applied twice', function () {
+    withGrantsApplyAccounts(function () {
+        expect(Artisan::call('emailsquire:grants', grantsApplyArguments()))->toBe(0);
+        expect(Artisan::call('emailsquire:grants', grantsApplyArguments()))->toBe(0);
+    });
+});
+
+it('refuses --apply with an empty or placeholder password', function (string $password) {
+    withGrantsApplyAccounts(function () {
+        expect(Artisan::call('emailsquire:grants', grantsApplyArguments()))->toBe(1);
+        expect(Artisan::output())->not->toContain('IDENTIFIED BY');
+        expect(DB::select("SELECT COUNT(*) AS n FROM mysql.user WHERE User IN ('es_apply_test', 'es_vmail_test', 'es_rspamd_test')")[0]->n)->toBe(0);
+    }, $password);
+})->with(['', 'CHANGE-ME']);
+
+it('refuses --apply when the app schema is the guide schema', function () {
+    withGrantsApplyAccounts(function () {
+        config(['emailsquire.guide_schema' => DB::connection()->getDatabaseName()]);
+
+        expect(Artisan::call('emailsquire:grants', grantsApplyArguments()))->toBe(1);
+        expect(DB::select("SELECT COUNT(*) AS n FROM mysql.user WHERE User IN ('es_apply_test', 'es_vmail_test', 'es_rspamd_test')")[0]->n)->toBe(0);
+    });
+});
+
+it('applies a password with quotes and backslashes', function () {
+    withGrantsApplyAccounts(function (string $password) {
+        expect(Artisan::call('emailsquire:grants', grantsApplyArguments()))->toBe(0);
+
+        config(['database.connections.grants_apply_login' => [
+            ...config('database.connections.grants_apply_root'), 'username' => 'es_apply_test', 'password' => $password,
+        ]]);
+
+        expect(DB::connection('grants_apply_login')->table(GuideSchema::table('virtual_domains'))->count())->toBeGreaterThan(0);
+    }, "p'w\\\"x");
+});
+
+it('never shows the password or the SQL when a statement fails', function () {
+    $logFile = tempnam(sys_get_temp_dir(), 'grants-log-');
+
+    withGrantsApplyAccounts(function (string $password) use ($logFile) {
+        // This user may read the tables but cannot create accounts.
+        DB::statement("DROP USER IF EXISTS 'es_apply_limited'@'%'");
+        DB::statement("CREATE USER 'es_apply_limited'@'%' IDENTIFIED BY 'limited-pw'");
+        DB::statement("GRANT SELECT ON `emailsquire_test`.* TO 'es_apply_limited'@'%'");
+        DB::statement("GRANT SELECT ON `mailserver_test`.* TO 'es_apply_limited'@'%'");
+        config([
+            'database.connections.grants_apply_limited' => [
+                ...config('database.connections.grants_apply_root'), 'username' => 'es_apply_limited', 'password' => 'limited-pw',
+            ],
+            'logging.default' => 'grants_apply_file',
+            'logging.channels.grants_apply_file' => ['driver' => 'single', 'path' => $logFile, 'level' => 'debug'],
+        ]);
+
+        try {
+            $output = new BufferedOutput(OutputInterface::VERBOSITY_DEBUG);
+            $exit = Artisan::call('emailsquire:grants', grantsApplyArguments(['--database' => 'grants_apply_limited']), $output);
+            $text = $output->fetch();
+
+            expect($exit)->toBe(1)
+                ->and($text)->toContain('es_apply_test')->toContain('database error 1227')->not->toContain($password)->not->toContain('IDENTIFIED BY');
+            expect((string) file_get_contents($logFile))->not->toContain($password);
+            expect(DB::select("SELECT COUNT(*) AS n FROM mysql.user WHERE User = 'es_apply_test'")[0]->n)->toBe(0);
+        } finally {
+            DB::statement("DROP USER IF EXISTS 'es_apply_limited'@'%'");
+            @unlink($logFile);
+        }
+    });
 });
