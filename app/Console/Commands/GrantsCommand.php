@@ -6,6 +6,7 @@ use App\MailServer\GuideSchema;
 use App\Support\GrantsPlaceholder;
 use App\Support\GrantStatement;
 use Illuminate\Console\Command;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use PDOException;
 use Symfony\Component\Console\Formatter\OutputFormatter;
@@ -86,7 +87,15 @@ final class GrantsCommand extends Command
 
         // Read through --database: the app user can't see tables it has no grant on yet,
         // so its own view would silently drop grants (or all of them, before migrating).
-        $tables = $this->visibleTables($connection, $app);
+        try {
+            $tables = $this->visibleTables($connection, $app);
+        } catch (QueryException|PDOException $e) {
+            if ($this->option('apply') !== true) {
+                throw $e;
+            }
+
+            return $this->refuse(self::connectionFailure($connection, $e));
+        }
 
         $missing = array_values(array_diff(self::REQUIRED_TABLES, $tables));
 
@@ -160,12 +169,11 @@ final class GrantsCommand extends Command
             '-- Replace '.GrantsPlaceholder::PASSWORD.' first.',
             '',
         ];
-        $previous = null;
         $accounts = 0;
 
         foreach ($statements as $statement) {
-            if ($statement->account !== $previous) {
-                $previous = $statement->account;
+            // Each account starts at its CREATE USER, also when two accounts share a name.
+            if ($statement->table === null) {
 
                 if ($accounts === 1) {
                     array_push($lines, '', '-- Helpers: unix_socket auth, DB user name = OS user name, no password');
@@ -203,13 +211,22 @@ final class GrantsCommand extends Command
 
         // Quote with the connection that runs the statements: it knows the server's string escaping.
         // PDO runs them directly: the connection's query events and log would carry the password.
-        $pdo = DB::connection($connection)->getPdo();
+        try {
+            $pdo = DB::connection($connection)->getPdo();
+        } catch (QueryException|PDOException $e) {
+            return $this->refuse(self::connectionFailure($connection, $e));
+        }
+
         $quoted = $pdo->quote($password);
         $accounts = [];
 
         foreach ($statements as $statement) {
             $accounts[$statement->account] = true;
-            $sql = str_replace("'".GrantsPlaceholder::PASSWORD."'", $quoted, $statement->sql);
+            // Only the trailing password literal: an account may itself be named like the placeholder.
+            $literal = " IDENTIFIED BY '".GrantsPlaceholder::PASSWORD."';";
+            $sql = str_ends_with($statement->sql, $literal)
+                ? substr($statement->sql, 0, -strlen($literal))." IDENTIFIED BY {$quoted};"
+                : $statement->sql;
 
             try {
                 $pdo->exec($sql);
@@ -217,7 +234,7 @@ final class GrantsCommand extends Command
                 $errorNumber = is_int($e->errorInfo[1] ?? null) ? $e->errorInfo[1] : 'unknown';
 
                 return $this->refuse(sprintf(
-                    'Could not apply the grants for %s%s (database error %s). Earlier statements were applied; it is safe to run the command again.',
+                    'Could not apply the grants for %s%s (database error %s). Any earlier statements stay applied; it is safe to run the command again.',
                     $statement->account,
                     $statement->table === null ? ' (CREATE USER)' : " on table {$statement->table}",
                     $errorNumber,
@@ -253,6 +270,15 @@ final class GrantsCommand extends Command
         }
 
         return $tables;
+    }
+
+    /** The error number only: the exception text can carry connection details. */
+    private static function connectionFailure(string $connection, \Throwable $e): string
+    {
+        $info = $e instanceof PDOException ? $e->errorInfo : ($e->getPrevious() instanceof PDOException ? $e->getPrevious()->errorInfo : null);
+        $number = is_array($info) && is_int($info[1] ?? null) ? $info[1] : ($e->getPrevious() ?? $e)->getCode();
+
+        return "Could not use connection \"{$connection}\" (database error {$number}).";
     }
 
     /** Writes the error to stderr (stdout stays empty) and returns the failure code. */
