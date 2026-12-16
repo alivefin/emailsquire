@@ -9,7 +9,7 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin
 RUN echo "postfix postfix/main_mailer_type select Internet Site" | debconf-set-selections \
  && echo "postfix postfix/mailname string mail.example.test" | debconf-set-selections \
  && apt-get update && apt-get install -y --no-install-recommends \
-    systemd systemd-sysv dbus iproute2 procps openssl ca-certificates curl swaks libnet-ssleay-perl ssl-cert \
+    systemd systemd-sysv dbus iproute2 procps openssl ca-certificates curl swaks libnet-ssleay-perl ssl-cert python3-dkim \
     mariadb-server postfix postfix-mysql dovecot-core dovecot-imapd dovecot-lmtpd dovecot-mysql rspamd \
     apache2 libapache2-mod-php certbot python3-certbot-apache php-mysql php-intl php-mbstring php-xml \
  && rm -rf /var/lib/apt/lists/*
