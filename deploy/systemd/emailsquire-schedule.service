@@ -1,6 +1,7 @@
 [Unit]
 Description=EmailSquire scheduler (artisan schedule:run)
 After=mariadb.service
+ConditionPathExists=!/var/lib/emailsquire/maintenance
 
 [Service]
 Type=oneshot

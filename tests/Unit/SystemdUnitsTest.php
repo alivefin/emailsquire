@@ -1,39 +1,35 @@
 <?php
 
-const UNIT_DIR = __DIR__.'/../../deploy/systemd';
+use Tests\Support\DeployFiles;
 
 /** @return array<string, array<string, array<string, string>>> */
 function systemdUnits(string $extension): array
 {
-    $units = [];
-    foreach (glob(UNIT_DIR."/*.{$extension}") ?: [] as $path) {
-        $parsed = parse_ini_file($path, true, INI_SCANNER_RAW);
-        expect($parsed)->toBeArray();
-        $units[basename($path)] = $parsed;
-    }
-
-    return $units;
+    return DeployFiles::units($extension);
 }
 
-it('ships the four service and timer pairs and the queue worker', function () {
+it('ships the four service and timer pairs, the queue worker and the console PHP-FPM', function () {
     expect(array_keys(systemdUnits('service')))->toBe([
-        'emailsquire-dkim.service', 'emailsquire-maildir-purge.service', 'emailsquire-maildir.service', 'emailsquire-queue.service', 'emailsquire-schedule.service',
+        'emailsquire-dkim.service', 'emailsquire-fpm.service', 'emailsquire-maildir-purge.service', 'emailsquire-maildir.service', 'emailsquire-queue.service', 'emailsquire-schedule.service',
     ]);
 });
 
 it('gives every service a timer of the same name, except long-running Type=simple ones', function () {
     foreach (systemdUnits('service') as $service => $unit) {
         if ($unit['Service']['Type'] === 'simple') {
-            expect(UNIT_DIR.'/'.basename($service, '.service').'.timer')->not->toBeFile();
+            expect(DeployFiles::path('systemd/'.basename($service, '.service').'.timer'))->not->toBeFile();
 
             continue;
         }
-        expect(UNIT_DIR.'/'.basename($service, '.service').'.timer')->toBeFile();
+        expect(DeployFiles::path('systemd/'.basename($service, '.service').'.timer'))->toBeFile();
     }
 });
 
 it('runs files that exist in the repo', function () {
     foreach (systemdUnits('service') as $name => $unit) {
+        if ($name === 'emailsquire-fpm.service') {
+            continue; // Runs the packaged /usr/sbin/php-fpm8.4, not a file of ours.
+        }
         expect($unit['Service']['ExecStart'])->toMatch('#^/usr/bin/php /opt/emailsquire/current/\S+#', $name);
         preg_match('#/opt/emailsquire/current/(\S+)#', $unit['Service']['ExecStart'], $match);
         expect(base_path($match[1]))->toBeFile();
@@ -62,7 +58,7 @@ it('runs the dkim helper as _rspamd with unix sockets only, writing only the key
         ->and($unit['Type'])->toBe('oneshot')
         ->and($unit['RestrictAddressFamilies'])->toBe('AF_UNIX')
         ->and($unit['ReadWritePaths'])->toBe('/var/lib/rspamd/dkim /etc/rspamd/emailsquire')
-        ->and(file_get_contents(UNIT_DIR.'/emailsquire-dkim.service'))->toContain('never /etc/rspamd')
+        ->and(file_get_contents(DeployFiles::path('systemd/emailsquire-dkim.service')))->toContain('never /etc/rspamd')
         ->and($unit['ExecStart'])->toBe('/usr/bin/php /opt/emailsquire/current/helpers/dkim.php run');
 });
 
@@ -73,6 +69,26 @@ it('runs the scheduler as emailsquire', function () {
         ->and($unit['ExecStart'])->toBe('/usr/bin/php /opt/emailsquire/current/artisan schedule:run')
         ->and($unit['ReadWritePaths'])->toBe('/var/lib/emailsquire/storage')
         ->and($unit['RestrictAddressFamilies'])->toBe('AF_UNIX AF_INET AF_INET6');
+});
+
+it('runs the console PHP-FPM as emailsquire, with the socket in its runtime directory and the Apache group', function () {
+    $unit = systemdUnits('service')['emailsquire-fpm.service']['Service'];
+
+    expect($unit['Type'])->toBe('simple')
+        ->and($unit['User'])->toBe('emailsquire')
+        ->and($unit['Group'])->toBe('emailsquire')
+        ->and($unit['SupplementaryGroups'])->toBe('www-data')
+        ->and($unit['Restart'])->toBe('on-failure')
+        ->and($unit['RuntimeDirectory'])->toBe('php/emailsquire')
+        ->and($unit['RuntimeDirectoryMode'])->toBe('0755')
+        ->and($unit['ReadWritePaths'])->toBe('/var/lib/emailsquire/storage')
+        ->and($unit['ExecStart'])->toBe('/usr/sbin/php-fpm8.4 --nodaemonize --fpm-config /etc/emailsquire/php-fpm.conf -c /etc/emailsquire/php.ini');
+});
+
+it('keeps every unit off while the maintenance marker exists', function () {
+    foreach ([...systemdUnits('service'), ...systemdUnits('timer')] as $name => $unit) {
+        expect($unit['Unit']['ConditionPathExists'] ?? null)->toBe('!/var/lib/emailsquire/maintenance', $name);
+    }
 });
 
 it('runs the queue worker as a restarting emailsquire service that may reach SMTP on 127.0.0.1', function () {

@@ -1,0 +1,36 @@
+[Unit]
+Description=EmailSquire PHP-FPM
+After=mariadb.service
+ConditionPathExists=!/var/lib/emailsquire/maintenance
+
+[Service]
+Type=simple
+User=emailsquire
+Group=emailsquire
+; Lets the master set the socket's group to www-data, the group of Apache's workers.
+; Do not add www-data to the emailsquire group or widen the permissions of .env.
+SupplementaryGroups=www-data
+Environment=PHP_INI_SCAN_DIR=/etc/php/8.4/fpm/conf.d
+ExecStart=/usr/sbin/php-fpm8.4 --nodaemonize --fpm-config /etc/emailsquire/php-fpm.conf -c /etc/emailsquire/php.ini
+; Creates /run/php/emailsquire for the socket.
+RuntimeDirectory=php/emailsquire
+RuntimeDirectoryMode=0755
+Restart=on-failure
+ReadWritePaths=/var/lib/emailsquire/storage
+; Not MemoryDenyWriteExecute: PHP's PCRE JIT needs W+X memory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

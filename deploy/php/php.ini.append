@@ -1,0 +1,10 @@
+
+; EmailSquire hardening (install.md section 6); these lines override the values above.
+; FPM-only: do not disable process functions for the CLI, queue timeouts use them.
+disable_functions = exec,shell_exec,system,passthru,proc_open,popen,pcntl_exec
+expose_php = Off
+zend.exception_ignore_args = On
+allow_url_include = Off
+session.use_strict_mode = 1
+post_max_size = 64K
+opcache.validate_timestamps = 0
