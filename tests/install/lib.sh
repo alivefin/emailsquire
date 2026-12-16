@@ -21,10 +21,14 @@
 #     }
 #     run_parts dry_run
 #
-# The first check or command that fails ends the scenario and names its line. Where Bash goes on anyway,
-# as after a failure in "$(...)" used as an argument, the scenario still fails at the end. So handle a
+# The first check or command that fails ends the scenario and names its line. Bash goes on after a failure
+# in "$(...)" used as an argument, but the scenario still fails at the end: lib.sh records failed
+# commands, and run.sh looks for Bash's own error messages, such as "unbound variable". So handle a
 # command that may fail, in the background too: `command || RC=$?` or `if command; then`. A failed
 # assert or `fail` always counts, even when its exit code is handled.
+# Not noticed in "$(...)" used as an argument: a bare `exit N`, and a Bash error whose message is
+# redirected, as in "$({ cat "$unset"; } 2>&1)". Assign to a variable first (x="$(...)"): then any failure
+# ends the scenario.
 #
 # A container cannot restart itself, so a scenario that needs a restart is split into several such
 # functions, its parts. Each one ends with `on_host restart`, except the last. run.sh restarts the

@@ -6,6 +6,7 @@
 #   tests/install/run.sh                 every scenario
 #   tests/install/run.sh host fresh      only these
 #   KEEP=1 tests/install/run.sh host     leave the container running, to look around in it
+#   tests/install/run.sh --save-logs     only save the logs of containers that a killed run left behind
 #
 # It installs the working tree as it is now, uncommitted and new files included (ignored files are not).
 # Composer and npm only run again when what they build from has changed.
@@ -182,6 +183,15 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Prints what Bash itself reported about a file of tests/install. An unset variable or another error in an
+# expansion inside "$(...)" ends only that subshell, without the ERR trap, and the scenario goes on; this
+# message is all there is. Not errors: a job that was killed ("line 5:   123 Killed ...") and warnings.
+# The path keeps out what the scripts under test print.
+bash_errors() {
+    grep -aE "$in_container/install/[^ :]+\.sh: line [0-9]+: " "$1" \
+        | grep -avE '\.sh: line [0-9]+: +([0-9]+ [A-Z]|warning: )' || true
+}
+
 # Runs the parts of one scenario until one fails or none is left. Returns 0 if all passed. The exit code
 # alone does not say so: Bash goes on after a failure in "$(...)" used as an argument, and a part can
 # exit too early. lib.sh therefore leaves files in $state_dir: failed, host-action and finished.
@@ -202,10 +212,17 @@ run_parts_of() {
                 ;;
             *) return 1 ;;
         esac
-        failures="$(docker exec "$container" sh -c "if [ -e $state_dir/failed ]; then cat $state_dir/failed; fi")" || return 1
+        # The file counts even if it is empty, as it is when the disk is full.
+        failures="$(docker exec "$container" sh -c "if [ -e $state_dir/failed ]; then echo failed; cat $state_dir/failed; fi")" || return 1
         if [ -n "$failures" ]; then
             error "the scenario went on after a failure:"
-            grep '^FAIL' <<< "$failures" >&2
+            grep '^FAIL' <<< "$failures" >&2 || echo 'it could not be recorded (is the disk full?); see above' >&2
+            return 1
+        fi
+        failures="$(bash_errors "$output")"
+        if [ -n "$failures" ]; then
+            error "the scenario went on after an error that Bash reported:"
+            printf '%s\n' "$failures" >&2
             return 1
         fi
         action="$(docker exec "$container" sh -c "if [ -e $state_dir/host-action ]; then cat $state_dir/host-action && rm $state_dir/host-action; fi")" || return 1
@@ -254,6 +271,18 @@ run_scenario() {
 }
 
 # ---------------------------------------------------------------------------------------------------
+
+# For CI: when a job is cancelled, the runner kills run.sh before it can save anything, but the container
+# goes on running.
+if [ "$*" = --save-logs ]; then
+    for container in $(docker ps -a --filter "label=$label=$repo_root" --format '{{.Names}}'); do
+        scenario="${container#emailsquire-install-}"
+        mkdir -p "$logs_dir/$scenario"
+        save_logs "$container" "$logs_dir/$scenario"
+        say "Saved the logs of $container"
+    done
+    exit 0
+fi
 
 if [ "$#" -eq 0 ]; then
     for file in "tests/install/$scenario_dir"/*.sh; do
