@@ -245,14 +245,43 @@ Extract the archive as root into a new directory there, such as /opt/emailsquire
     passed "release $version"
 }
 
-check_packages() {
+# Sets MISSING_PACKAGES. One that is not completely installed is missing as well, one on hold is not.
+find_missing_packages() {
     local package
+    MISSING_PACKAGES=()
     for package in "${PACKAGES[@]}"; do
         # shellcheck disable=SC2016 # dpkg-query's own placeholder
-        if [[ "$(dpkg-query -W -f '${Status}' "$package" 2> /dev/null || true)" != 'install ok installed' ]]; then
+        if [[ "$(dpkg-query -W -f '${db:Status-Status}' "$package" 2> /dev/null || true)" != installed ]]; then
             MISSING_PACKAGES+=("$package")
         fi
     done
+}
+
+# Prints the packages that dpkg has not finished installing or removing, one on each line, or fails. This is
+# not `dpkg --audit`, because that also lists every package that comes without checksums, for ever.
+unfinished_packages() {
+    local list
+    # shellcheck disable=SC2016 # dpkg-query's own placeholders
+    list="$(limited dpkg-query -W -f '${db:Status-Eflag} ${db:Status-Status} ${binary:Package}\n' 2> /dev/null)" || return 1
+    [[ -n "$list" ]] || return 1
+    list="$(awk '$1 != "ok" || $2 !~ /^(installed|config-files|not-installed)$/ { print $3 }' <<< "$list")"
+    # dpkg notes here what it is doing, and apt-get refuses to work while such a note is left.
+    if [[ -z "$list" && -n "$(find /var/lib/dpkg/updates -type f)" ]]; then list='(the last one it worked on)'; fi
+    printf '%s' "$list"
+}
+
+check_packages() {
+    local unfinished
+    find_missing_packages
+    # Only what setup itself began is for setup to finish.
+    if [[ "$INSTALL_KIND" == resume ]]; then return 0; fi
+    if ! unfinished="$(unfinished_packages)"; then
+        unchecked 'Whether all packages are completely installed' dpkg-query
+    elif [[ -n "$unfinished" ]]; then
+        problem "dpkg has not finished installing or removing these packages: $(plain "${unfinished//$'\n'/, }").
+If an installation is running now, such as an unattended upgrade, wait until it has ended. If not, it was interrupted. Finish it with: dpkg --configure -a
+If that reports errors, continue with: apt-get --fix-broken install"
+    fi
 }
 
 # owned_by USER DIRECTORY

@@ -28,6 +28,17 @@ refused_server() {
     [[ ! -e /var/spool/postfix/hold ]] || fail 'a check made a directory'
     install -d -o postfix -g root -m 0700 /var/spool/postfix/hold
 
+    # An installation of packages that somebody else began.
+    cp -p /var/lib/dpkg/status "$STATE_DIR/dpkg-status"
+    sed -i '/^Package: curl$/,/^$/s/^Status: .*/Status: install ok half-configured/' /var/lib/dpkg/status
+    unchanged 3 setup
+    says curl 'dpkg --configure -a'
+    cp -p "$STATE_DIR/dpkg-status" /var/lib/dpkg/status
+    # Some packages of other vendors come without checksums, which dpkg --audit complains about for ever.
+    mv /var/lib/dpkg/info/curl.md5sums "$STATE_DIR/"
+    unchanged 0 setup --dry-run
+    mv "$STATE_DIR/curl.md5sums" /var/lib/dpkg/info/
+
     python3 -m http.server --bind 127.0.0.1 8080 --directory /var/empty &> /dev/null &
     local listener=$!
     until port_answers 8080; do sleep 0.1; done
@@ -286,6 +297,17 @@ SQL
     says "https://$ADMIN_HOST" 'imap.example.test' 'port 8082' "REVOKE UPDATE ON emailsquire.helper_tasks FROM 'vmail'@'localhost'"
     assert_not_contains "$OUT" "FROM '_rspamd'@'localhost'"
     assert_not_contains "$OUT" 'pa ss'
+
+    # No program gets the password in its environment, also if the caller exported a variable with a name
+    # that setup uses itself.
+    cp /usr/bin/mariadb "$STATE_DIR/real-mariadb"
+    stub /usr/bin/mariadb "tr '\\0' '\\n' < /proc/\$\$/environ >> $STATE_DIR/environments" "exec $STATE_DIR/real-mariadb \"\$@\""
+    password=x value=x answer=x PROXY_OF_CALLER=x raw_setup --dry-run
+    unstub
+    assert_eq 0 "$RC"
+    assert_contains "$(< "$STATE_DIR/environments")" LC_ALL=C
+    assert_not_contains "$(< "$STATE_DIR/environments")" 'pa ss'
+    assert_not_contains "$(< "$STATE_DIR/environments")" PROXY_OF_CALLER
 
     # Our own file may have the API key, and Dovecot may listen on the port already.
     printf '%s\n' 'doveadm_api_key = ours' 'service doveadm {' '  inet_listener http {' '    listen = 127.0.0.1' \

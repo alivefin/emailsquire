@@ -78,6 +78,12 @@ dry_run() {
         grep -q "Reload.*$service" <<< "$OUT" || fail "the plan does not say that $service is reloaded"
     done
 
+    # A package that is on hold is installed as well.
+    apt-mark hold apache2 > /dev/null
+    unchanged 0 setup --dry-run
+    assert_not_contains "$(grep '^Install these packages' <<< "$OUT")" apache2
+    apt-mark unhold apache2 > /dev/null
+
     # Through the link that points to the release. There is no guide map on a fresh server.
     ln -s "$RELEASE_DIR" /opt/emailsquire/current
     mv /etc/rspamd/dkim_selectors.map "$STATE_DIR/"

@@ -25,43 +25,112 @@ update_package_lists() {
     printf '%s\n' "$out"
 }
 
-# Waits for the lock, because a simulation does not. If the last run of setup was stopped while it installed
-# packages, dpkg has to finish that first.
-settle_packages() {
+# Waits until no other installation runs, because a simulation does not. Whatever else this command finds is
+# looked at later.
+wait_for_dpkg() {
     local out
-    if out="$("${APT[@]}" check 2>&1)"; then return 0; fi
+    out="$("${APT[@]}" check 2>&1)" || true
     printf '%s\n' "$out"
-    [[ "$INSTALL_KIND" == resume && "$out" == *'dpkg was interrupted'* ]] || return 1
-    env DEBIAN_FRONTEND=noninteractive dpkg --force-confold --configure -a
+    [[ "$out" != *'dpkg frontend lock'* ]]
 }
 
+# tolerate CMD...: for a command whose failure is not the end, because the next one may still help.
+tolerate() { "$@" || printf 'It failed with exit code %s.\n' "$?"; }
+
+# What `apt-get install` with these arguments would do. Empty if it would fail.
 SIMULATION=''
 simulate_install() {
-    local code=0
-    SIMULATION="$("${APT[@]}" --simulate install "${MISSING_PACKAGES[@]}" 2>&1)" || code=$?
-    printf '%s\n' "$SIMULATION"
+    local out code=0
+    SIMULATION=''
+    out="$("${APT[@]}" --simulate install "$@" 2>&1)" || code=$?
+    printf '%s\n' "$out"
+    if ((code == 0)); then SIMULATION="$out"; fi
     return "$code"
 }
 
-step_packages() {
+# only_touches PACKAGE...: stops setup if SIMULATION removes a package or upgrades another one than these.
+only_touches() {
     local others
-    if ((${#MISSING_PACKAGES[@]} > 0)); then
-        run 'Updating the package lists' update_package_lists
-        run 'Checking the installed packages' settle_packages
-        run 'Looking at what the installation would change' simulate_install
-        # "Inst NAME [OLD VERSION] (NEW VERSION ..." is an upgrade.
-        others="$(awk '
-            $1 == "Remv" || $1 == "Purg" { print "    remove " $2 }
-            $1 == "Inst" && $3 ~ /^\[./ && $3 != "[]" { print "    upgrade " $2 }' <<< "$SIMULATION" | plain_lines)"
-        if [[ -n "$others" ]]; then
-            die "To install the missing packages, apt-get would have to change others of this server:
+    # "Inst NAME [OLD VERSION] (NEW VERSION ..." replaces an installed one. With equal versions it is only
+    # installed again.
+    others="$(awk -v own="$*" '
+        BEGIN { n = split(own, names, " "); for (i = 1; i <= n; i++) { sub(/:.*/, "", names[i]); is_own[names[i]] = 1 } }
+        { name = $2; sub(/:.*/, "", name) }
+        $1 == "Remv" || $1 == "Purg" { print "    remove " $2 }
+        $1 == "Inst" && $3 ~ /^\[./ && $3 != "[]" && !(name in is_own) && substr($3, 2, length($3) - 2) != substr($4, 2) {
+            print "    upgrade " $2
+        }' <<< "$SIMULATION" | plain_lines)"
+    if [[ -n "$others" ]]; then
+        die "To install the missing packages, apt-get would have to change others of this server:
 $others
 Setup does not do that on a mail server. Do it yourself at a good time, then run setup again:
-    apt-get install ${MISSING_PACKAGES[*]}"
+    apt-get install $(plain "$*")"
+    fi
+}
+
+UNFINISHED=()
+find_unfinished_packages() {
+    local list
+    list="$(unfinished_packages)" || die 'dpkg-query gave no answer about the installed packages. Run dpkg --audit to see why, then run setup again.'
+    UNFINISHED=()
+    if [[ -n "$list" ]]; then mapfile -t UNFINISHED <<< "$list"; fi
+}
+
+# Finishes what the last run of setup had begun when it was stopped. dpkg finishes the packages that are
+# unpacked. One that it was just unpacking has to be unpacked again, which needs apt-get, and apt-get does
+# not always manage without being told its name.
+repair_packages() {
+    local damaged=()
+    run 'Waiting until no other installation runs' wait_for_dpkg
+    find_unfinished_packages
+    if ((${#UNFINISHED[@]} == 0)); then return 0; fi
+    run 'Finishing the installation of packages that was interrupted' tolerate \
+        env DEBIAN_FRONTEND=noninteractive dpkg --force-confold --configure -a
+    find_unfinished_packages
+    if ((${#UNFINISHED[@]} == 0)); then return 0; fi
+
+    run 'Updating the package lists' update_package_lists
+    run 'Looking at what a repair would change' tolerate simulate_install --fix-broken
+    if [[ -n "$SIMULATION" ]]; then
+        only_touches "${MISSING_PACKAGES[@]}" "${UNFINISHED[@]}"
+        run 'Repairing the packages' tolerate "${APT[@]}" install --fix-broken
+    fi
+    # shellcheck disable=SC2016 # dpkg-query's own placeholders
+    mapfile -t damaged < <(dpkg-query -W -f '${db:Status-Eflag} ${binary:Package}\n' | sed -n 's/^reinstreq //p')
+    if ((${#damaged[@]} > 0)); then
+        run "Looking at what installing ${damaged[*]} again would change" simulate_install --reinstall "${damaged[@]}"
+        only_touches "${damaged[@]}"
+        run "Installing ${damaged[*]} again" "${APT[@]}" install --reinstall "${damaged[@]}"
+    fi
+    require_finished_packages
+}
+
+require_finished_packages() {
+    find_unfinished_packages
+    if ((${#UNFINISHED[@]} > 0)); then
+        die "These packages are still not completely installed: $(plain "${UNFINISHED[*]}"). See $LOG_FILE, and try: apt-get install --reinstall $(plain "${UNFINISHED[*]}")
+Then run setup again."
+    fi
+}
+
+step_packages() {
+    # The preflight has refused this on a server where setup had not begun.
+    if [[ "$INSTALL_KIND" == resume ]]; then
+        find_unfinished_packages
+        if ((${#UNFINISHED[@]} > 0)); then
+            repair_packages
+            find_missing_packages
         fi
+    fi
+    if ((${#MISSING_PACKAGES[@]} > 0)); then
+        run 'Updating the package lists' update_package_lists
+        run 'Waiting until no other installation runs' wait_for_dpkg
+        run 'Looking at what the installation would change' simulate_install "${MISSING_PACKAGES[@]}"
+        only_touches "${MISSING_PACKAGES[@]}"
         # This also starts Debian's own php8.4-fpm service. EmailSquire does not use it, and Apache goes on
         # running PHP as before, because Debian does not enable php8.4-fpm in Apache and neither does setup.
         run "Installing ${MISSING_PACKAGES[*]}" "${APT[@]}" install "${MISSING_PACKAGES[@]}"
+        require_finished_packages
     fi
     check_php
 }

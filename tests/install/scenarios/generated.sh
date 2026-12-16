@@ -59,6 +59,14 @@ installing() {
     assert_eq '0 six' "$RC $(< "$DEST")"
     assert_eq "$(sha256sum "$DEST")" "$(< "$GENERATED")"
 
+    # The same when there was no file before: the next release still has to recognise ours.
+    rm "$DEST" "$GENERATED"
+    library "mv() { command mv \"\$@\"; if [[ \"\$*\" == *\" $DEST\" ]]; then kill -9 \$\$; fi; }
+        install_generated $DEST 0640 root:mail <<< one"
+    assert_eq '137 one' "$RC $(< "$DEST")"
+    install_text two
+    assert_eq '0 two' "$RC $(< "$DEST")"
+
     # Changed by the operator.
     echo mine > "$DEST"
     install_text seven
