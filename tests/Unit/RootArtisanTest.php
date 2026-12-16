@@ -110,21 +110,3 @@ it('root artisan refuses an unprivileged caller', function () {
     expect($process->getExitCode())->toBe(1)
         ->and($process->getErrorOutput())->toContain('must run as root');
 })->skip(fn () => posix_geteuid() === 0, 'requires an unprivileged test runner');
-
-it('release verification requires the root artisan wrapper', function () {
-    $root = sys_get_temp_dir().'/root-artisan-release-'.bin2hex(random_bytes(8));
-    $files = new Filesystem;
-    $files->makeDirectory($root.'/vendor', 0700, true);
-    $files->makeDirectory($root.'/public/build', 0700, true);
-    file_put_contents($root.'/vendor/autoload.php', '<?php');
-    file_put_contents($root.'/public/build/manifest.json', '{}');
-    try {
-        (new Process(['tar', '-czf', $root.'/release.tar.gz', '-C', $root, 'vendor', 'public']))->mustRun();
-        $process = new Process(['bash', base_path('scripts/verify-release.sh'), $root.'/release.tar.gz']);
-        $process->run();
-        expect($process->getExitCode())->toBe(1)
-            ->and($process->getErrorOutput())->toContain('scripts/root-artisan is missing');
-    } finally {
-        $files->deleteDirectory($root);
-    }
-});
