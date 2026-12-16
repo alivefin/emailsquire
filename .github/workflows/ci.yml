@@ -109,7 +109,10 @@ jobs:
           cache: npm
       - run: tests/install/self-test.sh
       - run: tests/install/run.sh
-      - if: failure() || cancelled() # a job that runs out of time counts as cancelled
+      # A job that runs out of time counts as cancelled. Its tests were killed, but the container still runs.
+      - if: failure() || cancelled()
+        run: tests/install/run.sh --save-logs
+      - if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: install-logs
