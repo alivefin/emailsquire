@@ -4,6 +4,8 @@
 # the rest. Like root-artisan it trusts nothing from the caller's environment: -p ignores BASH_ENV and
 # inherited shell functions, and commands are looked up only in the system directories.
 set -Eeuo pipefail
+# With `bash -x` every secret that is read or made below would appear in the terminal.
+set +x
 shopt -s inherit_errexit
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # Plain messages and byte order from every program, because the checks read their output.
@@ -17,6 +19,8 @@ RELEASE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 . "$RELEASE_DIR/scripts/setup/lib.sh"
 # shellcheck source=scripts/setup/preflight.sh
 . "$RELEASE_DIR/scripts/setup/preflight.sh"
+# shellcheck source=scripts/setup/steps.sh
+. "$RELEASE_DIR/scripts/setup/steps.sh"
 
 # A command that fails where no failure was expected. A subshell only ends; the shell around it reports.
 trap 'unexpected_failure "$?" "${BASH_SOURCE[0]##*/}:$LINENO"' ERR
@@ -111,6 +115,17 @@ fi
 
 # Only from here on is anything written.
 open_log
+# The database of a finished installation holds data, whoever created it. From here on that counts for the
+# next run as well, if this one is stopped.
+if [[ "$INSTALL_KIND" == existing ]]; then state_set schema_created 0; fi
+state_set state setup-started
 save_settings
-die "This version of emailsquire-setup can check the server but cannot install EmailSquire yet. Follow the install guide: $INSTALL_GUIDE
-Only your answers ($CONF_FILE) and the log ($LOG_FILE) were saved."
+say ''
+step_packages
+step_user
+step_links
+step_env
+step_database
+step_caches
+die "This version of emailsquire-setup cannot finish the installation yet. The app, its settings and its database are in place, but Dovecot, rspamd and Apache do not know it yet, and nothing serves the console.
+Continue with step 7 of the quick install in the install guide: $INSTALL_GUIDE"

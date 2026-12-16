@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # What emailsquire-setup does before it changes anything: its options and questions, the plan and
-# --dry-run. Only the last function confirms a run. preflight-refusals.sh has the checks of the server.
+# --dry-run. Only the last function confirms runs, which end at the packages. preflight-refusals.sh has
+# the checks of the server.
 # shellcheck source=tests/install/lib.sh
 . "$(dirname "$0")/../lib.sh"
 # shellcheck source=tests/install/preflight-lib.sh
@@ -166,11 +167,33 @@ library() {
     rm -r /etc/emailsquire /var/lib/emailsquire /var/log/emailsquire-setup.log
 }
 
+# apt_answers LINE: from here on apt-get installs nothing. It says LINE when it has to simulate.
+apt_answers() {
+    stub /usr/bin/apt-get "echo \"\$*\" >> $STATE_DIR/apt-calls" "[[ \"\$*\" != *--simulate* ]] || echo '$1'"
+}
+
 confirmed() {
+    # The first step fails, so nothing but the state, the answers and the log is written.
+    stub /usr/bin/apt-get 'echo "E: no network"' 'exit 100'
     # shellcheck disable=SC2119 # no more options than its own
     setup
+    unstub
     assert_eq 1 "$RC"
-    says 'cannot install'
+    says 'E: no network' 'run setup again'
+    assert_eq state=setup-started "$(< "$STATE_FILE")"
+    # Other packages of a mail server are neither removed nor upgraded.
+    local line
+    for line in 'Remv postfix [3.10.5-1]' 'Inst postfix [3.10.5-1] (3.10.6-1 Debian:13/stable [arm64])'; do
+        apt_answers "$line"
+        # shellcheck disable=SC2119
+        setup
+        unstub
+        assert_eq 1 "$RC"
+        says postfix
+    done
+    assert_not_contains "$(grep -v -e --simulate "$STATE_DIR/apt-calls")" ' install '
+    if getent passwd emailsquire; then fail 'setup went on without its packages'; fi
+
     assert_eq 'root:root 600' "$(stat -c '%U:%G %a' /etc/emailsquire/setup.conf)"
     assert_eq 'root:root 600' "$(stat -c '%U:%G %a' /var/log/emailsquire-setup.log)"
     assert_contains "$(< /var/log/emailsquire-setup.log)" "$DKIM_CONF"

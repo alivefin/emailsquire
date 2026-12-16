@@ -137,6 +137,20 @@ delete_john() {
     mariadb mailserver -e "DELETE FROM virtual_users WHERE email = 'john@example.org'"
 }
 
+# stub PROGRAM [LINE...]: PROGRAM, a full path, is replaced by a script of these lines until unstub.
+STUBS=()
+stub() {
+    local file="$STATE_DIR/stub-${1##*/}"
+    { echo '#!/bin/bash'; printf '%s\n' "${@:2}"; } > "$file"
+    chmod 0755 "$file"
+    mount --bind "$file" "$1"
+    STUBS+=("$1")
+}
+unstub() {
+    umount "${STUBS[@]}"
+    STUBS=()
+}
+
 # ---------------------------------------------------------------------------------------------------
 # EmailSquire
 
@@ -156,6 +170,12 @@ extract_release() {
     printf '%s\n' "$dir"
 }
 
+# What setup runs emailsquire-setup with, for a scenario that has to start it in another way.
+SETUP_OPTIONS=(
+    --yes --admin-host="$ADMIN_HOST" --mail-host="$MAIL_HOST" --admin-email="$ADMIN_EMAIL"
+    --cert="$CERT_DIR/$ADMIN_HOST.crt" --key="$CERT_DIR/$ADMIN_HOST.key"
+)
+
 # setup [ARG...]: runs emailsquire-setup with --yes and the test names, without a terminal. ARGs come
 # last. Its output, stdout and stderr together, is in $OUT and its exit code in $RC; a failure does not
 # end the scenario. It runs from $RELEASE_DIR if that is set, else from extract_release's directory.
@@ -163,9 +183,7 @@ setup() {
     local dir="${RELEASE_DIR:-}"
     [[ -n "$dir" ]] || dir="$(extract_release '')"
     RC=0
-    OUT="$("$dir/scripts/emailsquire-setup" --yes --admin-host="$ADMIN_HOST" --mail-host="$MAIL_HOST" \
-        --admin-email="$ADMIN_EMAIL" --cert="$CERT_DIR/$ADMIN_HOST.crt" --key="$CERT_DIR/$ADMIN_HOST.key" \
-        "$@" < /dev/null 2>&1)" || RC=$?
+    OUT="$("$dir/scripts/emailsquire-setup" "${SETUP_OPTIONS[@]}" "$@" < /dev/null 2>&1)" || RC=$?
     printf 'emailsquire-setup %s: exit code %s\n' "$*" "$RC"
     indent <<< "$OUT"
 }

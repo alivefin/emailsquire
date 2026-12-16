@@ -926,7 +926,8 @@ planned_files() {
     for unit in "$RELEASE_DIR"/deploy/systemd/*; do echo "/etc/systemd/system/${unit##*/}"; done
     printf '%s\n' /etc/fail2ban/filter.d/emailsquire.conf /etc/fail2ban/jail.d/emailsquire.conf \
         /opt/emailsquire/current "$STATE_FILE" /var/lib/emailsquire/storage /var/lib/emailsquire/cache \
-        /var/vmail/.emailsquire-trash /var/backups/emailsquire /var/log/emailsquire-setup.log
+        /var/vmail/.emailsquire-trash /var/lib/rspamd/dkim /etc/rspamd/emailsquire \
+        /var/backups/emailsquire /var/log/emailsquire-setup.log
 }
 
 show_plan() {
@@ -934,7 +935,7 @@ show_plan() {
     while IFS= read -r file; do
         if [[ ! -e "$file" && ! -L "$file" ]]; then
             create+=("$file")
-        elif [[ "$file" == /etc/* && "$file" != "$CONF_FILE" ]]; then
+        elif [[ "$file" == /etc/* && "$file" != "$CONF_FILE" && ! -d "$file" ]]; then
             keep+=("$file")
         fi
     done < <(planned_files)
