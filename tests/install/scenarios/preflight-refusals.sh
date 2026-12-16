@@ -196,20 +196,6 @@ refused_accounts() {
     done
 }
 
-# stub PROGRAM [LINE...]: PROGRAM, a full path, is replaced by a script of these lines until unstub.
-STUBS=()
-stub() {
-    local file="$STATE_DIR/stub-${1##*/}"
-    { echo '#!/bin/bash'; printf '%s\n' "${@:2}"; } > "$file"
-    chmod 0755 "$file"
-    mount --bind "$file" "$1"
-    STUBS+=("$1")
-}
-unstub() {
-    umount "${STUBS[@]}"
-    STUBS=()
-}
-
 # A check that gives no answer must not count as passed.
 unchecked() {
     local program

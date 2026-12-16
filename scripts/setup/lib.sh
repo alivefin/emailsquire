@@ -105,12 +105,20 @@ When the cause is fixed, run setup again: it continues where it stopped."
 # ---------------------------------------------------------------------------------------------------
 # Running things
 
-# as_app CMD...: as the service user, in / and without the caller's environment.
-as_app() {
-    (cd / && exec runuser -u emailsquire -- env -i PATH="$PATH" HOME=/ LANG=C.UTF-8 TERM="${TERM:-dumb}" "$@")
+# as_user USER CMD...: as another user, in / and without the caller's environment. What CMD creates is
+# closed to everyone else.
+as_user() {
+    (umask 077 && cd / && exec runuser -u "$1" -- env -i PATH="$PATH" HOME=/ LANG=C.UTF-8 TERM="${TERM:-dumb}" "${@:2}")
 }
+# Everything inside the service user's own directories is done with this. That user could put a link there,
+# and root would follow it.
+as_app() { as_user emailsquire "$@"; }
 artisan_app() { as_app /usr/bin/php "$RELEASE_DIR/artisan" "$@"; }
-artisan_root() { "$RELEASE_DIR/scripts/root-artisan" "$@"; }
+# Without the caller's environment, because root-artisan takes the database to change from it if it is there.
+# A run that is killed leaves root-artisan's directory in /tmp. It stays until the next restart or until
+# systemd-tmpfiles removes it: it holds no secret, and deleting by name in a directory that everyone can
+# write to is a greater risk than a few kilobytes.
+artisan_root() { env -i PATH="$PATH" TERM="${TERM:-dumb}" "$RELEASE_DIR/scripts/root-artisan" "$@"; }
 
 # limited CMD...: for a program that only has to answer a question but could hang. After 30 seconds it is
 # stopped, which counts as a failure (exit code 124 or 137). CMD cannot be a function.
@@ -144,18 +152,29 @@ value_in() {
 # Keys: state, version, schema_created, migration.
 state_get() { value_in "$STATE_FILE" "$1"; }
 
-# state_set KEY VALUE: replaces the file in one step, so that a power cut leaves the old or the new one.
-state_set() {
-    local dir="${STATE_FILE%/*}"
+# save_own FILE CONTENT: replaces a file of setup's own in one step, so that a power cut leaves the old or
+# the new one.
+save_own() {
+    local dir="${1%/*}"
     install -d -o root -g root -m 0755 "$dir"
-    {
-        if [[ -f "$STATE_FILE" ]]; then grep -v "^$1=" "$STATE_FILE" || true; fi
-        printf '%s=%s\n' "$1" "$2"
-    } > "$STATE_FILE.new"
-    chmod 0644 "$STATE_FILE.new"
-    sync "$STATE_FILE.new"
-    mv -f "$STATE_FILE.new" "$STATE_FILE"
+    printf '%s\n' "$2" > "$1.new"
+    chmod 0644 "$1.new"
+    sync "$1.new"
+    mv -fT "$1.new" "$1"
     sync "$dir"
+}
+
+# state_set KEY VALUE: the other lines stay as and where they are, so a run that changes no value leaves
+# the same file.
+state_set() {
+    local content file="$STATE_FILE"
+    [[ -f "$file" ]] || file=/dev/null
+    content="$(awk -v key="$1" -v value="$2" '
+        index($0, key "=") == 1 { if (!done) print key "=" value; done = 1; next }
+        { print }
+        END { if (!done) print key "=" value }
+    ' "$file")"
+    save_own "$STATE_FILE" "$content"
 }
 
 # env_get KEY: prints a value of .env, read as the app reads it. Returns 1 if the key is not there and 2 or
@@ -175,6 +194,102 @@ env_get() {
         if (! isset($values[$argv[3]])) { exit(1); }
         echo $values[$argv[3]];
     ' -- "$RELEASE_DIR" "$ENV_FILE" "$1" 2> /dev/null
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Files made from the templates in deploy/
+
+# What render puts in place of @NAME@. An array, because Bash never hands one to the programs it starts: an
+# ordinary variable is handed on if the caller's environment has one of the same name.
+declare -A VALUES=()
+
+# render TEMPLATE: prints TEMPLATE with every @NAME@ replaced by VALUES[NAME] as it is. Fails if VALUES has
+# no such name, or if a value has a newline or another control character, which could add a line to the file.
+# It may have printed a part by then, so use the result only if it succeeds. Bash does all of it itself: an
+# argument of sed or another program would be in the process list.
+render() {
+    local line name done_part
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        done_part=''
+        while [[ "$line" =~ @([A-Z][A-Z0-9_]*)@ ]]; do
+            name="${BASH_REMATCH[1]}"
+            if [[ ! -v "VALUES[$name]" ]]; then
+                complain "error: $1 needs a value for @$name@, and setup has none."
+                return 1
+            fi
+            if [[ "${VALUES[$name]}" == *[[:cntrl:]]* ]]; then
+                complain "error: the value for @$name@ in $1 has a control character."
+                return 1
+            fi
+            # What was filled in is not looked at again: it may contain @ itself.
+            done_part+="${line%%"@$name@"*}${VALUES[$name]}"
+            line="${line#*"@$name@"}"
+        done
+        printf '%s%s\n' "$done_part" "$line" || return 1
+    done < "$1"
+}
+
+# The files that install_generated wrote, as lines of sha256sum. A path can have two lines for a moment.
+GENERATED_FILE=/var/lib/emailsquire/generated
+
+hash_of() { sha256sum < "$1" | cut -d ' ' -f 1; }
+
+# generated_hashes PATH
+generated_hashes() {
+    [[ -f "$GENERATED_FILE" ]] || return 0
+    wanted="$1" awk 'substr($0, 67) == ENVIRON["wanted"] { print substr($0, 1, 64) }' "$GENERATED_FILE"
+}
+
+# record_generated PATH HASH...: these are now the only hashes of PATH.
+record_generated() {
+    local path="$1" content='' hash
+    shift
+    if [[ "$(generated_hashes "$path")" == "$(printf '%s\n' "$@")" ]]; then return 0; fi
+    if [[ -f "$GENERATED_FILE" ]]; then
+        content="$(unwanted="$path" awk 'substr($0, 67) != ENVIRON["unwanted"]' "$GENERATED_FILE")"
+    fi
+    for hash in "$@"; do content+="${content:+$'\n'}$hash  $path"; done
+    save_own "$GENERATED_FILE" "$content"
+}
+
+# install_generated DEST MODE OWNER:GROUP: writes stdin to DEST, for a file that no running service reads
+# yet. A DEST that the operator has changed is kept and the difference is shown, so never use it for a file
+# with a secret. Do not pipe render into it: half a file would be installed before render's failure counts.
+install_generated() {
+    local dest="$1" mode="$2" owner="$3" new="$1.emailsquire-new" hash old difference
+    install -o "${owner%:*}" -g "${owner#*:}" -m "$mode" /dev/null "$new"
+    cat > "$new"
+    [[ -s "$new" ]] || die "there is no content for $dest. This is a bug in setup."
+    if [[ -L "$dest" ]] || [[ -e "$dest" && ! -f "$dest" ]]; then
+        rm -f "$new"
+        say "$dest is a link or not a file, so it is left as it is."
+        return 0
+    fi
+    hash="$(hash_of "$new")"
+    if [[ -f "$dest" ]]; then
+        old="$(hash_of "$dest")"
+        if [[ "$old" == "$hash" ]]; then
+            rm -f "$new"
+            chown "$owner" "$dest"
+            chmod "$mode" "$dest"
+            record_generated "$dest" "$hash"
+            return 0
+        fi
+        if ! grep -qxF "$old" <<< "$(generated_hashes "$dest")"; then
+            # diff exits 1 when there is a difference.
+            difference="$(diff -u --label "$dest (kept)" --label "$dest (of this release)" "$dest" "$new" | plain_lines)" || true
+            rm -f "$new"
+            say "$dest was changed on this server and is kept. The difference to the one of this release:" "$difference"
+            return 0
+        fi
+        # Both until the file is replaced: a run that is stopped here must not take either of them for the
+        # operator's.
+        record_generated "$dest" "$old" "$hash"
+    fi
+    sync "$new"
+    mv -fT "$new" "$dest"
+    sync "${dest%/*}"
+    record_generated "$dest" "$hash"
 }
 
 # ---------------------------------------------------------------------------------------------------
