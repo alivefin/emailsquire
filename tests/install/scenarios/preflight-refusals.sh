@@ -7,13 +7,17 @@
 
 refusals() {
     prepare_release
-    unchanged 3 setup
-    says 'john@example.org' 'published password'
-
-    # From here on that is not a problem, except where a case puts john back.
     mariadb-dump mailserver > "$STATE_DIR/with-john.sql"
+    group demo_mailbox
+    # From here on that is not a problem, except where a case puts john back.
     delete_john
     group notices_changes refused_server refused_sites refused_accounts unchecked existing_install
+}
+
+# On the server as the guide leaves it.
+demo_mailbox() {
+    unchanged 3 setup
+    says 'john@example.org' 'published password'
 }
 
 refused_server() {
@@ -147,7 +151,26 @@ refused_sites() {
     sed -i 's/:8443/:443/' "$odd"
     printf '%s\n' '<VirtualHost 192.0.2.7:443>' "ServerName $ADMIN_HOST" '</VirtualHost>' > /etc/apache2/sites-enabled/emailsquire.conf
     unchanged 0 setup --dry-run
-    rm "$odd" /etc/apache2/sites-enabled/emailsquire.conf
+    rm /etc/apache2/sites-enabled/emailsquire.conf
+
+    # A site for the server itself, such as a status page, keeps nobody from the console.
+    for where in 127.0.0.1:80 127.0.0.1:443 127.0.1.1:443 '[::1]:443' '[::ffff:127.0.0.1]:443' localhost:80 '127.0.0.1:*'; do
+        printf '%s\n' "<VirtualHost $where>" 'ServerName status.example' '</VirtualHost>' > "$odd"
+        unchanged 0 setup --dry-run
+    done
+    # With the console's name it would answer for the console on the server itself, wherever its file sorts.
+    for where in "ServerName $ADMIN_HOST" "ServerAlias $ADMIN_HOST" 'ServerAlias *.example.test'; do
+        printf '%s\n' '<VirtualHost 127.0.0.1:443>' 'ServerName status.example' "$where" '</VirtualHost>' > "$odd"
+        unchanged 3 setup
+        says "$ADMIN_HOST is already used by" "$odd"
+        assert_not_contains "$OUT" '<VirtualHost'
+    done
+    # With a public address as well, only that address is a problem.
+    printf '%s\n' '<VirtualHost 127.0.0.1:443 192.0.2.7:443>' 'ServerName status.example' '</VirtualHost>' > "$odd"
+    unchanged 3 setup
+    says "192.0.2.7:443 in $odd"
+    assert_not_contains "$OUT" 127.0.0.1:443
+    rm "$odd"
 }
 
 refused_accounts() {
@@ -220,6 +243,19 @@ unchecked() {
     stub /usr/sbin/dovecot 'echo'
     unchanged 3 setup --dry-run
     could_not_check 'port 8080' 'Apache sites' 'DKIM selectors' 'Dovecot version'
+    unstub
+
+    # Something else than a list of listeners, also after the heading of one, and a list without a heading.
+    local heading='State Recv-Q Send-Q Local Address:Port Peer Address:Port Process' text
+    for text in 'hello world' "$heading"$'\n''hello world' 'LISTEN 0 5 127.0.0.1:9 0.0.0.0:*'; do
+        stub /usr/bin/ss "printf '%s\n' '$text'"
+        unchanged 3 setup --dry-run
+        could_not_check 'port 8080'
+        unstub
+    done
+    # A heading alone is a valid answer: nothing listens.
+    stub /usr/bin/ss "echo '$heading'"
+    unchanged 0 setup --dry-run
     unstub
     kill "$listener"
     wait "$listener" || true

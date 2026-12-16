@@ -389,8 +389,11 @@ check_doveadm() {
 
 check_doveadm_port() {
     local port="$1" listeners line address process advice
-    # A mail server always has listeners, so an empty list is no answer.
-    if ! listeners="$(limited ss -H -ltnp 2> /dev/null)" || [[ -z "$listeners" ]]; then
+    # The heading shows that a list without listeners is an answer too. Anything else in it is not.
+    if ! listeners="$(limited ss -ltnp 2> /dev/null)" || ! awk '
+        NR == 1 { if ($1 != "State" || !/Local Address:Port/) bad = 1; next }
+        $1 != "LISTEN" || NF < 5 { bad = 1 }
+        END { exit (NR == 0 || bad) }' <<< "$listeners"; then
         unchecked "Whether port $port is free for Dovecot's API" 'ss -ltnp'
         return
     fi
@@ -512,6 +515,9 @@ list_sites() {
     done
 }
 
+# is_loopback ADDRESS:PORT, as Apache prints it: only the server itself can connect to it.
+is_loopback() { [[ "$1" == 127.* || "$1" == '[::1]:'* ]]; }
+
 # Looks for other sites that answer for the console's name, or that keep visitors from it.
 check_site_name() {
     local address kind name file ours='' used=() bound=() before="${#PROBLEMS[@]}"
@@ -529,15 +535,20 @@ check_site_name() {
         if [[ "$kind" != wild ]]; then
             if [[ "$name" == "$ADMIN_HOST" ]]; then used+=("$(plain "$file")"); fi
         # Apache takes the first site that matches, so a wildcard counts if its site is read before ours and
-        # has the same address. In the pattern * and ? mean the same to Apache and Bash, and no other
-        # character that it can have here is special.
-        elif [[ ( "$address" == '*:80' || "$address" == '*:443' || "$ours" == *" $address "* ) \
-            && ! ( "$file" == /etc/apache2/sites-enabled/* && "$file" > "$SITE_LINK" ) && "$name" =~ ^[a-z0-9.*?_-]+$ ]]; then
+        # has the same address. On a loopback address ours is not in the way, so there it always counts. In
+        # the pattern * and ? mean the same to Apache and Bash, and no other character that it can have here
+        # is special.
+        elif [[ "$name" =~ ^[a-z0-9.*?_-]+$ ]] && { is_loopback "$address" \
+            || [[ ( "$address" == '*:80' || "$address" == '*:443' || "$ours" == *" $address "* ) \
+                && ! ( "$file" == /etc/apache2/sites-enabled/* && "$file" > "$SITE_LINK" ) ]]; }; then
             # shellcheck disable=SC2053
             if [[ "$ADMIN_HOST" == $name ]]; then used+=("$(plain "$file") (as $name)"); fi
         fi
-        # Connections to an address that has a site of its own never reach a site on *:80 or *:443.
-        if [[ "$kind" == name && "$address" != '*:'* && "$address" =~ :(80|443|\*)$ && "$ours" != *" $address "* ]]; then
+        # Connections to an address that has a site of its own never reach a site on *:80 or *:443. On a
+        # loopback address that is harmless, and such a site may be meant for the server alone: it must not
+        # be moved to *.
+        if [[ "$kind" == name && "$address" != '*:'* && "$address" =~ :(80|443|\*)$ && "$ours" != *" $address "* ]] \
+            && ! is_loopback "$address"; then
             bound+=("$address in $(plain "$file")")
         fi
     done <<< "$SITES"
