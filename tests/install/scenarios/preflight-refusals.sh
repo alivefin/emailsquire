@@ -309,6 +309,19 @@ SQL
     assert_not_contains "$(< "$STATE_DIR/environments")" 'pa ss'
     assert_not_contains "$(< "$STATE_DIR/environments")" PROXY_OF_CALLER
 
+    # Bash's own variables, exported by the caller: these two, and then all of them. Some lose their meaning
+    # when they are unset.
+    local names exported
+    names="$(env -i /bin/bash -pc 'compgen -v' | grep -vxE '_|PATH|PPID|BASH_VERSINFO|SHELLOPTS|BASHOPTS')"
+    names+=' BASH_XTRACEFD BASH_COMPAT BASH_SUBSHELL FUNCNAME FUNCNEST TMOUT GLOBIGNORE POSIXLY_CORRECT '
+    for exported in EUID=1 BASH_XTRACEFD=1 "${names//[[:space:]]/=1 }"; do
+        RC=0
+        # shellcheck disable=SC2086 # several arguments
+        OUT="$(env $exported "$RELEASE_DIR/scripts/emailsquire-setup" --dry-run < /dev/null 2>&1)" || RC=$?
+        [[ "$RC" == 0 && "$OUT" == *'This was a dry run'* && "$OUT" != *scripts/* ]] \
+            || fail "with $exported in the environment (exit code $RC):"$'\n'"$(indent <<< "$OUT")"
+    done
+
     # Our own file may have the API key, and Dovecot may listen on the port already.
     printf '%s\n' 'doveadm_api_key = ours' 'service doveadm {' '  inet_listener http {' '    listen = 127.0.0.1' \
         '    port = 8082' '  }' '}' > /etc/dovecot/conf.d/99-emailsquire.conf

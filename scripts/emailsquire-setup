@@ -9,15 +9,20 @@ set +x
 shopt -s inherit_errexit
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # Nothing else of the caller's environment is kept. Bash would hand every exported variable on to the
-# programs it starts, also after one of the same name below got a secret as its value. Some of Bash's own
-# cannot be unset, so the export is taken back first.
+# programs it starts, also after one of the same name below got a secret as its value.
 for name in $(compgen -e); do
     case "$name" in
-        PATH | TERM) ;;
-        *)
-            export -n "${name?}"
-            unset -v "$name" 2> /dev/null || true
-            ;;
+        PATH | TERM) continue ;;
+    esac
+    export -n "${name?}"
+    case "$name" in
+        BASH_COMPAT) unset -v "$name" ;;
+        # Bash's own are not unset: most would lose their meaning for good, and with BASH_XTRACEFD Bash
+        # closes the descriptor that it names.
+        BASH* | COMP_WORDBREAKS | DIRSTACK | EPOCH* | EUID | FUNCNAME | GROUPS | HISTCMD | HOSTNAME | HOSTTYPE | \
+            IFS | LINENO | MACHTYPE | OPTARG | OPTERR | OPTIND | OSTYPE | PIPESTATUS | PPID | PS4 | RANDOM | \
+            SECONDS | SHELLOPTS | SRANDOM | UID | _) ;;
+        *) unset -v "$name" ;;
     esac
 done
 # Plain messages and byte order from every program, because the checks read their output.
@@ -26,8 +31,9 @@ HOME=/root
 export PATH LC_ALL HOME
 umask 022
 
-# The real path, so that running it through /opt/emailsquire/current works too.
-RELEASE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# The real path, so that running it through /opt/emailsquire/current works too. From $0, because the caller
+# can export a BASH_SOURCE that Bash then believes; the same is true of EUID below.
+RELEASE_DIR="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
 # shellcheck source=scripts/setup/lib.sh
 . "$RELEASE_DIR/scripts/setup/lib.sh"
 # shellcheck source=scripts/setup/preflight.sh
@@ -104,7 +110,7 @@ fi
 if [[ "$ASSUME_YES" == no && "$DRY_RUN" == no && ! -t 0 ]]; then
     usage_error 'there is no terminal to ask for confirmation on; pass --yes and the options, or --dry-run'
 fi
-if ((EUID != 0)); then
+if [[ "$(id -u)" != 0 ]]; then
     refuse 'emailsquire-setup must run as root.'
 fi
 

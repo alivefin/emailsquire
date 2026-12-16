@@ -48,75 +48,78 @@ simulate_install() {
     return "$code"
 }
 
-# only_touches PACKAGE...: stops setup if SIMULATION removes a package or upgrades another one than these.
+# only_touches COMMAND [PACKAGE...]: stops setup if SIMULATION removes a package or changes the version of
+# another one than these. COMMAND is what the owner can run instead.
 only_touches() {
     local others
     # "Inst NAME [OLD VERSION] (NEW VERSION ..." replaces an installed one. With equal versions it is only
     # installed again.
-    others="$(awk -v own="$*" '
-        BEGIN { n = split(own, names, " "); for (i = 1; i <= n; i++) { sub(/:.*/, "", names[i]); is_own[names[i]] = 1 } }
-        { name = $2; sub(/:.*/, "", name) }
+    others="$(awk -v own="${*:2}" '
+        BEGIN { n = split(own, names, " "); for (i = 1; i <= n; i++) is_own[names[i]] = 1 }
         $1 == "Remv" || $1 == "Purg" { print "    remove " $2 }
-        $1 == "Inst" && $3 ~ /^\[./ && $3 != "[]" && !(name in is_own) && substr($3, 2, length($3) - 2) != substr($4, 2) {
-            print "    upgrade " $2
+        $1 == "Inst" && $3 ~ /^\[./ && $3 != "[]" && !($2 in is_own) {
+            old = substr($3, 2, length($3) - 2); new = substr($4, 2)
+            if (old != new) print "    upgrade " $2 " from " old " to " new
         }' <<< "$SIMULATION" | plain_lines)"
     if [[ -n "$others" ]]; then
-        die "To install the missing packages, apt-get would have to change others of this server:
+        die "To install what EmailSquire needs, apt-get would have to change other packages of this server:
 $others
 Setup does not do that on a mail server. Do it yourself at a good time, then run setup again:
-    apt-get install $(plain "$*")"
+    $(plain "$1")"
     fi
 }
 
-UNFINISHED=()
-find_unfinished_packages() {
-    local list
-    list="$(unfinished_packages)" || die 'dpkg-query gave no answer about the installed packages. Run dpkg --audit to see why, then run setup again.'
-    UNFINISHED=()
-    if [[ -n "$list" ]]; then mapfile -t UNFINISHED <<< "$list"; fi
+# The packages that SIMULATION adds to the server, as apt-get names them.
+added_packages() { awk '$1 == "Inst" && ($3 !~ /^\[/ || $3 == "[]") { print $2 }' <<< "$SIMULATION" | paste -s -d ' '; }
+
+# The same as in the preflight, because an installation that was running then may have left something.
+look_for_unfinished_packages() {
+    find_unfinished_packages || die 'dpkg-query gave no answer about the installed packages. Run dpkg --audit to see why, then run setup again.'
+    if ((${#FOREIGN[@]} > 0)); then die "$(unfinished_advice "${FOREIGN[@]}")"; fi
 }
 
-# Finishes what the last run of setup had begun when it was stopped. dpkg finishes the packages that are
-# unpacked. One that it was just unpacking has to be unpacked again, which needs apt-get, and apt-get does
-# not always manage without being told its name.
+# Finishes what the last run of setup had begun when it was stopped, and no more than that. dpkg finishes the
+# packages that are unpacked. One that it was just unpacking has to be unpacked again, which needs apt-get,
+# and apt-get does not always manage without being told its name.
 repair_packages() {
-    local damaged=()
+    local own damaged
     run 'Waiting until no other installation runs' wait_for_dpkg
-    find_unfinished_packages
+    look_for_unfinished_packages
     if ((${#UNFINISHED[@]} == 0)); then return 0; fi
     run 'Finishing the installation of packages that was interrupted' tolerate \
         env DEBIAN_FRONTEND=noninteractive dpkg --force-confold --configure -a
-    find_unfinished_packages
+    look_for_unfinished_packages
     if ((${#UNFINISHED[@]} == 0)); then return 0; fi
 
+    read -ra own <<< "$(state_get packages)"
     run 'Updating the package lists' update_package_lists
     run 'Looking at what a repair would change' tolerate simulate_install --fix-broken
     if [[ -n "$SIMULATION" ]]; then
-        only_touches "${MISSING_PACKAGES[@]}" "${UNFINISHED[@]}"
+        only_touches 'apt-get --fix-broken install' "${own[@]}"
         run 'Repairing the packages' tolerate "${APT[@]}" install --fix-broken
     fi
-    # shellcheck disable=SC2016 # dpkg-query's own placeholders
-    mapfile -t damaged < <(dpkg-query -W -f '${db:Status-Eflag} ${binary:Package}\n' | sed -n 's/^reinstreq //p')
-    if ((${#damaged[@]} > 0)); then
+    look_for_unfinished_packages
+    if ((${#DAMAGED[@]} > 0)); then
+        damaged=("${DAMAGED[@]}")
         run "Looking at what installing ${damaged[*]} again would change" simulate_install --reinstall "${damaged[@]}"
-        only_touches "${damaged[@]}"
+        only_touches "apt-get install --reinstall ${damaged[*]}" "${own[@]}"
         run "Installing ${damaged[*]} again" "${APT[@]}" install --reinstall "${damaged[@]}"
     fi
     require_finished_packages
 }
 
 require_finished_packages() {
-    find_unfinished_packages
+    look_for_unfinished_packages
     if ((${#UNFINISHED[@]} > 0)); then
-        die "These packages are still not completely installed: $(plain "${UNFINISHED[*]}"). See $LOG_FILE, and try: apt-get install --reinstall $(plain "${UNFINISHED[*]}")
-Then run setup again."
+        die "$(unfinished_advice "${UNFINISHED[@]}")
+What was tried is in $LOG_FILE."
     fi
 }
 
 step_packages() {
     # The preflight has refused this on a server where setup had not begun.
     if [[ "$INSTALL_KIND" == resume ]]; then
-        find_unfinished_packages
+        look_for_unfinished_packages
         if ((${#UNFINISHED[@]} > 0)); then
             repair_packages
             find_missing_packages
@@ -126,12 +129,16 @@ step_packages() {
         run 'Updating the package lists' update_package_lists
         run 'Waiting until no other installation runs' wait_for_dpkg
         run 'Looking at what the installation would change' simulate_install "${MISSING_PACKAGES[@]}"
-        only_touches "${MISSING_PACKAGES[@]}"
+        only_touches "apt-get install ${MISSING_PACKAGES[*]}"
+        # If this run is stopped now, the next one may repair these and no others.
+        state_set packages "$(added_packages)"
         # This also starts Debian's own php8.4-fpm service. EmailSquire does not use it, and Apache goes on
         # running PHP as before, because Debian does not enable php8.4-fpm in Apache and neither does setup.
         run "Installing ${MISSING_PACKAGES[*]}" "${APT[@]}" install "${MISSING_PACKAGES[@]}"
         require_finished_packages
     fi
+    # From here on they are the owner's to upgrade, like all others.
+    if [[ -n "$(state_get packages)" ]]; then state_set packages ''; fi
     check_php
 }
 

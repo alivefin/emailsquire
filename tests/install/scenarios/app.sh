@@ -259,6 +259,38 @@ PHP
     assert_eq 'to stderr' "$(< "$log.stderr")"
 }
 
+# A process that the app leaves behind keeps its output open. Setup must not wait for it, must not lose
+# anything that the command itself wrote, and must not stay locked by it after setup was killed.
+app_leaves_a_process() {
+    local log=/srv/left.log start library pid code leftover file
+    library="set -Eeuo pipefail; RELEASE_DIR=$RELEASE_DIR; . $RELEASE_DIR/scripts/setup/lib.sh; take_lock"
+    # shellcheck disable=SC2016 # the inner shells expand them
+    for leftover in 'sleep 60 &' '(while :; do echo noise; echo noise >&2; done) &'; do
+        start=$SECONDS
+        OUT="$(bash -c "$library"'
+            code=0; as_app bash -c "$1 seq 300000; seq 300000 >&2; printf end; printf end >&2; exit 7" > "$2" 2> "$2.stderr" || code=$?
+            echo "code $code"' - "$leftover" "$log" < /dev/null)"
+        assert_eq 'code 7' "$OUT"
+        ((SECONDS - start < 20)) || fail "setup waited $((SECONDS - start)) seconds for: $leftover"
+        # What the process itself printed stands anywhere between.
+        for file in "$log" "$log.stderr"; do
+            cmp <({ seq 300000; printf end; } | tr -d '\n') <(tr -d '\n' < "$file" | sed 's/noise//g') \
+                || fail "$file is not what the command wrote, with: $leftover"
+        done
+        pkill -9 -u emailsquire || true
+    done
+
+    code=0
+    bash -c "$library; echo locked; as_app sleep 60" > "$log" < /dev/null &
+    pid=$!
+    until grep -q locked "$log" && pgrep -u emailsquire -x sleep > /dev/null; do sleep 0.1; done
+    kill -9 "$pid"
+    wait "$pid" || code=$?
+    assert_eq 137 "$code"
+    flock -n /run/lock/emailsquire-setup.lock true || fail 'the lock is still held'
+    pkill -9 -u emailsquire
+}
+
 # `bash -x` prints every command with its arguments.
 second_run() {
     local before
@@ -291,7 +323,7 @@ app() {
     list_packages > "$STATE_DIR/packages"
     start_watching
     local step
-    for step in killed_migration keeps_the_tables half_done completes installed app_is_kept_apart second_run; do
+    for step in killed_migration keeps_the_tables half_done completes installed app_is_kept_apart app_leaves_a_process second_run; do
         printf -- '--- %s\n' "$step"
         "$step"
         ENV_BEFORE="$(sha256sum "$ENV_FILE")"
