@@ -3,8 +3,10 @@
 # What preflight.sh and preflight-refusals.sh share. Source it after lib.sh, inside the container.
 #
 # A full snapshot takes seconds, and these scenarios start emailsquire-setup many times. So `unchanged`
-# proves for each run that it wrote no file and sent no writing statement to MariaDB, which is quick. A
-# snapshot before and after each group of runs (`group`) covers the rest, such as units.
+# checks quickly for each run that nothing was written to the places in changed_files and temporary_files,
+# and that MariaDB got no writing statement. `group` takes a snapshot before and after several runs, which
+# also shows units and grants. Neither looks anywhere else. So a run that has to leave the server unchanged
+# belongs in a group, and a new place that setup writes to belongs in changed_files.
 
 MAIN=/etc/apache2/sites-available/000-default-le-ssl.conf
 DKIM_CONF=/etc/rspamd/local.d/dkim_signing.conf
@@ -40,10 +42,11 @@ temporary_files() {
 database_writes() {
     mariadb -NBe "SHOW GLOBAL STATUS WHERE Variable_name REGEXP '^Com_(alter|create|drop|rename|grant|revoke|insert|update|delete|replace|truncate|load|call)' AND Value > 0" 2> /dev/null || echo 'MariaDB is not running'
 }
-# Files and directories with a change (of content, owner, mode or name) since MARKER was written.
+# Files and directories in these places with a change (of content, owner, mode or name) since MARKER was
+# written.
 changed_files() {
     local roots=() path
-    for path in /etc /usr/local /opt/emailsquire /var/lib/emailsquire /var/backups "$VENDOR"; do
+    for path in /etc /usr/local /opt/emailsquire /var/lib/emailsquire /var/lib/rspamd/dkim /var/backups "$VENDOR"; do
         if [[ -e "$path" ]]; then roots+=("$path"); fi
     done
     find "${roots[@]}" '(' -path /etc/hosts -o -path /etc/hostname -o -path /etc/resolv.conf ')' -prune -o -cnewer "$MARKER" -printf 'changed %p\n'
@@ -87,7 +90,7 @@ notices_changes() {
     local change
     echo x > /etc/install-test
     for change in 'echo y > /etc/install-test' 'rm /etc/install-test' 'mkdir /var/spool/postfix/new' 'touch /tmp/new' \
-        'mariadb mailserver -e "UPDATE virtual_users SET quota = quota"'; do
+        'touch /var/lib/rspamd/dkim/new' 'mariadb mailserver -e "UPDATE virtual_users SET quota = quota"'; do
         # The failure is expected, so it must not be recorded.
         # shellcheck disable=SC2329 # fail calls it
         if (STATE_DIR=/nowhere; RC=0; report_failure() { :; }; unchanged 0 eval "$change") &> /dev/null; then
@@ -95,7 +98,7 @@ notices_changes() {
         fi
     done
     rmdir /var/spool/postfix/new
-    rm /tmp/new
+    rm /tmp/new /var/lib/rspamd/dkim/new
 }
 
 # says TEXT...: each text is in the output.
