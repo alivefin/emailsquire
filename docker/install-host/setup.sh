@@ -35,10 +35,14 @@ SQL
 mariadb-admin shutdown
 wait
 
-# --- DKIM: a key for each domain, and the guide's selector map.
+# --- DKIM: a key for each domain, and the guide's selector map. The tests check signatures against the
+# DNS records in /srv/emailsquire-test/dkim, not against whatever key rspamd has at that moment.
+install -d /srv/emailsquire-test/dkim
 for entry in 'example.org 2026010101' 'example.net 2026020202'; do
   key="/var/lib/rspamd/dkim/${entry/ /.}.key"
   openssl genrsa -out "$key" 2048
+  printf 'v=DKIM1; k=rsa; p=%s\n' "$(openssl rsa -in "$key" -pubout -outform DER | base64 -w0)" \
+    > "/srv/emailsquire-test/dkim/${entry/ /.}.txt"
   chown _rspamd:_rspamd "$key"
   chmod u=r,go= "$key"
   echo "$entry" >> /etc/rspamd/dkim_selectors.map
