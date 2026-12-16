@@ -15,6 +15,7 @@ use Symfony\Component\Process\Process;
  *     wrapper?: string|null,
  *     foreign?: bool,
  *     link?: bool,
+ *     many?: bool,
  * }  $change
  * @return array{int|null, string, string}
  */
@@ -33,6 +34,12 @@ function verifyReleaseArchive(array $change = []): array
     file_put_contents($content.'/artisan', '<?php');
     file_put_contents($content.'/VERSION', array_key_exists('version', $change) ? $change['version'] : "v1.2.3-dirty\n");
     file_put_contents($content.'/foreign/file', 'x');
+    if (! empty($change['many'])) {
+        $files->makeDirectory($content.'/vendor/many', 0755, true);
+        for ($i = 0; $i < 5000; $i++) {
+            file_put_contents($content."/vendor/many/file-$i.php", '');
+        }
+    }
     if (! empty($change['link'])) {
         symlink('artisan', $content.'/link');
     }
@@ -79,6 +86,12 @@ it('accepts a release inside one wrapper directory', function () {
     [$code, $out, $err] = verifyReleaseArchive(['wrapper' => 'emailsquire-v1.2.3']);
 
     expect($code)->toBe(0, $err)->and($out)->toContain('OK:');
+});
+
+it('accepts a release with thousands of entries', function () {
+    [$code, , $err] = verifyReleaseArchive(['many' => true]);
+
+    expect($code)->toBe(0, $err);
 });
 
 it('accepts symlinks, whatever mode tar shows for them', function () {
