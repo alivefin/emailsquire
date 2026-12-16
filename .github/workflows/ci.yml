@@ -18,6 +18,7 @@ jobs:
           extensions: intl, pdo_mysql
           tools: composer:v2
       - run: composer install --no-interaction --prefer-dist
+      - run: shellcheck scripts/*.sh scripts/root-artisan tests/install/*.sh tests/install/scenarios/*.sh
       - run: vendor/bin/pint --test
       - run: vendor/bin/phpstan analyse
       - run: vendor/bin/psalm --taint-analysis --no-cache
@@ -90,8 +91,31 @@ jobs:
       - if: always()
         run: docker compose --profile mailtruth down -v
 
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # with the tags: the archive's VERSION comes from them
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: intl, pdo_mysql
+          tools: composer:v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: tests/install/run.sh
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-logs
+          path: dist/install-tests/logs/
+          if-no-files-found: ignore
+
   release:
-    needs: [quality, tests, mailtruth]
+    needs: [quality, tests, mailtruth, install]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:

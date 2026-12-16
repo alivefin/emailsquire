@@ -17,7 +17,7 @@ pest()->group('mailtruth');
  * grants `emailsquire:grants` prints, and rspamd signs with the key the selector map names. The helper
  * never reloads rspamd: the test waits for rspamd to notice the rewritten map by itself, as it must on a
  * real server. The host carries the install step of docs/backend-plan.md §9 (the map in
- * /etc/rspamd/emailsquire, selector_map pointed there; docker/trixie-host/setup.sh). The test puts the
+ * /etc/rspamd/emailsquire, selector_map pointed there; docker/trixie-host/emailsquire.sh). The test puts the
  * map and the key directory back as it found them in `finally`, even when an assertion fails.
  */
 

@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Build the EmailSquire release tarball from the committed tree (HEAD).
-# Usage: scripts/build-release.sh [out-dir=dist]
+# Usage: scripts/build-release.sh [out-dir=dist] [tree=HEAD] [built-dir...]
+# A release needs at most the first argument. The install tests (tests/install/run.sh) also pass a git
+# tree with the uncommitted files, and directories with the vendor/ or public/build/ of an earlier
+# build: what those directories hold is packed as it is and not built again.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out_dir="${1:-dist}"
+tree="${2:-HEAD}"
+built_dirs=("${@:3}")
 case "$out_dir" in
     /*) ;;
     *) out_dir="$PWD/$out_dir" ;;
@@ -23,15 +28,22 @@ esac
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-git archive HEAD | tar -x -C "$work"
+git archive "$tree" | tar -x -C "$work"
+for built_dir in ${built_dirs[@]+"${built_dirs[@]}"}; do
+    cp -R "$built_dir/." "$work/"
+done
 
 test -f "$work/scripts/root-artisan"
 
 (
     cd "$work"
-    composer install --no-dev --classmap-authoritative --no-interaction
-    npm ci
-    npm run build
+    if [ ! -f vendor/autoload.php ]; then
+        composer install --no-dev --classmap-authoritative --no-interaction
+    fi
+    if [ ! -f public/build/manifest.json ]; then
+        npm ci
+        npm run build
+    fi
     rm -rf node_modules packages tests docs docker .github compose.yml phpunit.xml phpstan.neon psalm.xml pint.json AGENTS.md CLAUDE.md \
         .env.e2e playwright.config.ts vitest.config.ts
 )
