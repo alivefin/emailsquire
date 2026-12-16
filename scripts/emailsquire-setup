@@ -8,9 +8,22 @@ set -Eeuo pipefail
 set +x
 shopt -s inherit_errexit
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Nothing else of the caller's environment is kept. Bash would hand every exported variable on to the
+# programs it starts, also after one of the same name below got a secret as its value. Some of Bash's own
+# cannot be unset, so the export is taken back first.
+for name in $(compgen -e); do
+    case "$name" in
+        PATH | TERM) ;;
+        *)
+            export -n "${name?}"
+            unset -v "$name" 2> /dev/null || true
+            ;;
+    esac
+done
 # Plain messages and byte order from every program, because the checks read their output.
 LC_ALL=C
-export PATH LC_ALL
+HOME=/root
+export PATH LC_ALL HOME
 umask 022
 
 # The real path, so that running it through /opt/emailsquire/current works too.

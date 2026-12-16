@@ -56,6 +56,13 @@ run_setup() {
     assert_not_contains "$OUT" 'stopped unexpectedly'
 }
 
+# went_through OUTPUT: the run did every step of this scenario and no step failed after them. The error that
+# is left out says that setup cannot do the rest yet.
+went_through() {
+    assert_contains "$1" 'Building the view cache'
+    assert_eq '' "$(grep '^error:' <<< "$1" | grep -v 'cannot finish the installation yet' || true)"
+}
+
 env_value() { sed -n "s/^$1=//p" "$ENV_FILE"; }
 
 app_tables() {
@@ -151,6 +158,9 @@ half_done() {
         ln -s "$2/new" "$3/events.php"
         echo "<?php return [" > "$3/config.php"' - "$APP_DIR" "$VICTIM" "$cache"
 
+    # A server on which nobody has made a DKIM key yet.
+    mv /var/lib/rspamd/dkim "$STATE_DIR/dkim"
+
     # Root would give the directory behind this one to vmail.
     rmdir "$TRASH_DIR"
     runuser -u vmail -- ln -s "$VICTIM" "$TRASH_DIR"
@@ -163,12 +173,13 @@ half_done() {
 # With names in the caller's environment that setup uses as well, which must not be handed on or obeyed.
 completes() {
     APP_KEY=x DB_PASSWORD=x DOVEADM_API_KEY=x VALUES=x DB_MIGRATOR_SOCKET=/nowhere run_setup
-    assert_not_contains "$OUT" 'failed with exit code'
+    went_through "$OUT"
     assert_contains "$(< "$STATE_FILE")" migration=done
     assert_eq "$ENV_BEFORE" "$(sha256sum "$ENV_FILE")"
     assert_eq '' "$(find /etc/emailsquire /opt/emailsquire /var/lib/emailsquire -name '*.new')"
     assert_eq "root:root 755 $VICTIM
 root:root 644 $VICTIM/file" "$(stat -c '%U:%G %a %n' "$VICTIM" "$VICTIM"/*)"
+    mv "$STATE_DIR"/dkim/* /var/lib/rspamd/dkim/
 }
 
 installed() {
@@ -185,7 +196,7 @@ emailsquire:emailsquire:700 $APP_DIR/storage/framework/views
 emailsquire:emailsquire:700 $APP_DIR/cache
 emailsquire:emailsquire:700 $APP_DIR/cache/$version
 vmail:vmail:700 $TRASH_DIR
-_rspamd:_rspamd:755 /var/lib/rspamd/dkim
+_rspamd:_rspamd:750 /var/lib/rspamd/dkim
 root:_rspamd:770 /etc/rspamd/emailsquire
 TEXT
     assert_eq '' "$(find "$APP_DIR/storage" "$APP_DIR/cache" ! -user emailsquire)"
@@ -208,6 +219,12 @@ TEXT
     (cd / && runuser -u emailsquire -- php "$RELEASE_DIR/artisan" migrate:status --pending=9) \
         || fail "the app cannot use its database, or a migration is pending"
 
+    # The helpers sign in as their system user, without a password.
+    for path in vmail _rspamd; do
+        assert_eq 0 "$(cd / && runuser -u "$path" -- mariadb --no-defaults -NBe 'SELECT COUNT(*) FROM emailsquire.helper_tasks' 2>&1)"
+        assert_eq "unix_socket " "$(mariadb -NBe "SELECT CONCAT(plugin, ' ', authentication_string) FROM mysql.user WHERE User = '$path' AND Host = 'localhost'")"
+    done
+
     # The mail server's own packages are as they were, and PHP still runs inside Apache for the webmail.
     assert_eq '' "$(comm -23 "$STATE_DIR/packages" <(list_packages))"
     [[ ! -e /etc/apache2/conf-enabled/php8.4-fpm.conf ]] || fail "Debian's PHP-FPM was enabled in Apache"
@@ -216,6 +233,32 @@ TEXT
 }
 list_packages() { dpkg-query -W -f '${binary:Package} ${Version} ${Status}\n' | LC_ALL=C sort; }
 
+# What setup starts as the app user must not reach root's terminal, log or lock.
+app_is_kept_apart() {
+    local log=/srv/probe.log
+    cat > /srv/probe.php <<'PHP'
+<?php
+if ($terminal = @fopen('/dev/tty', 'w')) { fwrite($terminal, "on the terminal\n"); }
+foreach (glob('/proc/self/fd/*') as $fd) { echo 'open: ', @readlink($fd), "\n"; }
+echo @ftruncate(STDOUT, 0) ? "emptied\n" : "not emptied\n";
+fwrite(STDERR, "to stderr\n");
+exit(7);
+PHP
+    echo 'earlier lines' > "$log"
+    # shellcheck disable=SC2016 # the inner shell expands it
+    OUT="$(script -qec "bash -c 'set -Eeuo pipefail; RELEASE_DIR=$RELEASE_DIR; . $RELEASE_DIR/scripts/setup/lib.sh; take_lock
+        code=0; as_app php /srv/probe.php >> $log 2> $log.stderr || code=\$?; echo code \$code'" /dev/null < /dev/null)"
+    assert_contains "$OUT" 'code 7'
+    assert_not_contains "$OUT" 'on the terminal'
+    OUT="$(< "$log")"
+    assert_contains "$OUT" 'earlier lines'
+    assert_contains "$OUT" 'not emptied'
+    assert_not_contains "$OUT" emailsquire-setup.lock
+    assert_not_contains "$OUT" "$log"
+    assert_not_contains "$OUT" /dev/pts
+    assert_eq 'to stderr' "$(< "$log.stderr")"
+}
+
 # `bash -x` prints every command with its arguments.
 second_run() {
     local before
@@ -223,7 +266,7 @@ second_run() {
     OUT="$(bash -x "$RELEASE_DIR/scripts/emailsquire-setup" "${SETUP_OPTIONS[@]}" < /dev/null 2>&1)" || true
     indent <<< "$OUT"
     printf '%s\n' "$OUT" >> "$PRINTED"
-    assert_not_contains "$OUT" 'failed with exit code'
+    went_through "$OUT"
     assert_same_snapshot "$before" "$(snapshot)"
 }
 
@@ -248,7 +291,7 @@ app() {
     list_packages > "$STATE_DIR/packages"
     start_watching
     local step
-    for step in killed_migration keeps_the_tables half_done completes installed second_run; do
+    for step in killed_migration keeps_the_tables half_done completes installed app_is_kept_apart second_run; do
         printf -- '--- %s\n' "$step"
         "$step"
         ENV_BEFORE="$(sha256sum "$ENV_FILE")"

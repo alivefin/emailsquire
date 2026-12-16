@@ -106,9 +106,18 @@ When the cause is fixed, run setup again: it continues where it stopped."
 # Running things
 
 # as_user USER CMD...: as another user, in / and without the caller's environment. What CMD creates is
-# closed to everyone else.
+# closed to everyone else. CMD gets nothing of root's that it could use, because the app could be under
+# somebody else's control: a session of its own without the terminal, no input, not the lock (descriptor 9),
+# and pipes for its output, which a cat of root's writes to where it belongs. With the log itself as its
+# output it could empty the log. The exit code is CMD's, through pipefail.
 as_user() {
-    (umask 077 && cd / && exec runuser -u "$1" -- env -i PATH="$PATH" HOME=/ LANG=C.UTF-8 TERM="${TERM:-dumb}" "${@:2}")
+    {
+        (
+            umask 077
+            cd / && exec setsid --wait runuser -u "$1" -- \
+                env -i PATH="$PATH" HOME=/ LANG=C.UTF-8 TERM="${TERM:-dumb}" "${@:2}"
+        ) < /dev/null 2>&1 >&3 3>&- 9>&- | cat >&2
+    } 3>&1 | cat
 }
 # Everything inside the service user's own directories is done with this. That user could put a link there,
 # and root would follow it.
@@ -199,8 +208,7 @@ env_get() {
 # ---------------------------------------------------------------------------------------------------
 # Files made from the templates in deploy/
 
-# What render puts in place of @NAME@. An array, because Bash never hands one to the programs it starts: an
-# ordinary variable is handed on if the caller's environment has one of the same name.
+# What render puts in place of @NAME@. An array, because Bash never hands one to the programs it starts.
 declare -A VALUES=()
 
 # render TEMPLATE: prints TEMPLATE with every @NAME@ replaced by VALUES[NAME] as it is. Fails if VALUES has
@@ -265,7 +273,7 @@ install_generated() {
         say "$dest is a link or not a file, so it is left as it is."
         return 0
     fi
-    hash="$(hash_of "$new")"
+    hash="$(hash_of "$new")" old=''
     if [[ -f "$dest" ]]; then
         old="$(hash_of "$dest")"
         if [[ "$old" == "$hash" ]]; then
@@ -282,10 +290,10 @@ install_generated() {
             say "$dest was changed on this server and is kept. The difference to the one of this release:" "$difference"
             return 0
         fi
-        # Both until the file is replaced: a run that is stopped here must not take either of them for the
-        # operator's.
-        record_generated "$dest" "$old" "$hash"
     fi
+    # Before the file is there, and with the old one until it is replaced: if this run is stopped here, a
+    # later one must not take either of them for the operator's.
+    record_generated "$dest" ${old:+"$old"} "$hash"
     sync "$new"
     mv -fT "$new" "$dest"
     sync "${dest%/*}"
