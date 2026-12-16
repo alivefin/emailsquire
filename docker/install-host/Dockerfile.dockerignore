@@ -1,0 +1,5 @@
+# Only what the Dockerfile copies: never .env, private files or the dependencies.
+*
+!docker/trixie-host/ispmail.sh
+!docker/install-host/setup.sh
+!tests/fixtures/sql/trixie.sql
