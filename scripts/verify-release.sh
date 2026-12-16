@@ -92,7 +92,7 @@ if grep -q -E '(^|/)\._[^/]*$' "$listing"; then
     status=1
 fi
 
-for required in vendor/autoload.php public/build/manifest.json scripts/root-artisan; do
+for required in vendor/autoload.php public/build/manifest.json scripts/root-artisan scripts/emailsquire-setup; do
     if ! grep -q -x -F "$required" "$listing"; then
         echo "FAIL: $required is missing from the release" >&2
         status=1

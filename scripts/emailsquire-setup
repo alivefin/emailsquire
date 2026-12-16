@@ -1,0 +1,116 @@
+#!/bin/bash -p
+# Installs EmailSquire on a mail server that was set up with the ISPmail guide's installer. Run it as root
+# from a release in /opt/emailsquire/releases/; --help lists the options and docs/install.md explains
+# the rest. Like root-artisan it trusts nothing from the caller's environment: -p ignores BASH_ENV and
+# inherited shell functions, and commands are looked up only in the system directories.
+set -Eeuo pipefail
+shopt -s inherit_errexit
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Plain messages and byte order from every program, because the checks read their output.
+LC_ALL=C
+export PATH LC_ALL
+umask 022
+
+# The real path, so that running it through /opt/emailsquire/current works too.
+RELEASE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=scripts/setup/lib.sh
+. "$RELEASE_DIR/scripts/setup/lib.sh"
+# shellcheck source=scripts/setup/preflight.sh
+. "$RELEASE_DIR/scripts/setup/preflight.sh"
+
+# A command that fails where no failure was expected. A subshell only ends; the shell around it reports.
+trap 'unexpected_failure "$?" "${BASH_SOURCE[0]##*/}:$LINENO"' ERR
+
+usage() {
+    cat <<'TEXT'
+Installs EmailSquire on this mail server. Run it as root.
+
+  emailsquire-setup              ask, check the server, show the plan, ask for confirmation, install
+  emailsquire-setup --dry-run    check the server and show the plan, change nothing
+  emailsquire-setup --yes ...    ask nothing; the first three options below are then needed
+
+Options:
+  --admin-host=NAME       host name of the console, such as admin.example.org
+  --mail-host=NAME        host name that mail programs use for this server, such as mail.example.org
+  --admin-email=ADDRESS   email address of the first administrator
+  --webmail-url=URL       https:// address of your webmail (optional)
+  --cert=FILE --key=FILE  use this certificate and key instead of getting one with certbot
+  --doveadm-port=PORT     local port for Dovecot's API (default 8080)
+  --upgrade               upgrade an installed EmailSquire to this release
+  --help                  show this text
+
+The answers are remembered in /etc/emailsquire/setup.conf for the next run. Once /etc/emailsquire/.env
+exists, its values are used instead.
+
+Exit codes: 0 done, 1 a step failed, 2 wrong usage, 3 refused or not confirmed, nothing was changed.
+TEXT
+}
+
+# The options as they were given, checked and normalised. Of two equal options the last one counts.
+declare -A GIVEN=()
+DRY_RUN=no
+ASSUME_YES=no
+UPGRADE=no
+for argument in "$@"; do
+    value="${argument#*=}"
+    case "$argument" in
+        --help | -h) usage; exit 0 ;;
+        --dry-run) DRY_RUN=yes ;;
+        --yes) ASSUME_YES=yes ;;
+        --upgrade) UPGRADE=yes ;;
+        --admin-host=* | --mail-host=*)
+            option="${argument%%=*}"
+            GIVEN[${option#--}]="$(valid_host "$value")" || usage_error "$option: '$(plain "$value")' $HOST_RULE"
+            ;;
+        --admin-email=*)
+            GIVEN[admin-email]="$(valid_email "$value")" || usage_error "--admin-email: '$(plain "$value")' $EMAIL_RULE"
+            ;;
+        --webmail-url=*)
+            GIVEN[webmail-url]="$(valid_webmail_url "$value")" || usage_error "--webmail-url: '$(plain "$value")' $WEBMAIL_RULE"
+            ;;
+        --doveadm-port=*)
+            GIVEN[doveadm-port]="$(valid_port "$value")" || usage_error "--doveadm-port: '$(plain "$value")' is not a port number from 1 to 65535"
+            ;;
+        --cert=*) GIVEN[cert]="$value" ;;
+        --key=*) GIVEN[key]="$value" ;;
+        *) usage_error "unknown option '$(plain "$argument")'" ;;
+    esac
+done
+
+if [[ "$UPGRADE" == yes ]]; then
+    die "Upgrading with --upgrade is not available yet. Follow section 16 of the install guide: $INSTALL_GUIDE
+Nothing was changed."
+fi
+if [[ -v "GIVEN[cert]" && ! -v "GIVEN[key]" ]] || [[ ! -v "GIVEN[cert]" && -v "GIVEN[key]" ]]; then
+    usage_error '--cert and --key belong together: pass the certificate and its private key'
+fi
+if [[ "$ASSUME_YES" == no && "$DRY_RUN" == no && ! -t 0 ]]; then
+    usage_error 'there is no terminal to ask for confirmation on; pass --yes and the options, or --dry-run'
+fi
+if ((EUID != 0)); then
+    refuse 'emailsquire-setup must run as root.'
+fi
+
+take_lock
+require_debian
+detect_install
+read_settings
+preflight
+show_plan
+
+if [[ "$DRY_RUN" == yes ]]; then
+    say '' 'This was a dry run: nothing was changed.'
+    exit 0
+fi
+if [[ "$ASSUME_YES" == no ]]; then
+    if [[ "$DNS_DOUBT" == yes ]] && ! confirm "$ADMIN_HOST does not lead to this server. Continue anyway?"; then
+        refuse 'Stopped.'
+    fi
+    confirm 'Apply this plan?' || refuse 'Stopped.'
+fi
+
+# Only from here on is anything written.
+open_log
+save_settings
+die "This version of emailsquire-setup can check the server but cannot install EmailSquire yet. Follow the install guide: $INSTALL_GUIDE
+Only your answers ($CONF_FILE) and the log ($LOG_FILE) were saved."
