@@ -112,11 +112,16 @@ as_app() {
 artisan_app() { as_app /usr/bin/php "$RELEASE_DIR/artisan" "$@"; }
 artisan_root() { "$RELEASE_DIR/scripts/root-artisan" "$@"; }
 
-# db ARG...: MariaDB as root over the socket, whatever /root/.my.cnf says. Prints rows without headers.
-db() {
-    mariadb --no-defaults --protocol=socket --socket=/run/mysqld/mysqld.sock --user=root \
-        --default-character-set=utf8mb4 --connect-timeout=10 --skip-column-names --batch "$@"
-}
+# limited CMD...: for a program that only has to answer a question but could hang. After 30 seconds it is
+# stopped, which counts as a failure (exit code 124 or 137). CMD cannot be a function.
+limited() { timeout --kill-after=5 30 "$@"; }
+
+# MariaDB as root over the socket, whatever /root/.my.cnf says. Prints rows without headers.
+DB_CLIENT=(
+    mariadb --no-defaults --protocol=socket --socket=/run/mysqld/mysqld.sock --user=root
+    --default-character-set=utf8mb4 --connect-timeout=10 --skip-column-names --batch
+)
+db() { "${DB_CLIENT[@]}" "$@"; }
 
 # Keeps two runs apart until this one ends. /run/lock is open to everyone, hence the look at the file first.
 take_lock() {
@@ -158,7 +163,7 @@ state_set() {
 # secrets. Assign the value to a variable that is not exported.
 env_get() {
     # shellcheck disable=SC2016 # PHP's variables, not Bash's
-    env -i PATH="$PATH" /usr/bin/php -d display_errors=0 -d log_errors=0 -r '
+    limited env -i PATH="$PATH" /usr/bin/php -d display_errors=0 -d log_errors=0 -r '
         require $argv[1]."/vendor/autoload.php";
         try {
             $text = file_get_contents($argv[2]);

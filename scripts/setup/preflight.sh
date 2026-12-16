@@ -2,7 +2,8 @@
 # shellcheck disable=SC2034 # some of these variables are used only by emailsquire-setup and its steps
 # What emailsquire-setup does before anything is changed: finds out what is installed, collects the
 # settings, checks the server and shows the plan. Nothing here may write to the server. The checks put
-# what they find in PROBLEMS, so that one run shows everything that has to be fixed.
+# what they find in PROBLEMS, so that one run shows everything that has to be fixed. A check that gets no
+# answer is a problem too: "could not be checked" must never look like "ok".
 
 GUIDE_SCHEMA=mailserver
 APP_SCHEMA=emailsquire
@@ -26,6 +27,10 @@ NOTES=()
 problem() { PROBLEMS+=("$1"); }
 note() { NOTES+=("$1"); }
 passed() { say "  ok: $1"; }
+# unchecked WHAT PROGRAM
+unchecked() {
+    problem "$1 could not be checked, because $2 failed or gave no answer. Run setup again; if this stays, run $2 yourself to see why."
+}
 
 # The start of a program's message, indented, for use in a problem.
 excerpt() { head -n 6 <<< "$1" | cut -c 1-300 | plain_lines | sed 's/^/    /'; }
@@ -84,7 +89,7 @@ ENV_READABLE=no
 # Reads what the checks need from .env, except the password.
 read_env() {
     local key value code
-    for key in APP_ENV APP_URL DB_DATABASE DB_USERNAME DB_URL DB_MIGRATOR_SOCKET DB_MIGRATOR_USERNAME \
+    for key in APP_ENV APP_URL DB_CONNECTION DB_SOCKET DB_HOST DB_PORT DB_DATABASE DB_USERNAME DB_URL DB_MIGRATOR_SOCKET DB_MIGRATOR_USERNAME \
         DB_MIGRATOR_PASSWORD DOVEADM_URL EMAILSQUIRE_MAIL_HOST EMAILSQUIRE_WEBMAIL_URL EMAILSQUIRE_GUIDE_SCHEMA \
         EMAILSQUIRE_MAIL_ROOT EMAILSQUIRE_TRASH_DIR EMAILSQUIRE_DKIM_DIR EMAILSQUIRE_DKIM_SELECTOR_MAP; do
         code=0
@@ -98,12 +103,15 @@ read_env() {
     ENV_READABLE=yes
 }
 
-# Whether .env gives KEY a value. Laravel reads these words as "nothing".
-env_has() {
-    case "${ENV[$1]:-}" in
-        '' | null | '(null)' | empty | '(empty)') return 1 ;;
+# is_nothing VALUE: Laravel reads these words in .env as "no value".
+is_nothing() {
+    case "${1,,}" in
+        '' | null | '(null)' | empty | '(empty)') return 0 ;;
     esac
+    return 1
 }
+# env_value KEY: prints what the app gets for it, which may be nothing.
+env_value() { is_nothing "${ENV[$1]:-}" || printf '%s' "${ENV[$1]}"; }
 
 # confirm QUESTION: only y and yes count as a yes.
 confirm() {
@@ -168,7 +176,7 @@ settings_from_env() {
     fi
     MAIL_HOST="${ENV[EMAILSQUIRE_MAIL_HOST]:-}"
     WEBMAIL_URL="${ENV[EMAILSQUIRE_WEBMAIL_URL]:-}"
-    if [[ "${ENV[DOVEADM_URL]:-http://127.0.0.1:8080/}" =~ ^http://(127\.0\.0\.1|localhost):([0-9]+)(/|$) ]]; then
+    if [[ "${ENV[DOVEADM_URL]-http://127.0.0.1:8080/}" =~ ^http://(127\.0\.0\.1|localhost):([0-9]+)(/|$) ]]; then
         DOVEADM_PORT="$(valid_port "${BASH_REMATCH[2]}")" || DOVEADM_PORT=''
     else
         DOVEADM_PORT=''
@@ -183,7 +191,7 @@ settings_from_env() {
 
 settings_from_answers() {
     local suggestion
-    suggestion="$(postconf -h myhostname 2> /dev/null)" || suggestion=''
+    suggestion="$(limited postconf -h myhostname 2> /dev/null)" || suggestion=''
     suggestion="$(valid_host "$suggestion")" || suggestion=''
     setting ADMIN_HOST admin-host valid_host "$HOST_RULE" '' \
         'Host name for the console, such as admin.example.org'
@@ -260,12 +268,21 @@ owned_by() {
 }
 
 check_users() {
-    local user good=yes
+    local user code good=yes
     for user in vmail _rspamd; do
-        if ! getent passwd "$user" > /dev/null; then
-            problem "The system user $user does not exist. The ISPmail guide's mail server has it; EmailSquire needs it."
-            good=no
-        fi
+        code=0
+        limited getent passwd "$user" > /dev/null || code=$?
+        case "$code" in
+            0) ;;
+            2) # getent's answer for a name that it does not know
+                good=no
+                problem "The system user $user does not exist. The ISPmail guide's mail server has it; EmailSquire needs it."
+                ;;
+            *)
+                good=no
+                unchecked "Whether the system user $user exists" "getent passwd $user"
+                ;;
+        esac
     done
     [[ "$good" == yes ]] || return 0
     owned_by vmail /var/vmail || good=no
@@ -276,100 +293,163 @@ check_users() {
     if [[ "$good" == yes ]]; then passed 'mail directories and their owners'; fi
 }
 
+declare -A BROKEN=() # services whose configuration was not accepted, so that other checks need not repeat it
 DOVECOT_RUNS=no
-
-# works NAME UNIT COMMAND...: the service runs and COMMAND accepts its current configuration.
-works() {
-    local name="$1" unit="$2" out good=yes
-    shift 2
-    if ! command -v "$1" > /dev/null; then
-        problem "$name is not installed. emailsquire-setup needs the mail server that the ISPmail guide's installer sets up."
-        return 1
-    fi
-    if ! is_running "$unit"; then
-        problem "$name is not running. Look at systemctl status $unit, then start it: systemctl start $unit"
-        good=no
-    fi
-    if ! out="$("$@" 2>&1 > /dev/null)"; then
-        problem "$name's configuration has an error. Nothing may be added to it until this is fixed:
-$(excerpt "$out")"
-        good=no
-    fi
-    [[ "$good" == yes ]]
-}
 
 is_running() {
     # systemd calls Postfix active even when none of it runs.
     if [[ "$1" == postfix ]]; then
-        postfix status &> /dev/null
+        limited postfix status &> /dev/null
     else
-        systemctl is-active --quiet "$1"
+        limited systemctl is-active --quiet "$1"
     fi
+}
+
+# Only reads: `postfix check` is not used, because it makes directories that are missing.
+test_config() {
+    case "$1" in
+        postfix) limited postconf -n && limited postconf -M ;;
+        dovecot) limited doveconf -n ;;
+        rspamd) limited rspamadm configtest >&2 ;; # says what is wrong on stdout
+        apache2) limited apache2ctl -t ;;
+    esac
+}
+
+# works NAME UNIT PROGRAM: the service is installed, runs, and accepts its configuration.
+works() {
+    local name="$1" unit="$2" code=0 out good=yes
+    if ! command -v "$3" > /dev/null; then
+        BROKEN[$unit]=yes
+        problem "$name is not installed ($3 is missing). emailsquire-setup needs the mail server that the ISPmail guide's installer sets up."
+        return 1
+    fi
+    is_running "$unit" || code=$?
+    case "$code" in
+        0) ;;
+        124 | 126 | 127 | 137)
+            good=no
+            problem "Whether $name is running could not be checked. Look at systemctl status $unit."
+            ;;
+        *)
+            good=no
+            problem "$name is not running. Look at systemctl status $unit, then start it: systemctl start $unit"
+            ;;
+    esac
+    code=0
+    out="$(test_config "$unit" 2>&1 > /dev/null)" || code=$?
+    case "$code" in
+        0) ;;
+        124 | 126 | 127 | 137)
+            good=no
+            BROKEN[$unit]=yes
+            problem "$name's configuration could not be checked, because $3 gave no answer. Run setup again; if this stays, run $3 yourself to see why."
+            ;;
+        *)
+            good=no
+            BROKEN[$unit]=yes
+            problem "$name's configuration has an error. Nothing may be added to it until this is fixed:
+$(excerpt "$out")"
+            ;;
+    esac
+    [[ "$good" == yes ]]
 }
 
 check_services() {
-    local good=() version
-    if works Postfix postfix postfix check; then good+=(Postfix); fi
-    if works Dovecot dovecot doveconf -n; then good+=(Dovecot); fi
-    if works rspamd rspamd rspamd_configtest; then good+=(rspamd); fi
-    if works Apache apache2 apache2ctl -t; then good+=(Apache); fi
+    local good=()
+    if works Postfix postfix postconf; then good+=(Postfix); fi
+    if works Dovecot dovecot doveconf; then good+=(Dovecot); fi
+    if works rspamd rspamd rspamadm; then good+=(rspamd); fi
+    if works Apache apache2 apache2ctl; then good+=(Apache); fi
     if ((${#good[@]} > 0)); then passed "running, with a valid configuration: ${good[*]}"; fi
-
     if is_running dovecot; then DOVECOT_RUNS=yes; fi
-    if command -v dovecot > /dev/null; then
-        version="$(dovecot --version)"
-        version="${version%%[- ]*}"
-        if dpkg --compare-versions "$version" ge 2.4.6; then
-            problem "Dovecot $(plain "$version") is installed. This EmailSquire release works only with Dovecot versions before 2.4.6; look for a newer release."
-        fi
+    check_dovecot_version
+}
+
+check_dovecot_version() {
+    local version
+    command -v dovecot > /dev/null || return 0 # reported above
+    version="$(limited dovecot --version 2> /dev/null)" || version=''
+    version="${version%%[- ]*}"
+    if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+        unchecked 'The Dovecot version' 'dovecot --version'
+    elif dpkg --compare-versions "$version" ge 2.4.6; then
+        problem "Dovecot $version is installed. This EmailSquire release works only with Dovecot versions before 2.4.6; look for a newer release."
     fi
 }
 
-# rspamadm writes what is wrong to stdout.
-rspamd_configtest() { rspamadm configtest >&2; }
-
 check_doveadm() {
-    local port="$DOVEADM_PORT" line address process advice key='' files
-    if [[ -z "$port" ]]; then
+    local port="$DOVEADM_PORT"
+    if [[ -n "$port" ]]; then
+        check_doveadm_port "$port"
+    else
         problem "DOVEADM_URL in $ENV_FILE is not an address on this server such as http://127.0.0.1:8080/doveadm/v1. emailsquire-setup supports only that; see section 9 of the install guide."
-    elif line="$(port_user "$port")" && [[ -n "$line" ]]; then
-        process="$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<< "$line")"
-        if [[ "$process" != dovecot ]] || ! grep -qsE "^[[:space:]]*port[[:space:]]*=[[:space:]]*${port}[[:space:]]*$" "$DOVECOT_CONF"; then
-            address="$(awk '{ print $4 }' <<< "$line")"
-            if has_env; then
-                advice="DOVEADM_URL in $ENV_FILE names that port. Stop the other program, or change the port there to a free one."
-            else
-                advice="Pick a free port with --doveadm-port, for example --doveadm-port=$((port < 65535 ? port + 1 : 8080))."
-            fi
-            problem "Dovecot's API needs port $port on 127.0.0.1, but $(plain "${process:-another program}") already listens on $(plain "$address").
-$advice"
-        fi
     fi
+    if [[ ! -v "BROKEN[dovecot]" ]]; then check_doveadm_key; fi
+}
 
-    key="$(doveconf -h doveadm_api_key 2> /dev/null)" || key=''
+check_doveadm_port() {
+    local port="$1" listeners line address process advice
+    # A mail server always has listeners, so an empty list is no answer.
+    if ! listeners="$(limited ss -H -ltnp 2> /dev/null)" || [[ -z "$listeners" ]]; then
+        unchecked "Whether port $port is free for Dovecot's API" 'ss -ltnp'
+        return
+    fi
+    # The first listener that keeps Dovecot from using the port on 127.0.0.1. ss shows "*" for a socket that
+    # takes IPv4 as well, and "[::]" for one that does not.
+    line="$(awk -v port=":$port" '
+        $4 == "127.0.0.1" port || $4 == "0.0.0.0" port || $4 == "*" port || $4 == "[::ffff:127.0.0.1]" port {
+            if (!found) print
+            found = 1
+        }' <<< "$listeners")"
+    [[ -n "$line" ]] || return 0
+    process="$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<< "$line")"
+    if [[ "$process" == dovecot ]] && grep -qsE "^[[:space:]]*port[[:space:]]*=[[:space:]]*${port}[[:space:]]*$" "$DOVECOT_CONF"; then
+        return
+    fi
+    address="$(awk '{ print $4 }' <<< "$line")"
+    if has_env; then
+        advice="DOVEADM_URL in $ENV_FILE names that port. Stop the other program, or change the port there to a free one."
+    else
+        advice="Pick a free port with --doveadm-port, for example --doveadm-port=$((port < 65535 ? port + 1 : 8080))."
+    fi
+    problem "Dovecot's API needs port $port on 127.0.0.1, but $(plain "${process:-another program}") already listens on $(plain "$address").
+$advice"
+}
+
+check_doveadm_key() {
+    local key files code=0
+    # The key itself is a secret: only whether there is one matters.
+    if ! key="$(limited doveconf -h doveadm_api_key 2> /dev/null)"; then
+        unchecked 'Whether Dovecot already has an API key (doveadm_api_key)' 'doveconf -h doveadm_api_key'
+        return
+    fi
+    files="$(grep -rlE --include='*.conf' '^[[:space:]]*doveadm_api_key[[:space:]]*=' /etc/dovecot 2> /dev/null)" || code=$?
+    if ((code > 1)); then
+        unchecked 'Where Dovecot gets its API key (doveadm_api_key)' 'grep -r doveadm_api_key /etc/dovecot'
+        return
+    fi
     # With our file in place the key is normally ours, so only Dovecot's other files can tell.
-    files="$(grep -rlE --include='*.conf' '^[[:space:]]*doveadm_api_key[[:space:]]*=' /etc/dovecot 2> /dev/null | grep -vxF "$DOVECOT_CONF")" || files=''
+    files="$(grep -vxF "$DOVECOT_CONF" <<< "$files")" || files=''
     if [[ -n "$key" && ( -n "$files" || ! -e "$DOVECOT_CONF" ) ]]; then
         problem "Dovecot already has an API key (doveadm_api_key), set in: $(plain "${files//$'\n'/, }")${files:+.}
 EmailSquire sets its own in $DOVECOT_CONF, and there can be only one. If nothing uses the old key, remove that line. Otherwise follow section 9 of the install guide."
     fi
 }
 
-# Prints the first listener that keeps Dovecot from using the port on 127.0.0.1, with its process. ss shows
-# "*" for a socket that takes IPv4 as well, and "[::]" for one that does not.
-port_user() {
-    ss -H -ltnp "sport = :$1" | awk -v port=":$1" '
-        { address = substr($4, 1, length($4) - length(port)) }
-        !found && (address == "127.0.0.1" || address == "0.0.0.0" || address == "*" || address == "[::ffff:127.0.0.1]") { print; found = 1 }'
-}
-
 # Sets MAP_IN_USE to the selector map that rspamd reads: a path, or nothing if it reads none.
 MAP_IN_USE=''
 check_selector_map() {
     local dump lines
-    # Without a valid configuration there is no answer; check_services reports that.
-    dump="$(rspamadm configdump dkim_signing 2> /dev/null)" || return 0
-    lines="$(grep -E '^[[:space:]]*selector_map[^A-Za-z0-9_]' <<< "$dump")" || return 0
+    # check_services has reported an invalid configuration.
+    if [[ -v "BROKEN[rspamd]" ]]; then return 0; fi
+    if ! dump="$(limited rspamadm configdump dkim_signing 2> /dev/null)" || [[ "$dump" != *'*** Section dkim_signing ***'* ]]; then
+        unchecked 'Where rspamd reads its DKIM selectors' 'rspamadm configdump dkim_signing'
+        return
+    fi
+    lines="$(grep -E '^[[:space:]]*selector_map[^A-Za-z0-9_]' <<< "$dump")" || {
+        passed 'rspamd reads no DKIM selector map yet'
+        return
+    }
     if [[ "$lines" =~ ^selector_map\ =\ \"([^\"]*)\"\;$ ]]; then MAP_IN_USE="${BASH_REMATCH[1]}"; fi
     if [[ "$MAP_IN_USE" != "$GUIDE_MAP" && "$MAP_IN_USE" != "$OUR_MAP" ]]; then
         problem "rspamd reads its DKIM selectors from a place that setup does not know:
@@ -383,50 +463,111 @@ Compare them with diff. Make the second one like the first, or remove it: setup 
     fi
 }
 
-# Looks for another site that answers for the console's name. Apache takes the first site that matches, so
-# a wildcard counts if its site is read before ours.
-check_site_name() {
-    local dump name file kind port extra=() found=()
-    [[ -n "$ADMIN_HOST" ]] || return 0
-    # Apache lists the aliases of a site only if another one shares its address and port, as ours will. So
-    # an empty site on both ports is added to the configuration that this command reads.
-    for port in 80 443; do
-        extra+=(-c "<VirtualHost *:$port>" -c 'ServerName emailsquire-setup.invalid' -c '</VirtualHost>')
-    done
-    dump="$(apache2ctl -t -D DUMP_VHOSTS "${extra[@]}" 2> /dev/null)" || return 0
-    while read -r kind name file; do
-        [[ "$file" != "$SITE_LINK" && "$file" != "$SITE_CONF" ]] || continue
-        if [[ "$kind" == exact && "$name" == "$ADMIN_HOST" ]]; then
-            found+=("$file")
-        elif [[ "$kind" == wild && ! ( "$file" == /etc/apache2/sites-enabled/* && "$file" > "$SITE_LINK" ) ]]; then
-            # The pattern's * and ? mean the same to Apache and Bash; a name has no other special characters.
-            # shellcheck disable=SC2053
-            if [[ "$name" =~ ^[a-z0-9.*?_-]+$ && "$ADMIN_HOST" == $name ]]; then found+=("$file (as $name)"); fi
-        fi
-    done < <(awk '
-        match($0, /\([^()]*:[0-9]+\)$/) {
-            file = substr($0, RSTART + 1, RLENGTH - 2)
-            sub(/:[0-9]+$/, "", file)
-            print "exact", tolower($(NF - 1)), file
+# Prints the address, the kind (name, alias or wild), the name and the file of every name in Apache's
+# list of sites, with tabs between them. Reads the list from stdin:
+#
+#     192.0.2.7:443          is a NameVirtualHost
+#              default server a.example (/etc/apache2/sites-enabled/a.conf:1)
+#              port 443 namevhost a.example (/etc/apache2/sites-enabled/a.conf:1)
+#                      alias b.example
+#                      wild alias *.example
+#     *:80                   a.example (/etc/apache2/sites-enabled/a.conf:9)
+#
+# A file name can have spaces and parentheses, so each line is read from its start.
+site_names() {
+    awk '
+        function site(text) {
+            name = tolower(text); sub(/ \(.*/, "", name)
+            file = text; sub(/^[^ ]* \(/, "", file); sub(/:[0-9]+\)$/, "", file)
+            print address "\tname\t" name "\t" file
         }
-        $1 == "alias" { print "exact", tolower($2), file }
-        $1 == "wild" && $2 == "alias" { print "wild", tolower($3), file }
-    ' <<< "$dump")
-    if ((${#found[@]} > 0)); then
-        found=("$(printf '%s\n' "${found[@]}" | sort -u | paste -sd ' ' -)")
-        problem "$ADMIN_HOST is already used by another Apache site, in: $(plain "${found[0]}")
-The console needs a host name of its own. Choose another name, or remove this one from that site."
-    else
-        passed "no other Apache site uses $ADMIN_HOST"
+        /^[^ ]+ +is a NameVirtualHost$/ { address = $1; next }
+        /^[^ ]+ +[^ ]+ \(.*:[0-9]+\)$/ { address = $1; text = $0; sub(/^[^ ]+ +/, "", text); site(text); next }
+        /^ +port [^ ]+ namevhost / { text = $0; sub(/^ +port [^ ]+ namevhost /, "", text); site(text); next }
+        /^ +alias / { print address "\talias\t" tolower($2) "\t" file; next }
+        /^ +wild alias / { print address "\twild\t" tolower($3) "\t" file }
+    '
+}
+
+# Sets SITES to site_names' list, or fails. Apache leaves out the aliases of a site that is alone on its
+# address and port. So the first list gives the addresses, and for the second one an empty site is added on
+# each of them, only for that command. Its name also shows that the list is complete.
+SITES=''
+list_sites() {
+    local dump address extra=() empty=emailsquire-setup.invalid
+    local -A addresses=(['*:80']=1 ['*:443']=1)
+    dump="$(limited apache2ctl -t -D DUMP_VHOSTS 2> /dev/null)" || return 1
+    [[ "$dump" == *'VirtualHost configuration:'* ]] || return 1
+    while read -r address; do
+        [[ "$address" =~ ^([0-9.]+|\*|\[[0-9a-f:.]+\]):([0-9]+|\*)$ ]] || return 1
+        addresses[$address]=1
+    done < <(awk '/^[^ ]+ +(is a NameVirtualHost$|[^ ]+ \()/ { print $1 }' <<< "$dump")
+    for address in "${!addresses[@]}"; do
+        extra+=(-c "<VirtualHost $address>" -c "ServerName $empty" -c '</VirtualHost>')
+    done
+    dump="$(limited apache2ctl -t -D DUMP_VHOSTS "${extra[@]}" 2> /dev/null)" || return 1
+    SITES="$(site_names <<< "$dump")"
+    for address in "${!addresses[@]}"; do
+        [[ "$SITES" == *"$address"$'\tname\t'"$empty"$'\t'* ]] || return 1
+    done
+}
+
+# Looks for other sites that answer for the console's name, or that keep visitors from it.
+check_site_name() {
+    local address kind name file ours='' used=() bound=() before="${#PROBLEMS[@]}"
+    # Both have been reported.
+    if [[ -z "$ADMIN_HOST" || -v "BROKEN[apache2]" ]]; then return 0; fi
+    if ! list_sites; then
+        unchecked 'The names of the other Apache sites' 'apache2ctl -t -D DUMP_VHOSTS'
+        return
     fi
+    while IFS=$'\t' read -r address kind name file; do
+        if [[ "$file" == "$SITE_LINK" || "$file" == "$SITE_CONF" ]]; then ours+=" $address "; fi
+    done <<< "$SITES"
+    while IFS=$'\t' read -r address kind name file; do
+        [[ "$name" != emailsquire-setup.invalid && "$file" != "$SITE_LINK" && "$file" != "$SITE_CONF" ]] || continue
+        if [[ "$kind" != wild ]]; then
+            if [[ "$name" == "$ADMIN_HOST" ]]; then used+=("$(plain "$file")"); fi
+        # Apache takes the first site that matches, so a wildcard counts if its site is read before ours and
+        # has the same address. In the pattern * and ? mean the same to Apache and Bash, and no other
+        # character that it can have here is special.
+        elif [[ ( "$address" == '*:80' || "$address" == '*:443' || "$ours" == *" $address "* ) \
+            && ! ( "$file" == /etc/apache2/sites-enabled/* && "$file" > "$SITE_LINK" ) && "$name" =~ ^[a-z0-9.*?_-]+$ ]]; then
+            # shellcheck disable=SC2053
+            if [[ "$ADMIN_HOST" == $name ]]; then used+=("$(plain "$file") (as $name)"); fi
+        fi
+        # Connections to an address that has a site of its own never reach a site on *:80 or *:443.
+        if [[ "$kind" == name && "$address" != '*:'* && "$address" =~ :(80|443|\*)$ && "$ours" != *" $address "* ]]; then
+            bound+=("$address in $(plain "$file")")
+        fi
+    done <<< "$SITES"
+    if ((${#used[@]} > 0)); then
+        problem "$ADMIN_HOST is already used by another Apache site, in:
+$(printf '    %s\n' "${used[@]}" | sort -u)
+The console needs a host name of its own. Choose another name, or remove this one from that site."
+    fi
+    if ((${#bound[@]} > 0)); then
+        problem "An Apache site is bound to one address of this server:
+$(printf '    %s\n' "${bound[@]}" | sort -u)
+The console's site is for all addresses (*:80 and *:443), and Apache would never show it to visitors of that address. Change the address in that site's <VirtualHost> line to *, such as <VirtualHost *:443>, or install EmailSquire by hand."
+    fi
+    if ((${#PROBLEMS[@]} == before)); then passed "no other Apache site uses $ADMIN_HOST"; fi
 }
 
 # A server behind NAT does not have its public address, so this never stops setup.
 check_dns() {
-    local addresses own address elsewhere=() here=no
+    local addresses own address code=0 elsewhere=() here=no
     [[ -n "$ADMIN_HOST" ]] || return 0
-    addresses="$(timeout 30 getent ahosts "$ADMIN_HOST" | awk '{ print $1 }' | sort -u)" || addresses=''
-    own="$(ip -o address | awk '{ sub(/\/.*/, "", $4); print $4 }')"
+    addresses="$(limited getent ahosts "$ADMIN_HOST")" || code=$?
+    own="$(limited ip -o address 2> /dev/null)" || own=''
+    # 2 is getent's answer for a name without an address.
+    if [[ ( "$code" != 0 && "$code" != 2 ) || -z "$own" ]]; then
+        DNS_DOUBT=yes
+        note "Whether $ADMIN_HOST leads to this server could not be checked. Make sure that it does, or nobody can open the console and certbot cannot get a certificate."
+        return
+    fi
+    addresses="$(awk '{ print $1 }' <<< "$addresses" | sort -u)"
+    own="$(awk '{ sub(/\/.*/, "", $4); print $4 }' <<< "$own")"
     for address in $addresses; do
         case "$address" in
             127.* | ::1) ;;
@@ -456,12 +597,13 @@ check_env() {
     if [[ "${ENV[APP_ENV]:-}" != production ]]; then
         problem "APP_ENV in $ENV_FILE is '$(plain "${ENV[APP_ENV]:-}")'. It must be production on a mail server."
     fi
+    check_env_connection
     if [[ "${ENV[DB_DATABASE]:-}" != "$APP_SCHEMA" ]]; then
         problem "DB_DATABASE in $ENV_FILE is '$(plain "${ENV[DB_DATABASE]:-}")'. It must be $APP_SCHEMA: setup creates tables in that database, and they must never end up in the mail server's own."
     fi
     # Their values can hold a password, so they are not shown.
     for key in DB_URL DB_MIGRATOR_SOCKET DB_MIGRATOR_USERNAME DB_MIGRATOR_PASSWORD; do
-        if env_has "$key"; then
+        if [[ -n "$(env_value "$key")" ]]; then
             problem "$key is set in $ENV_FILE. It could lead setup to another database. Remove that line."
         fi
     done
@@ -472,11 +614,10 @@ check_env() {
     fi
     # Other values work, but only in an installation done by hand.
     while read -r key expected; do
-        if [[ "${ENV[$key]:-$expected}" != "$expected" ]]; then
+        if [[ "${ENV[$key]-$expected}" != "$expected" ]]; then
             problem "$key in $ENV_FILE is '$(plain "${ENV[$key]}")'. emailsquire-setup supports only $expected. Keep this installation up to date by hand, with the install guide."
         fi
     done <<'TEXT'
-DB_USERNAME emailsquire_app
 EMAILSQUIRE_GUIDE_SCHEMA mailserver
 EMAILSQUIRE_MAIL_ROOT /var/vmail
 EMAILSQUIRE_TRASH_DIR /var/vmail/.emailsquire-trash
@@ -486,17 +627,67 @@ TEXT
     if ((${#PROBLEMS[@]} == before)); then passed "$ENV_FILE"; fi
 }
 
+# The app must use the MariaDB of this server, with the account that setup looks after. What is missing in
+# .env counts as well: the app then uses SQLite, or MariaDB's root.
+DB_PASSWORD_USABLE=no
+check_env_connection() {
+    local socket host port password code=0
+    if [[ "${ENV[DB_CONNECTION]:-}" != mysql ]]; then
+        problem "DB_CONNECTION in $ENV_FILE is '$(plain "${ENV[DB_CONNECTION]:-}")'. It must be mysql, which is also right for MariaDB."
+    fi
+    socket="$(env_value DB_SOCKET)"
+    if [[ -n "$socket" ]]; then
+        # With a socket the app ignores the host and the port.
+        if [[ "$socket" != /run/mysqld/mysqld.sock && "$socket" != /var/run/mysqld/mysqld.sock ]]; then
+            problem "DB_SOCKET in $ENV_FILE is '$(plain "$socket")'. It must be /run/mysqld/mysqld.sock, the socket of this server's MariaDB."
+        fi
+    else
+        host="${ENV[DB_HOST]-127.0.0.1}" port="${ENV[DB_PORT]-3306}"
+        if [[ "$host" != localhost && "$host" != 127.0.0.1 && "$host" != ::1 ]] || [[ "$port" != 3306 ]]; then
+            problem "DB_HOST and DB_PORT in $ENV_FILE lead to '$(plain "$host")', port '$(plain "$port")', not to this server's MariaDB. Set DB_SOCKET=/run/mysqld/mysqld.sock instead."
+        fi
+    fi
+    if [[ "${ENV[DB_USERNAME]:-}" != emailsquire_app ]]; then
+        problem "DB_USERNAME in $ENV_FILE is '$(plain "${ENV[DB_USERNAME]:-}")'. emailsquire-setup supports only emailsquire_app."
+    fi
+    password="$(env_get DB_PASSWORD)" || code=$?
+    if ((code > 1)); then
+        problem "DB_PASSWORD in $ENV_FILE could not be checked, because the file could not be read again. Run setup again."
+    elif is_nothing "$password"; then
+        problem "DB_PASSWORD in $ENV_FILE is missing or empty. Enter the password of the MariaDB account emailsquire_app."
+    elif [[ "$password" == CHANGE-ME || "$password" == REPLACE_WITH_APP_DB_PASSWORD || "$password" == @DB_PASSWORD@ ]]; then
+        problem "DB_PASSWORD in $ENV_FILE is still a placeholder. Enter the password of the MariaDB account emailsquire_app."
+    else
+        DB_PASSWORD_USABLE=yes
+    fi
+}
+
 # ---------------------------------------------------------------------------------------------------
 # The database
 
+# query NAME SQL: sets the variable NAME to the answer. Without one it reports that, once, and fails.
+# Texts in the SQL are in single quotes: with sql_mode=ANSI_QUOTES, double quotes are for names.
+DB_FAILED=no
+query() {
+    local answer
+    if ! answer="$(limited "${DB_CLIENT[@]}" -e "$2" 2> /dev/null)"; then
+        if [[ "$DB_FAILED" == no ]]; then
+            problem 'The database could not be checked completely, because MariaDB did not answer a question. Look at journalctl -u mariadb, then run setup again.'
+        fi
+        DB_FAILED=yes
+        return 1
+    fi
+    printf -v "$1" '%s' "$answer"
+}
+
 check_database() {
     local out tables table before="${#PROBLEMS[@]}"
-    if ! command -v mariadb > /dev/null || ! out="$(db -e 'SELECT 1' 2>&1)"; then
+    if ! command -v mariadb > /dev/null || ! out="$(limited "${DB_CLIENT[@]}" -e 'SELECT 1' 2>&1)" || [[ "$out" != *1* ]]; then
         problem "MariaDB does not let root in through its socket, so the database could not be checked. Look at systemctl status mariadb, and try the command mariadb as root.
-$(excerpt "${out:-mariadb: command not found}")"
+$(excerpt "${out:-there was no answer}")"
         return
     fi
-    tables="$(db -e "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$GUIDE_SCHEMA' AND TABLE_TYPE = 'BASE TABLE'")"
+    query tables "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$GUIDE_SCHEMA' AND TABLE_TYPE = 'BASE TABLE'" || return 0
     for table in virtual_domains virtual_users virtual_aliases; do
         if ! grep -qx "$table" <<< "$tables"; then
             problem "The table $table is missing from the database $GUIDE_SCHEMA. emailsquire-setup needs the tables of the ISPmail guide under their own names."
@@ -510,10 +701,11 @@ $(excerpt "${out:-mariadb: command not found}")"
 
 # The guide's installer leaves this mailbox with a password that is printed in the guide.
 check_demo_mailbox() {
-    local code=0
-    [[ "$(db -e "SELECT COUNT(*) FROM $GUIDE_SCHEMA.virtual_users WHERE email = 'john@example.org'")" != 0 ]] || return 0
+    local code=0 count
+    query count "SELECT COUNT(*) FROM $GUIDE_SCHEMA.virtual_users WHERE email = 'john@example.org'" || return 0
+    [[ "$count" != 0 ]] || return 0
     if [[ "$DOVECOT_RUNS" == yes ]]; then
-        printf 'summersun\n' | timeout 30 doveadm auth test john@example.org &> /dev/null || code=$?
+        printf 'summersun\n' | limited doveadm auth test john@example.org &> /dev/null || code=$?
     else
         code=75
     fi
@@ -531,15 +723,14 @@ Otherwise give it a new password, in the same way as your other mailboxes."
 }
 
 check_app_schema() {
-    local tables copy
+    local tables users=0 copy
     if has_env; then return 0; fi
-    tables="$(db -e "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$APP_SCHEMA'")"
+    query tables "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$APP_SCHEMA'" || return 0
     [[ -n "$tables" ]] || return 0
     # Tables of an interrupted setup are no reason to stop, unless someone has an account in them.
     if [[ "$(state_get schema_created)" == 1 ]]; then
-        if ! grep -qx users <<< "$tables" || [[ "$(db -e "SELECT COUNT(*) FROM $APP_SCHEMA.users")" == 0 ]]; then
-            return 0
-        fi
+        if grep -qx users <<< "$tables"; then query users "SELECT COUNT(*) FROM $APP_SCHEMA.users" || return 0; fi
+        [[ "$users" != 0 ]] || return 0
     fi
     # find fails if one of the two directories does not exist.
     copy="$({ find /var/backups/emailsquire /etc/emailsquire -type f -name '*.env*' -printf '%T@ %p\n' 2> /dev/null || true; } | sort -rn | sed -n '1s/^[^ ]* //p')"
@@ -553,41 +744,74 @@ $copy"
 }
 
 check_accounts() {
-    local accounts account name
-    if [[ "$INSTALL_KIND" == new ]]; then
-        accounts="$(db -e "SELECT CONCAT(QUOTE(User), '@', QUOTE(Host)) FROM mysql.user WHERE is_role = 'N' AND User IN ('${DB_ACCOUNTS[0]}', '${DB_ACCOUNTS[1]}', '${DB_ACCOUNTS[2]}')")"
-        if [[ -n "$accounts" ]]; then
-            accounts="$(plain "${accounts//$'\n'/, }")"
-            problem "MariaDB already has an account that EmailSquire would create: $accounts. Someone may know its password.
-If nothing uses it, remove it: mariadb -e \"DROP USER $accounts\""
-        fi
-        return
+    local accounts name count where=''
+    check_public
+    # A new installation has none of them. Later only the ones for localhost are ours: a sign-in over the
+    # network, with an unknown password, would be somebody else's.
+    if [[ "$INSTALL_KIND" != new ]]; then where="AND Host <> 'localhost'"; fi
+    if query accounts "SELECT CONCAT(QUOTE(User), '@', QUOTE(Host)) FROM mysql.user
+        WHERE is_role = 'N' AND User IN ('${DB_ACCOUNTS[0]}', '${DB_ACCOUNTS[1]}', '${DB_ACCOUNTS[2]}') $where" && [[ -n "$accounts" ]]; then
+        report_foreign_accounts "$accounts"
     fi
+    [[ "$INSTALL_KIND" != new ]] || return 0
     for name in "${DB_ACCOUNTS[@]}"; do
-        account="'$name'@'localhost'"
         # An account that is not there yet is created later.
-        [[ "$(db -e "SELECT COUNT(*) FROM mysql.user WHERE User = '$name' AND Host = 'localhost' AND is_role = 'N'")" != 0 ]] || continue
+        query count "SELECT COUNT(*) FROM mysql.user WHERE User = '$name' AND Host = 'localhost' AND is_role = 'N'" || return 0
+        [[ "$count" != 0 ]] || continue
         if [[ "$name" == emailsquire_app ]]; then
             check_app_password
         else
             check_socket_account "$name"
         fi
-        check_privileges "$name" "$account"
+        check_privileges "$name"
     done
 }
 
+# The host of an account can be any text, so a command to paste is shown only if it is harmless.
+report_foreign_accounts() {
+    local account remove
+    remove="If nothing uses it, remove it: mariadb -e \"DROP USER ${1//$'\n'/, }\""
+    while IFS= read -r account; do
+        if [[ ! "$account" =~ ^\'[a-z_]+\'@\'[A-Za-z0-9.:%_-]+\'$ ]]; then
+            remove='If nothing uses it, remove it in MariaDB. Its host has unusual characters, so do not copy it into a shell command.'
+        fi
+    done <<< "$1"
+    problem "MariaDB already has an account with a name that EmailSquire needs for itself: $(plain "${1//$'\n'/, }"). Someone may know its password.
+$remove"
+}
+
+# Every account can also do what was granted to PUBLIC. information_schema does not show a global privilege
+# of PUBLIC, so this reads MariaDB's own tables.
+check_public() {
+    local rows
+    query rows "SELECT 'all databases' FROM mysql.global_priv WHERE User = 'PUBLIC' AND JSON_VALUE(Priv, '\$.access') <> 0
+        UNION SELECT Db FROM mysql.db WHERE User = 'PUBLIC'
+        UNION SELECT CONCAT(Db, '.', Table_name) FROM mysql.tables_priv WHERE User = 'PUBLIC'
+        UNION SELECT CONCAT('the routine ', Db, '.', Routine_name) FROM mysql.procs_priv WHERE User = 'PUBLIC'
+        UNION SELECT CONCAT('the role ', Role) FROM mysql.roles_mapping WHERE User = 'PUBLIC'" || return 0
+    if [[ -n "$rows" ]]; then
+        problem "Every MariaDB account may use these, because they were granted to PUBLIC:
+$(excerpt "$rows")
+EmailSquire's accounts would get that as well, and could for example read password hashes. See SHOW GRANTS FOR PUBLIC, and take it back with REVOKE ... FROM PUBLIC."
+    fi
+}
+
 check_app_password() {
-    local password='' out
-    if ! has_env || [[ "$ENV_READABLE" == no ]]; then return 0; fi
-    password="$(env_get DB_PASSWORD)" || password=''
+    local password out
+    # check_env has reported a password that is missing or cannot be read.
+    if [[ "$DB_PASSWORD_USABLE" == no ]]; then return 0; fi
+    if ! password="$(env_get DB_PASSWORD)"; then
+        problem "DB_PASSWORD in $ENV_FILE could not be checked, because the file could not be read again. Run setup again."
+        return
+    fi
     password="${password//\\/\\\\}"
     password="${password//\"/\\\"}"
     password="${password//$'\n'/\\n}"
     # Through a pipe: the password must not show up in the process list or in a file.
-    if ! out="$(mariadb --defaults-file=<(printf '[client]\npassword="%s"\n' "$password") --protocol=socket \
+    if ! out="$(limited mariadb --defaults-file=<(printf '[client]\npassword="%s"\n' "$password") --protocol=socket \
         --socket=/run/mysqld/mysqld.sock --user=emailsquire_app --connect-timeout=10 -e 'SELECT 1' 2>&1)"; then
         problem "MariaDB does not accept DB_PASSWORD from $ENV_FILE for the account 'emailsquire_app'@'localhost':
-$(excerpt "$out")
+$(excerpt "${out:-there was no answer}")
 Correct DB_PASSWORD, or give the account that password with ALTER USER."
     fi
 }
@@ -596,39 +820,41 @@ Correct DB_PASSWORD, or give the account that password with ALTER USER."
 # else could sign in as well.
 check_socket_account() {
     local only_socket
-    only_socket="$(db -e "SELECT COALESCE(JSON_VALUE(Priv, '\$.plugin'), '') = 'unix_socket' AND COALESCE(JSON_VALUE(Priv, '\$.authentication_string'), '') = ''
-        AND NOT JSON_EXISTS(Priv, '\$.auth_or') FROM mysql.global_priv WHERE User = '$1' AND Host = 'localhost'")"
+    query only_socket "SELECT COALESCE(JSON_VALUE(Priv, '\$.plugin'), '') = 'unix_socket' AND COALESCE(JSON_VALUE(Priv, '\$.authentication_string'), '') = ''
+        AND NOT JSON_EXISTS(Priv, '\$.auth_or') FROM mysql.global_priv WHERE User = '$1' AND Host = 'localhost'" || return 0
     if [[ "$only_socket" != 1 ]]; then
         problem "The MariaDB account '$1'@'localhost' can be used in another way than by the system user $1 alone (unix_socket).
 Change that: mariadb -e \"ALTER USER '$1'@'localhost' IDENTIFIED VIA unix_socket\""
     fi
 }
 
-# check_privileges NAME ACCOUNT
 check_privileges() {
-    local rows
-    rows="$(excess_privileges "$1" "$2" | awk -F '\t' '
+    local rows count account="'$1'@'localhost'"
+    query rows "$(excess_privileges "$1")" || return 0
+    rows="$(awk -F '\t' '
         { place = $1 == "global" ? "all databases" : $1 }
         !(place in list) { order[++n] = place; list[place] = $2; next }
         { list[place] = list[place] ", " $2 }
-        END { for (i = 1; i <= n; i++) print (order[i] ~ /^the role / ? "" : list[order[i]] " on ") order[i] }')"
+        END { for (i = 1; i <= n; i++) if (order[i] != "") print (order[i] ~ /^the role / ? "" : list[order[i]] " on ") order[i] }' <<< "$rows")"
     if [[ -n "$rows" ]]; then
-        problem "The MariaDB account $2 may do more than EmailSquire needs:
+        problem "The MariaDB account $account may do more than EmailSquire needs:
 $(excerpt "$rows")
 Find out why, then take it back with REVOKE. Section 5 of the install guide lists what it needs."
     fi
-    if [[ "$1" != emailsquire_app ]] && [[ "$(db -e "SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE TABLE_SCHEMA = '$APP_SCHEMA'
-        AND TABLE_NAME = 'helper_tasks' AND PRIVILEGE_TYPE = 'UPDATE' AND GRANTEE = \"$2\"")" != 0 ]]; then
-        REVOKE_UPDATE_FROM+=("$2")
-    fi
+    [[ "$1" != emailsquire_app ]] || return 0
+    query count "SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE TABLE_SCHEMA = '$APP_SCHEMA'
+        AND TABLE_NAME = 'helper_tasks' AND PRIVILEGE_TYPE = 'UPDATE' AND GRANTEE = '''$1''@''localhost'''" || return 0
+    if [[ "$count" != 0 ]]; then REVOKE_UPDATE_FROM+=("$account"); fi
 }
 
-# Prints a place and a privilege for everything the account may do beyond what emailsquire:grants gives it.
+# Prints the SQL for a place and a privilege for everything the account may do beyond what emailsquire:grants gives it.
 # A table-wide UPDATE on helper_tasks passes: older releases granted it, and the plan takes it back.
 excess_privileges() {
-    db <<SQL
-SET @app = "'emailsquire_app'@'localhost'", @vmail = "'vmail'@'localhost'", @rspamd = "'_rspamd'@'localhost'", @who = "$2";
-SELECT 'global', PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = @who AND PRIVILEGE_TYPE <> 'USAGE'
+    cat <<SQL
+SET @app = '''emailsquire_app''@''localhost''', @vmail = '''vmail''@''localhost''', @rspamd = '''_rspamd''@''localhost''', @who = '''$1''@''localhost''';
+-- A GRANT OPTION without another privilege is listed as a USAGE that can be granted.
+SELECT 'global', IF(PRIVILEGE_TYPE = 'USAGE', 'GRANT OPTION', PRIVILEGE_TYPE) FROM information_schema.USER_PRIVILEGES
+ WHERE GRANTEE = @who AND (PRIVILEGE_TYPE <> 'USAGE' OR IS_GRANTABLE = 'YES')
 UNION ALL SELECT TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE = @who
 UNION ALL SELECT CONCAT(TABLE_SCHEMA, '.', TABLE_NAME), PRIVILEGE_TYPE FROM information_schema.TABLE_PRIVILEGES
  WHERE GRANTEE = @who AND (IS_GRANTABLE = 'YES' OR NOT (
@@ -643,9 +869,10 @@ UNION ALL SELECT CONCAT(TABLE_SCHEMA, '.', TABLE_NAME, '.', COLUMN_NAME), PRIVIL
    (@who = @vmail AND TABLE_SCHEMA = 'mailserver' AND TABLE_NAME = 'virtual_users' AND COLUMN_NAME = 'email' AND PRIVILEGE_TYPE = 'SELECT')
    OR (@who IN (@vmail, @rspamd) AND TABLE_SCHEMA = 'emailsquire' AND TABLE_NAME = 'helper_tasks' AND PRIVILEGE_TYPE = 'UPDATE'
        AND COLUMN_NAME IN ('status', 'attempts', 'last_error', 'note', 'result', 'run_after', 'updated_at'))));
--- information_schema lists neither of these under the account.
+-- information_schema lists none of these under the account. A proxy without a name is for everyone.
 SELECT CONCAT('the role ', Role), 'everything' FROM mysql.roles_mapping WHERE User = '$1' AND Host = 'localhost';
 SELECT CONCAT('the routine ', Db, '.', Routine_name), Proc_priv FROM mysql.procs_priv WHERE User = '$1' AND Host = 'localhost';
+SELECT CONCAT(Proxied_user, '@', Proxied_host), 'PROXY' FROM mysql.proxies_priv WHERE User IN ('$1', '');
 SQL
 }
 
