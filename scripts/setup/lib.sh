@@ -108,17 +108,67 @@ When the cause is fixed, run setup again: it continues where it stopped."
 # as_user USER CMD...: as another user, in / and without the caller's environment. What CMD creates is
 # closed to everyone else. CMD gets nothing of root's that it could use, because the app could be under
 # somebody else's control: a session of its own without the terminal, no input, not the lock (descriptor 9),
-# and pipes for its output, which a cat of root's writes to where it belongs. With the log itself as its
-# output it could empty the log. The exit code is CMD's, through pipefail.
+# and pipes for its output, which COPY_OUTPUT writes to where it belongs. With the log itself as its output
+# it could empty the log. The exit code is CMD's.
 as_user() {
-    {
-        (
-            umask 077
-            cd / && exec setsid --wait runuser -u "$1" -- \
-                env -i PATH="$PATH" HOME=/ LANG=C.UTF-8 TERM="${TERM:-dumb}" "${@:2}"
-        ) < /dev/null 2>&1 >&3 3>&- 9>&- | cat >&2
-    } 3>&1 | cat
+    (
+        umask 077
+        cd / && exec perl -e "$COPY_OUTPUT" -- setsid runuser -u "$1" -- \
+            env -i PATH="$PATH" HOME=/ LANG=C.UTF-8 TERM="${TERM:-dumb}" "${@:2}"
+    ) < /dev/null 9>&-
 }
+# Runs a command with pipes as its stdout and stderr and copies what comes out of them. A pipe through cat
+# would not do: it ends only when every process that CMD left behind has closed its end. Here it is over
+# when CMD itself has ended and what was in the pipes then is copied. That is all that CMD wrote, because a
+# pipe holds 1 MiB at most (fs.pipe-max-size); what such a process goes on writing is not waited for.
+# In Perl, which every Debian has (perl-base), because Bash cannot read from a pipe without waiting or
+# without losing NUL bytes.
+# shellcheck disable=SC2016 # Perl's variables, not Bash's
+COPY_OUTPUT='
+    use strict;
+    use POSIX ":sys_wait_h";
+    pipe(my $out, my $out_end) && pipe(my $err, my $err_end) or die "pipe: $!\n";
+    my $pid = fork() // die "fork: $!\n";
+    if (!$pid) {
+        open(STDOUT, ">&", $out_end) && open(STDERR, ">&", $err_end) && exec { $ARGV[0] } @ARGV;
+        print STDERR "$ARGV[0]: $!\n";
+        POSIX::_exit(127);
+    }
+    close $out_end;
+    close $err_end;
+
+    # Copies once from each pipe that has something, and returns the number of bytes, or 0 if there was
+    # nothing for this many seconds.
+    my %to = (fileno($out) => [$out, \*STDOUT], fileno($err) => [$err, \*STDERR]);
+    sub copy {
+        my ($seconds) = @_;
+        my ($ready, $total) = ("", 0);
+        vec($ready, $_, 1) = 1 for keys %to;
+        return 0 if select($ready, undef, undef, $seconds) < 1;
+        for my $fd (keys %to) {
+            next if !vec($ready, $fd, 1);
+            my ($from, $to) = @{$to{$fd}};
+            my $size = sysread($from, my $data, 65536);
+            if (!$size) { delete $to{$fd}; next; }
+            for (my $done = 0; $done < $size;) {
+                $done += syswrite($to, $data, $size - $done, $done) // die "cannot write the output: $!\n";
+            }
+            $total += $size;
+        }
+        return $total;
+    }
+
+    copy(0.1) until waitpid($pid, WNOHANG);
+    my $status = $?;
+    # Both pipes together.
+    my $left = 2 * 1024 * 1024;
+    while ($left > 0 && %to) {
+        my ($open, $size) = (scalar(%to), copy(0));
+        last if !$size && $open == %to;
+        $left -= $size;
+    }
+    exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
+'
 # Everything inside the service user's own directories is done with this. That user could put a link there,
 # and root would follow it.
 as_app() { as_user emailsquire "$@"; }
@@ -158,7 +208,7 @@ value_in() {
     sed -n "s/^$2=//p" "$1" | tail -n 1
 }
 
-# Keys: state, version, schema_created, migration.
+# Keys: state, version, packages, schema_created, migration.
 state_get() { value_in "$STATE_FILE" "$1"; }
 
 # save_own FILE CONTENT: replaces a file of setup's own in one step, so that a power cut leaves the old or

@@ -257,31 +257,87 @@ find_missing_packages() {
     done
 }
 
-# Prints the packages that dpkg has not finished installing or removing, one on each line, or fails. This is
-# not `dpkg --audit`, because that also lists every package that comes without checksums, for ever.
-unfinished_packages() {
-    local list
+# What dpkg has not finished installing or removing. DAMAGED are those of them that have to be unpacked again,
+# and FOREIGN those that setup has no business repairing.
+UNFINISHED=()
+DAMAGED=()
+FOREIGN=()
+# Returns 1 if dpkg-query gives no answer. This is not `dpkg --audit`, because that also lists every package
+# that comes without checksums, for ever.
+find_unfinished_packages() {
+    local list native own name status flag
+    UNFINISHED=() DAMAGED=() FOREIGN=()
     # shellcheck disable=SC2016 # dpkg-query's own placeholders
-    list="$(limited dpkg-query -W -f '${db:Status-Eflag} ${db:Status-Status} ${binary:Package}\n' 2> /dev/null)" || return 1
+    list="$(limited dpkg-query -W -f '${binary:Package} ${db:Status-Status} ${db:Status-Eflag}\n' 2> /dev/null)" || return 1
     [[ -n "$list" ]] || return 1
-    list="$(awk '$1 != "ok" || $2 !~ /^(installed|config-files|not-installed)$/ { print $3 }' <<< "$list")"
+    native="$(dpkg --print-architecture)" || return 1
+    # Those that setup was installing when the last run was stopped, as apt-get names them.
+    own=" $(state_get packages) "
+    while read -r name status flag; do
+        case "$flag $status" in
+            'ok installed' | 'ok config-files' | 'ok not-installed') continue ;;
+        esac
+        name="${name%":$native"}"
+        UNFINISHED+=("$name")
+        case "$flag $status" in
+            # Also what an installation of other packages leaves when it is stopped while it runs the triggers
+            # of this one. dpkg finishes that without changing a version.
+            'ok half-configured' | 'ok triggers-'*) continue ;;
+            'ok unpacked') ;;
+            *) DAMAGED+=("$name") ;;
+        esac
+        if [[ "$own" != *" $name "* ]]; then FOREIGN+=("$name"); fi
+    done <<< "$list"
     # dpkg notes here what it is doing, and apt-get refuses to work while such a note is left.
-    if [[ -z "$list" && -n "$(find /var/lib/dpkg/updates -type f)" ]]; then list='(the last one it worked on)'; fi
-    printf '%s' "$list"
+    if ((${#UNFINISHED[@]} == 0)) && [[ -n "$(find /var/lib/dpkg/updates -type f)" ]]; then
+        UNFINISHED=('(the last one it worked on)')
+    fi
+}
+
+# with_versions PACKAGE...: prints the names, and both versions where the package sources have another one
+# than dpkg. Without apt's cache files, which apt-cache would write.
+with_versions() {
+    local name have offered text='' offers
+    offers="$(limited apt-cache -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= policy "$@" 2> /dev/null \
+        | awk '/^[^ ].*:$/ { name = substr($0, 1, length($0) - 1) } $1 == "Candidate:" && $2 != "(none)" { print name, $2 }')" || offers=''
+    for name in "$@"; do
+        # shellcheck disable=SC2016 # dpkg-query's own placeholder
+        have="$(dpkg-query -W -f '${Version}' "$name" 2> /dev/null)" || have=''
+        offered="$(name="$name" awk '$1 == ENVIRON["name"] { print $2; exit }' <<< "$offers")"
+        text+=", $name"
+        if [[ -n "$have" && -n "$offered" && "$have" != "$offered" ]]; then
+            text+=" (version $have here, $offered in the package sources)"
+        fi
+    done
+    plain "${text#, }"
+}
+
+# unfinished_advice PACKAGE...: what the owner has to do about these. The order of the commands matters:
+# apt-get refuses to work before dpkg has finished what it can, and --fix-broken neither repairs every
+# damaged package nor always says so.
+unfinished_advice() {
+    local name damaged=''
+    for name in "$@"; do
+        if [[ " ${DAMAGED[*]} " == *" $name "* ]]; then damaged+=" $name"; fi
+    done
+    printf '%s\n' "dpkg has not finished installing or removing these packages: $(with_versions "$@").
+If an installation is running now, such as an unattended upgrade, wait until it has ended. If not, it was interrupted. Run the first of these commands, and the next one if setup still reports this:
+    dpkg --configure -a"
+    if [[ -n "$damaged" ]]; then printf '    apt-get install --reinstall%s\n' "$(plain "$damaged")"; fi
+    printf '    apt-get --fix-broken install\n'
 }
 
 check_packages() {
-    local unfinished
+    local names
     find_missing_packages
-    # Only what setup itself began is for setup to finish.
-    if [[ "$INSTALL_KIND" == resume ]]; then return 0; fi
-    if ! unfinished="$(unfinished_packages)"; then
+    if ! find_unfinished_packages; then
         unchecked 'Whether all packages are completely installed' dpkg-query
-    elif [[ -n "$unfinished" ]]; then
-        problem "dpkg has not finished installing or removing these packages: $(plain "${unfinished//$'\n'/, }").
-If an installation is running now, such as an unattended upgrade, wait until it has ended. If not, it was interrupted. Finish it with: dpkg --configure -a
-If that reports errors, continue with: apt-get --fix-broken install"
+        return 0
     fi
+    # Only what setup itself began is for setup to finish.
+    names=("${UNFINISHED[@]}")
+    if [[ "$INSTALL_KIND" == resume ]]; then names=("${FOREIGN[@]}"); fi
+    if ((${#names[@]} > 0)); then problem "$(unfinished_advice "${names[@]}")"; fi
 }
 
 # owned_by USER DIRECTORY
