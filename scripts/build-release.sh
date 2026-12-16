@@ -34,6 +34,7 @@ for built_dir in ${built_dirs[@]+"${built_dirs[@]}"}; do
 done
 
 test -f "$work/scripts/root-artisan"
+test -f "$work/scripts/emailsquire-setup"
 
 (
     cd "$work"
@@ -54,11 +55,7 @@ test -f "$work/scripts/root-artisan"
 printf '%s\n' "$version" > "$work/VERSION"
 find "$work" -type d -exec chmod 0755 {} +
 find "$work" -type f -exec chmod 0644 {} +
-chmod 0755 "$work/scripts/root-artisan"
-# The setup script arrives in a later change.
-if [ -f "$work/scripts/emailsquire-setup" ]; then
-    chmod 0755 "$work/scripts/emailsquire-setup"
-fi
+chmod 0755 "$work/scripts/root-artisan" "$work/scripts/emailsquire-setup"
 
 # Store every entry as root:root, as it will be on the server. bsdtar (macOS) and GNU tar spell it differently.
 case "$(tar --version 2>/dev/null)" in

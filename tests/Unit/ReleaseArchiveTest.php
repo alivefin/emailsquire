@@ -31,6 +31,7 @@ function verifyReleaseArchive(array $change = []): array
     file_put_contents($content.'/vendor/autoload.php', '<?php');
     file_put_contents($content.'/public/build/manifest.json', '{}');
     file_put_contents($content.'/scripts/root-artisan', "#!/bin/bash\n");
+    file_put_contents($content.'/scripts/emailsquire-setup', "#!/bin/bash\n");
     file_put_contents($content.'/artisan', '<?php');
     file_put_contents($content.'/VERSION', array_key_exists('version', $change) ? $change['version'] : "v1.2.3-dirty\n");
     file_put_contents($content.'/foreign/file', 'x');
@@ -46,7 +47,7 @@ function verifyReleaseArchive(array $change = []): array
 
     $modes = ['.' => 0755, 'vendor' => 0755, 'public' => 0755, 'public/build' => 0755, 'scripts' => 0755, 'foreign' => 0755,
         'vendor/autoload.php' => 0644, 'public/build/manifest.json' => 0644, 'artisan' => 0644, 'VERSION' => 0644,
-        'foreign/file' => 0644, 'scripts/root-artisan' => 0755];
+        'foreign/file' => 0644, 'scripts/root-artisan' => 0755, 'scripts/emailsquire-setup' => 0755];
     foreach (($change['modes'] ?? []) + $modes as $path => $mode) {
         chmod($content.'/'.$path, $mode);
     }
@@ -115,5 +116,8 @@ it('refuses a release that breaks one rule', function (array $change, string $me
     'artisan 0664' => [['modes' => ['artisan' => 0664]], 'must be 0644'],
     'artisan 0755' => [['modes' => ['artisan' => 0755]], 'must be 0644'],
     'root-artisan 0644' => [['modes' => ['scripts/root-artisan' => 0644]], 'must be 0755'],
+    'no root-artisan' => [['remove' => ['scripts/root-artisan']], 'scripts/root-artisan is missing'],
+    'no emailsquire-setup' => [['remove' => ['scripts/emailsquire-setup']], 'scripts/emailsquire-setup is missing'],
+    'emailsquire-setup 0644' => [['modes' => ['scripts/emailsquire-setup' => 0644]], 'must be 0755'],
     'entry owned by uid 1000' => [['foreign' => true], 'must be owned by root'],
 ]);
