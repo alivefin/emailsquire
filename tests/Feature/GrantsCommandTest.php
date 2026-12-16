@@ -256,7 +256,7 @@ function withGrantsApplyAccounts(Closure $test, string $password = 'Apply-Test-P
 {
     GuideFixture::load('trixie');
     $drop = function (): void {
-        foreach (["'es_apply_test'@'%'", "'es_apply_test'@'localhost'", "'es_vmail_test'@'localhost'", "'es_rspamd_test'@'localhost'"] as $account) {
+        foreach (["'es_apply_test'@'%'", "'es_apply_test'@'localhost'", "'CHANGE-ME'@'%'", "'es_vmail_test'@'localhost'", "'es_rspamd_test'@'localhost'"] as $account) {
             DB::statement("DROP USER IF EXISTS {$account}");
         }
     };
@@ -275,6 +275,7 @@ function withGrantsApplyAccounts(Closure $test, string $password = 'Apply-Test-P
         DB::purge('grants_apply_root');
         DB::purge('grants_apply_login');
         DB::purge('grants_apply_limited');
+        DB::purge('grants_apply_down');
         $drop();
     }
 }
@@ -367,6 +368,77 @@ it('never shows the password or the SQL when a statement fails', function () {
         } finally {
             DB::statement("DROP USER IF EXISTS 'es_apply_limited'@'%'");
             @unlink($logFile);
+        }
+    });
+});
+
+it('keeps the account name when --app-user is the placeholder', function () {
+    withGrantsApplyAccounts(function (string $password) {
+        expect(Artisan::call('emailsquire:grants', grantsApplyArguments(['--app-user' => 'CHANGE-ME'])))->toBe(0);
+
+        config(['database.connections.grants_apply_login' => [
+            ...config('database.connections.grants_apply_root'), 'username' => 'CHANGE-ME', 'password' => $password,
+        ]]);
+
+        expect(DB::connection('grants_apply_login')->table(GuideSchema::table('virtual_domains'))->count())->toBeGreaterThan(0);
+        expect(DB::select("SELECT COUNT(*) AS n FROM mysql.user WHERE User = 'CHANGE-ME'")[0]->n)->toBe(1);
+    });
+});
+
+it('prints the same sections when two accounts share a name', function () {
+    config(['emailsquire.rspamd_user' => 'vmail']);
+    Artisan::call('emailsquire:grants');
+    $sql = Artisan::output();
+
+    expect(substr_count($sql, "-- If this account already exists, check SHOW GRANTS FOR 'vmail'@'localhost';"))->toBe(2)
+        ->and(substr_count($sql, '-- Helpers: unix_socket auth'))->toBe(1)
+        ->and($sql)->toContain("-- Helpers: unix_socket auth, DB user name = OS user name, no password\n-- If this account already exists, check SHOW GRANTS FOR 'vmail'@'localhost'; and revoke anything beyond the grants below.\nCREATE USER IF NOT EXISTS 'vmail'@'localhost' IDENTIFIED VIA unix_socket;");
+
+    Artisan::call('emailsquire:grants', ['--app-user' => 'vmail']);
+    $sql = Artisan::output();
+    expect($sql)->toContain("-- Web, queue and scheduler (put the password in .env)\n-- If this account already exists, check SHOW GRANTS FOR 'vmail'@'localhost';")
+        ->and(substr_count($sql, '-- Helpers: unix_socket auth'))->toBe(1);
+});
+
+it('refuses --apply in one line when the connection fails', function () {
+    $logFile = tempnam(sys_get_temp_dir(), 'grants-log-');
+
+    withGrantsApplyAccounts(function (string $password) use ($logFile) {
+        config([
+            'database.connections.grants_apply_down' => [...config('database.connections.grants_apply_root'), 'port' => 1, 'host' => '127.0.0.1'],
+            'logging.default' => 'grants_apply_file',
+            'logging.channels.grants_apply_file' => ['driver' => 'single', 'path' => $logFile, 'level' => 'debug'],
+        ]);
+
+        $output = new BufferedOutput(OutputInterface::VERBOSITY_DEBUG);
+        $exit = Artisan::call('emailsquire:grants', grantsApplyArguments(['--database' => 'grants_apply_down']), $output);
+        $text = trim($output->fetch());
+
+        expect($exit)->toBe(1)
+            ->and($text)->toContain('grants_apply_down')->toContain('database error')
+            ->and(substr_count($text, "\n"))->toBe(0)
+            ->and($text)->not->toContain($password)->not->toContain('#0');
+        expect((string) file_get_contents($logFile))->toBe('');
+    });
+    @unlink($logFile);
+});
+
+it('says earlier statements may stay applied without claiming any ran', function () {
+    withGrantsApplyAccounts(function () {
+        DB::statement("DROP USER IF EXISTS 'es_apply_limited'@'%'");
+        DB::statement("CREATE USER 'es_apply_limited'@'%' IDENTIFIED BY 'limited-pw'");
+        DB::statement("GRANT SELECT ON `emailsquire_test`.* TO 'es_apply_limited'@'%'");
+        DB::statement("GRANT SELECT ON `mailserver_test`.* TO 'es_apply_limited'@'%'");
+        config(['database.connections.grants_apply_limited' => [
+            ...config('database.connections.grants_apply_root'), 'username' => 'es_apply_limited', 'password' => 'limited-pw',
+        ]]);
+
+        try {
+            Artisan::call('emailsquire:grants', grantsApplyArguments(['--database' => 'grants_apply_limited']));
+
+            expect(Artisan::output())->toContain('Any earlier statements stay applied')->not->toContain('Earlier statements were applied');
+        } finally {
+            DB::statement("DROP USER IF EXISTS 'es_apply_limited'@'%'");
         }
     });
 });
