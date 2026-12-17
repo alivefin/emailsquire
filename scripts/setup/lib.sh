@@ -850,7 +850,7 @@ dovecot_log_advice() {
     printf '%s\n' "There are two ways to go on:
 - Let Dovecot log to the journal. Set log_path = syslog in the file that sets it now, which grep -rn log_path /etc/dovecot shows. Then restart Dovecot, because a reload does not change where it logs: systemctl restart dovecot
 - Or keep log_path and write $DOVECOT_CONF yourself; setup does not change your file.$user
-  Follow section 9 of the install guide, with port ${DOVEADM_PORT:-8080} and $key."
+  Follow steps 1 to 4 of section 9 of the install guide, with the release in $RELEASE_DIR, port ${DOVEADM_PORT:-8080} and $key."
 }
 
 # mark_reload SERVICE: if it fails, a reload could not be proven, and MARK_PROBLEM says why and what to do.

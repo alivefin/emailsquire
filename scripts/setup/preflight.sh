@@ -800,7 +800,7 @@ check_doveadm() {
     if [[ -n "$port" ]]; then
         check_doveadm_port "$port"
     else
-        problem "DOVEADM_URL in $ENV_FILE is not an address on this server such as http://127.0.0.1:8080/doveadm/v1. emailsquire-setup supports only that; see section 9 of the install guide."
+        problem "DOVEADM_URL in $ENV_FILE is not an address on this server such as http://127.0.0.1:8080/doveadm/v1. emailsquire-setup supports only that. Correct it, or keep this installation up to date by hand, with the install guide."
     fi
     if [[ ! -v "BROKEN[dovecot]" ]]; then
         check_doveadm_key
@@ -919,7 +919,7 @@ check_doveadm_key() {
     files="$(grep -vxF "$DOVECOT_CONF" <<< "$files")" || files=''
     if [[ -n "$key" && ( -n "$files" || ! -e "$DOVECOT_CONF" ) ]]; then
         problem "Dovecot already has an API key (doveadm_api_key), set in: $(plain "${files//$'\n'/, }")${files:+.}
-EmailSquire sets its own in $DOVECOT_CONF, and there can be only one. If nothing uses the old key, remove that line. Otherwise follow section 9 of the install guide."
+EmailSquire sets its own in $DOVECOT_CONF, and there can be only one. If nothing uses the old key, remove that line and run setup again. Otherwise setup cannot be used on this server: install and upgrade EmailSquire by hand, with sections 1 to 12 and 16 of the install guide."
     fi
 }
 
@@ -941,7 +941,7 @@ check_selector_map() {
     if [[ "$MAP_IN_USE" != "$GUIDE_MAP" && "$MAP_IN_USE" != "$OUR_MAP" ]]; then
         problem "rspamd reads its DKIM selectors from a place that setup does not know:
 $(excerpt "$lines")
-It can take over only the guide's file, $GUIDE_MAP. Look for selector_map in /etc/rspamd/local.d/dkim_signing.conf and /etc/rspamd/override.d/dkim_signing.conf, and see section 10 of the install guide."
+It can take over only the guide's file, $GUIDE_MAP. Look for selector_map in /etc/rspamd/local.d/dkim_signing.conf and /etc/rspamd/override.d/dkim_signing.conf, then do steps 1 to 3 of section 10 of the install guide with your own list and run setup again."
     elif [[ "$MAP_IN_USE" == "$GUIDE_MAP" && -e "$GUIDE_MAP" && -e "$OUR_MAP" ]] && ! cmp -s "$GUIDE_MAP" "$OUR_MAP"; then
         problem "There are two lists of DKIM selectors and they differ: $GUIDE_MAP, which rspamd reads, and $OUR_MAP, which it would read after setup. Mail could then be signed with a wrong key.
 Compare them with diff. Make the second one like the first, or remove it: setup then copies the first."
@@ -1686,7 +1686,7 @@ check_privileges() {
     if [[ -n "$rows" ]]; then
         problem "The MariaDB account $account may do more than EmailSquire needs:
 $(excerpt "$rows")
-Find out why, then take it back with REVOKE. Section 5 of the install guide lists what it needs."
+Find out why, then take it back with REVOKE. Section 2 of the install guide lists what it needs."
     fi
     [[ "$1" != emailsquire_app ]] || return 0
     query count "SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE TABLE_SCHEMA = '$APP_SCHEMA'
