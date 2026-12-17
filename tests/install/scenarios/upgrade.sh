@@ -46,6 +46,16 @@ refusals() {
     says 'from v0.2.0 to v99.0.0' "$FIRST_PROBE" 'This was a dry run: nothing was changed.'
     assert_same_snapshot "$before" "$(snapshot)"
 
+    echo '-- the app may write in the directory of setup'"'"'s records, and has planted a link and a line for cron'
+    chown emailsquire /var/lib/emailsquire
+    runuser -u emailsquire -- ln -s /etc/cron.d/es-review /var/lib/emailsquire/state.new
+    runuser -u emailsquire -- sh -c 'echo "* * * * * root id > /root/es-review-pwned" > /var/lib/emailsquire/state'
+    refuses 'chown root /var/lib/emailsquire'
+    chown root /var/lib/emailsquire
+    refuses '/var/lib/emailsquire/state' 'rm /var/lib/emailsquire/state'
+    rm /var/lib/emailsquire/state
+    # The link stays: setup must not follow it.
+
     echo '-- somebody else has stopped EmailSquire for maintenance'
     touch "$MAINTENANCE"
     before="$(snapshot)"
@@ -114,6 +124,7 @@ job_in_progress() {
     upgrade
     stop_watching
     upgraded_to "$RELEASE_DIR"
+    [[ ! -e /etc/cron.d/es-review && ! -L /var/lib/emailsquire/state.new ]] || fail 'setup has followed the planted link'
     says 'emailsquire-maildir.service'
     assert_eq success "$(systemctl show --property=Result --value emailsquire-maildir.service)"
     assert_eq '' "$(journalctl -q -o cat "_SYSTEMD_INVOCATION_ID=$id" | grep -i terminat || true)"

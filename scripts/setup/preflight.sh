@@ -44,6 +44,69 @@ unchecked() {
 excerpt() { head -n 6 <<< "$1" | cut -c 1-300 | plain_lines | sed 's/^/    /'; }
 
 # ---------------------------------------------------------------------------------------------------
+# What root relies on
+
+# The directories that setup writes in as root, or runs code or reads its records from. If another account can
+# change what is in one of them, or in one above it, it can make root write through a link where it wants, or run
+# what it wants. The app's storage and cache, the trash and rspamd's directories are not among them: setup works in
+# those as their owners.
+ROOTS_DIRECTORIES=(
+    /var/lib/emailsquire /etc/emailsquire /opt/emailsquire/releases /var/backups/emailsquire /var/log /run
+    /etc/systemd/system /etc/fail2ban/filter.d /etc/fail2ban/jail.d /etc/dovecot/conf.d /etc/rspamd/local.d
+    /etc/apache2/sites-available /etc/apache2/sites-enabled /etc/apache2/mods-enabled
+)
+
+# Refuses the run, before anything is read or undone, while one of them or a record of setup's is not root's alone.
+check_roots_directories() {
+    local directory path wrong=() release
+    for directory in "${ROOTS_DIRECTORIES[@]}" /etc/systemd/system/emailsquire-*.d "$RELEASE_DIR"; do
+        # One that is not there yet is made in the nearest one that is. Each directory on the way counts, also the
+        # one a link is in, and so does each on the way that the link leads to.
+        path="$directory"
+        while [[ ! -e "$path" && "$path" == /?* ]]; do path="${path%/*}"; done
+        roots_directory_chain "${path:-/}"
+        roots_directory_chain "$(realpath -e -- "${path:-/}")"
+    done
+    # A release must be root's in all its files. The installed one counts as well: root runs its commands.
+    for release in "$RELEASE_DIR" "$(realpath -e "$CURRENT_LINK" 2> /dev/null || true)"; do
+        if [[ -d "$release" ]] && path="$(find "$release" -xdev ! -type l \( ! -user root -o -perm -0002 -o \( -perm -0020 ! -group root \) \) -print -quit)" \
+            && [[ -n "$path" ]]; then
+            WRONG_PLACES+=("$(plain "$path") belongs to another account than root, or others can write it. Extract the release again, as root, into a new directory under /opt/emailsquire/releases, and run setup from there.")
+        fi
+    done
+    for path in "$STATE_FILE" "$GENERATED_FILE" "$PENDING_FILE" "$MAINTENANCE" "$CONF_FILE"; do
+        if [[ -e "$path" || -L "$path" ]] && ! own_file "$path"; then
+            WRONG_PLACES+=("$path is not a file of root's, so setup does not trust what is in it. Look at it, then remove it: rm $path")
+        fi
+    done
+    ((${#WRONG_PLACES[@]} == 0)) && return 0
+    refuse "Setup runs as root and writes in these places, or runs code from them, but other accounts can change them:
+$(printf '  - %s\n' "${WRONG_PLACES[@]}")"
+}
+WRONG_PLACES=()
+CHECKED_DIRECTORIES=' '
+# roots_directory_chain PATH: PATH and each directory above it. Links on the way are not followed here.
+roots_directory_chain() {
+    local path="$1" owner group mode shown repairs=()
+    while [[ -n "$path" ]]; do
+        if [[ "$CHECKED_DIRECTORIES" != *" $path "* && ! -L "$path" ]]; then
+            CHECKED_DIRECTORIES+="$path "
+            read -r owner group mode < <(stat -c '%u %g %a' -- "$path")
+            shown="$(plain "$path")"
+            repairs=()
+            if [[ "$owner" != 0 ]]; then repairs+=("chown root $shown"); fi
+            if (((8#$mode & 0002) || ((8#$mode & 0020) && group != 0))); then repairs+=("chmod go-w $shown"); fi
+            if ((${#repairs[@]} > 0)); then
+                WRONG_PLACES+=("$shown (owner $(plain "$(stat -c %U -- "$path")"), group $(plain "$(stat -c %G -- "$path")"), mode $mode). Repair it with: $(joined_with ' && ' "${repairs[@]}")")
+            fi
+        fi
+        [[ "$path" != / ]] || break
+        path="${path%/*}"
+        path="${path:-/}"
+    done
+}
+
+# ---------------------------------------------------------------------------------------------------
 # What is installed
 
 os_release() { sed -n "s/^$1=//p" /etc/os-release | tr -d '"'; }
@@ -575,8 +638,8 @@ check_directories() {
         mode="$(stat -c %a "$TRASH_DIR")"
         if (((8#$mode & 0700) != 0700)); then closed_directory "$TRASH_DIR" vmail "chmod u+rwx $TRASH_DIR"; fi
     fi
-    for directory in /opt/emailsquire /opt/emailsquire/releases "$RELEASE_DIR" /etc/emailsquire /var/lib/emailsquire \
-        /var/lib/emailsquire/storage /var/lib/emailsquire/cache /etc/rspamd/emailsquire "$TRASH_DIR"; do
+    # Those that root writes in are refused before, see check_roots_directories.
+    for directory in /var/lib/emailsquire/storage /var/lib/emailsquire/cache /etc/rspamd/emailsquire "$TRASH_DIR"; do
         if [[ -d "$directory" ]] && mode="$(stat -c %a "$directory")" && (((8#$mode & 0002) != 0)); then
             mode="Every account on this server can write in $directory (mode $mode). Setup leaves that as it is. To close it: chmod o-w $directory"
             note "$mode"

@@ -253,9 +253,13 @@ take_lock() {
 # ---------------------------------------------------------------------------------------------------
 # Files of KEY=value lines
 
+# own_file FILE: FILE is a regular file of root's, not a link. Only such a record of setup's is read;
+# check_roots_directories refuses a run while there is another one.
+own_file() { [[ -f "$1" && ! -L "$1" && -O "$1" ]]; }
+
 # value_in FILE KEY: prints the value, or nothing if there is none.
 value_in() {
-    [[ -f "$1" ]] || return 0
+    own_file "$1" || return 0
     sed -n "s/^$2=//p" "$1" | tail -n 1
 }
 
@@ -269,7 +273,9 @@ state_get() { value_in "$STATE_FILE" "$1"; }
 save_own() {
     local dir="${1%/*}"
     [[ -d "$dir" ]] || install -d -o root -g root -m 0755 "$dir" || return 1
-    if ! { printf '%s\n' "$2" > "$1.new" && chmod 0644 "$1.new" && sync "$1.new" && mv -fT "$1.new" "$1"; }; then
+    # noclobber: a link that is there by now is not followed.
+    if ! { rm -f "$1.new" && (set -o noclobber && printf '%s\n' "$2" > "$1.new") && chmod 0644 "$1.new" && sync "$1.new" \
+        && mv -fT "$1.new" "$1"; }; then
         rm -f "$1.new"
         return 1
     fi
@@ -286,7 +292,7 @@ state_set() {
 # The same, but only prints what would be in the file.
 changed_state() {
     local file="$STATE_FILE"
-    [[ -f "$file" ]] || file=/dev/null
+    own_file "$file" || file=/dev/null
     changes="$(printf '%s=%s\n' "$@")" awk '
         BEGIN {
             count = split(ENVIRON["changes"], lines, "\n")
@@ -360,7 +366,7 @@ hash_of() { sha256sum < "$1" | cut -d ' ' -f 1; }
 
 # generated_hashes PATH
 generated_hashes() {
-    [[ -f "$GENERATED_FILE" ]] || return 0
+    own_file "$GENERATED_FILE" || return 0
     wanted="$1" awk 'substr($0, 67) == ENVIRON["wanted"] { print substr($0, 1, 64) }' "$GENERATED_FILE"
 }
 
@@ -369,7 +375,7 @@ record_generated() {
     local path="$1" content='' hash
     shift
     if [[ "$(generated_hashes "$path")" == "$(printf '%s\n' "$@")" ]]; then return 0; fi
-    if [[ -f "$GENERATED_FILE" ]]; then
+    if own_file "$GENERATED_FILE"; then
         content="$(unwanted="$path" awk 'substr($0, 67) != ENVIRON["unwanted"]' "$GENERATED_FILE")"
     fi
     for hash in "$@"; do content+="${content:+$'\n'}$hash  $path"; done
@@ -1432,8 +1438,10 @@ save_settings() {
     local name
     # setup may run before the group of /etc/emailsquire exists; an existing directory is left alone.
     [[ -d "${CONF_FILE%/*}" ]] || install -d -o root -g root -m 0750 "${CONF_FILE%/*}"
+    rm -f "$CONF_FILE.new"
     (
         umask 077
+        set -o noclobber
         for name in ADMIN_HOST MAIL_HOST ADMIN_EMAIL WEBMAIL_URL CERT_FILE KEY_FILE DOVEADM_PORT; do
             printf '%s=%s\n' "$name" "${!name}"
         done > "$CONF_FILE.new"
