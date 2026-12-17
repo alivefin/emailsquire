@@ -2,258 +2,157 @@
 
 This guide adds EmailSquire to a working ISPmail server on Debian Trixie. You keep the guide's Postfix, Dovecot 2.4, MariaDB and rspamd installation. EmailSquire uses the existing `virtual_domains`, `virtual_users` and `virtual_aliases` tables and creates its own schema beside them. Laravel migrations change only the app schema.
 
+On a server set up with the ISPmail guide's installer, the [quick install](#quick-install) is all you need: it runs `scripts/emailsquire-setup`, which checks the server, shows what it will do and does it. Later releases are installed with the same script ([section 16](#16-upgrade-emailsquire)).
+
+The numbered sections explain the parts of an installation. Sections 1 to 12 are also the manual way, for servers that `emailsquire-setup` refuses, such as one with another schema name or other paths than the guide's. Sections 13 to 18 are for every installation: doctor, importing from ISPmail Admin, optional features, modules, upgrades, backups and troubleshooting.
+
 The examples use `mailserver` for the existing schema, `emailsquire` for the app schema, `admin.example.org` for the console and `mail.example.org` for IMAP and SMTP. Replace the example names, release identifier and all `REPLACE_...` values before running commands. No example password is suitable for use. Shell commands on the mail host are run as root unless they explicitly use `runuser`; build commands are run as your build user on a separate machine.
 
-The deployment layout comes from [backend-plan.md](backend-plan.md), and the mail-service paths and edits match `docker/trixie-host/`. The repository supplies the queue, scheduler and helper units. It does not supply a complete PHP-FPM or Apache configuration; the examples below need validation on your host. The ISPmail installer (`ispmail.sh` v0.5) already runs Apache with certbot on ports 80/443 and Roundcube under mod_php. EmailSquire gets its own Apache vhost and FPM master; leave Roundcube's vhost and PHP handler alone. Your backup destination is a local choice.
-
-On a server set up with the ISPmail guide's installer and its defaults, the [quick install](#quick-install) below takes you through the whole installation in 13 steps of commands. The numbered sections after it explain each step, and the cases where your server differs.
+The release contains every configuration file that EmailSquire adds to the server, in `deploy/`. The ISPmail installer (`ispmail.sh` v0.5) already runs Apache with certbot on ports 80/443 and Roundcube under mod_php. EmailSquire gets its own Apache vhost and FPM master; leave Roundcube's vhost and PHP handler alone. The reasons behind the layout are in [backend-plan.md](backend-plan.md). Your backup destination is a local choice.
 
 ## Quick install
 
-This is the short path for the common case: a Debian Trixie server set up with the ISPmail guide's installer, with Apache and certbot on ports 80/443, MariaDB's root socket authentication and the guide's default paths and schema name `mailserver`. Each step names the section that explains it; read that section when a command fails or your server differs. Run everything as root on the mail server, in one shell session: later steps reuse the variables set in step 1.
+This is the way for a 64-bit Debian Trixie server set up with the ISPmail guide's installer and its default paths and names. You need root on the mail server and a release that contains `scripts/emailsquire-setup`. Mail keeps working during the installation.
 
-Before you start, point a DNS name for the console (here `admin.example.org`) at this server, and build a release tarball on another machine as in [section 3](#3-get-the-code-and-build-a-release) (`scripts/build-release.sh`). Copy it to the server as `/tmp/emailsquire-release.tar.gz`.
+1. **Point a DNS name for the console at this server**, here `admin.example.org`: an A record, and an AAAA record only if the server has IPv6. It must be a name of its own, not the webmail's. Ports 80 and 443 must be open: certbot gets the console's certificate over port 80, and the console itself answers on port 443. If you have a certificate of your own, see [Use your own certificate](#use-your-own-certificate).
 
-1. Set your names and generate the two secrets:
-
-   ```sh
-   ADMIN_HOST=admin.example.org      # the console's own HTTPS name
-   MAIL_HOST=mail.example.org        # the IMAP/SMTP name on your mail certificate
-   ADMIN_EMAIL=you@example.org       # your console sign-in
-   EMAILSQUIRE_VERSION=REPLACE_WITH_RELEASE_ID
-   EMAILSQUIRE_RELEASE=/opt/emailsquire/releases/$EMAILSQUIRE_VERSION
-   DB_PASS=$(openssl rand -hex 24)
-   DOVEADM_KEY=$(openssl rand -hex 32)
-   ```
-
-2. Install the packages EmailSquire adds to the mail stack ([1](#1-check-requirements)):
+2. **Remove the guide's example mailbox** if it is still there. Its password is published, so setup refuses to go on while it works:
 
    ```sh
-   apt-get update
-   apt-get install php8.4-fpm php8.4-cli php8.4-mysql php8.4-intl \
-       php8.4-mbstring php8.4-xml php8.4-curl apache2 certbot \
-       python3-certbot-apache fail2ban ca-certificates
+   mariadb mailserver -e "DELETE FROM virtual_users WHERE email = 'john@example.org'"
    ```
 
-3. Create the service user, its directories and the empty app schema ([2](#2-create-the-os-user-and-prepare-database-access)):
+3. **Get the release archive onto the server.** Build it on another machine as in [section 3](#3-get-the-code-and-build-a-release), then copy it over:
 
    ```sh
-   useradd --system --user-group --no-create-home --shell /usr/sbin/nologin emailsquire
-   install -d -o root -g root -m 0755 /opt/emailsquire/releases /var/lib/emailsquire
-   install -d -o root -g emailsquire -m 0750 /etc/emailsquire
-   install -d -o emailsquire -g emailsquire -m 0750 /var/lib/emailsquire/storage /var/lib/emailsquire/cache
-   mariadb -e 'CREATE DATABASE emailsquire CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+   scp dist/emailsquire-*.tar.gz root@mail.example.org:/tmp/emailsquire-release.tar.gz
    ```
 
-4. Unpack the release and link its storage, cache and configuration ([3](#3-get-the-code-and-build-a-release)):
+4. **Extract it on the server**, as root, into a directory named after its version. Do the rest in the same shell, because the next steps use `$dir`:
 
    ```sh
-   install -d -o root -g root -m 0755 "$EMAILSQUIRE_RELEASE"
-   tar -xzf /tmp/emailsquire-release.tar.gz -C "$EMAILSQUIRE_RELEASE"
-   chown -R root:root "$EMAILSQUIRE_RELEASE"
-   find "$EMAILSQUIRE_RELEASE" -type d -exec chmod 0755 {} +
-   find "$EMAILSQUIRE_RELEASE" -type f -exec chmod 0644 {} +
-   chmod 0755 "$EMAILSQUIRE_RELEASE/scripts/root-artisan"
-   cp -a "$EMAILSQUIRE_RELEASE/storage/." /var/lib/emailsquire/storage/
-   mv "$EMAILSQUIRE_RELEASE/storage" "$EMAILSQUIRE_RELEASE/storage.dist"
-   ln -s /var/lib/emailsquire/storage "$EMAILSQUIRE_RELEASE/storage"
-   mv "$EMAILSQUIRE_RELEASE/bootstrap/cache" "/var/lib/emailsquire/cache/$EMAILSQUIRE_VERSION"
-   ln -s "/var/lib/emailsquire/cache/$EMAILSQUIRE_VERSION" "$EMAILSQUIRE_RELEASE/bootstrap/cache"
-   chown -R emailsquire:emailsquire /var/lib/emailsquire/storage /var/lib/emailsquire/cache
-   chmod -R go-rwx /var/lib/emailsquire/storage /var/lib/emailsquire/cache
-   ln -s /etc/emailsquire/.env "$EMAILSQUIRE_RELEASE/.env"
-   ln -s "$EMAILSQUIRE_RELEASE" /opt/emailsquire/current
+   version="$(tar -xzOf /tmp/emailsquire-release.tar.gz ./VERSION)"
+   dir="/opt/emailsquire/releases/$version"
+   install -d -o root -g root -m 0755 /opt/emailsquire /opt/emailsquire/releases "$dir"
+   tar -xzf /tmp/emailsquire-release.tar.gz --no-same-owner -C "$dir"
    ```
 
-5. Write `.env` with the production settings, then add a new application key ([4](#4-configure-env)). Set `EMAILSQUIRE_WEBMAIL_URL` to your webmail's HTTPS address, or leave it empty:
+   Change no modes or owners afterwards: the archive has the right ones. EmailSquire runs from this directory, so keep it there.
+
+5. **Look at the plan first.** This checks the server and changes nothing:
 
    ```sh
-   install -o root -g emailsquire -m 0640 /dev/null /etc/emailsquire/.env
-   cat > /etc/emailsquire/.env <<EOF
-   APP_NAME=EmailSquire
-   APP_ENV=production
-   APP_DEBUG=false
-   APP_URL=https://$ADMIN_HOST
-   APP_KEY=
-   APP_LOCALE=en
-   APP_FALLBACK_LOCALE=en
-   APP_MAINTENANCE_DRIVER=file
-   DB_CONNECTION=mysql
-   DB_SOCKET=/run/mysqld/mysqld.sock
-   DB_HOST=localhost
-   DB_PORT=3306
-   DB_DATABASE=emailsquire
-   DB_USERNAME=emailsquire_app
-   DB_PASSWORD=$DB_PASS
-   DB_CHARSET=utf8mb4
-   DB_COLLATION=utf8mb4_unicode_ci
-   EMAILSQUIRE_GUIDE_SCHEMA=mailserver
-   SESSION_DRIVER=database
-   SESSION_LIFETIME=30
-   SESSION_COOKIE=__Host-emailsquire
-   SESSION_SECURE_COOKIE=true
-   SESSION_HTTP_ONLY=true
-   SESSION_SAME_SITE=strict
-   SESSION_PATH=/
-   SESSION_DOMAIN=null
-   SESSION_ENCRYPT=false
-   CACHE_STORE=database
-   QUEUE_CONNECTION=database
-   DB_QUEUE_RETRY_AFTER=150
-   FILESYSTEM_DISK=local
-   LOG_CHANNEL=stack
-   LOG_STACK=single
-   LOG_LEVEL=info
-   MAIL_MAILER=smtp
-   MAIL_HOST=127.0.0.1
-   MAIL_PORT=25
-   MAIL_FROM_NAME="EmailSquire"
-   EMAILSQUIRE_MAIL_FROM=emailsquire@$MAIL_HOST
-   EMAILSQUIRE_MAIL_HOST=$MAIL_HOST
-   EMAILSQUIRE_WEBMAIL_URL=
-   EMAILSQUIRE_HIBP=true
-   EMAILSQUIRE_REQUIRE_TWO_FACTOR=admins
-   DOVEADM_URL=http://127.0.0.1:8080/doveadm/v1
-   DOVEADM_API_KEY=$DOVEADM_KEY
-   DOVECOT_AUTH_SOCKET=/run/dovecot/emailsquire-auth
-   EOF
-   cd /opt/emailsquire/current
-   APP_KEY=$(runuser -u emailsquire -- php artisan key:generate --show)
-   sed -i "s|^APP_KEY=.*|APP_KEY=$APP_KEY|" /etc/emailsquire/.env
+   "$dir/scripts/emailsquire-setup" --dry-run
    ```
 
-   Back up `APP_KEY` with your other secrets: it encrypts two-factor secrets and recovery codes, and a new key cannot read them.
+   It asks for the console's name, the name that mail programs use, your email address and, if you want, the webmail's address. Then it lists either everything that has to be fixed first, and how, or what it would do.
 
-6. Create the app tables, apply the database grants and build the caches ([5](#5-migrate-and-apply-grants)). Read the grants before applying them:
+6. **Install:**
 
    ```sh
-   cd /opt/emailsquire/current
-   scripts/root-artisan config:clear
-   scripts/root-artisan migrate --database=migrator --force
-   (umask 077; scripts/root-artisan emailsquire:grants --database=migrator > /root/emailsquire-grants.sql)
-   sed -i "s/CHANGE-ME/$DB_PASS/g" /root/emailsquire-grants.sql
-   less /root/emailsquire-grants.sql
-   mariadb < /root/emailsquire-grants.sql && rm /root/emailsquire-grants.sql
-   for cache in config route event view; do runuser -u emailsquire -- php artisan "$cache:cache"; done
-   chmod -R go-rwx /var/lib/emailsquire/cache
+   "$dir/scripts/emailsquire-setup"
    ```
 
-7. Serve the console through its own PHP-FPM and Apache site ([6](#6-configure-apache-and-php-fpm)). Copy and harden the FPM ini:
+   It asks the same questions, shows the plan and starts only after you answer `y`. certbot may ask for an email address and your agreement to its terms.
 
-   ```sh
-   cp /etc/php/8.4/fpm/php.ini /etc/emailsquire/php.ini
-   cat >> /etc/emailsquire/php.ini <<'EOF'
+7. **Open the link that it shows at the end** and set your password. The link is secret and works once, and it is only on the terminal, not in the log. If you lose it before you have set the password, run setup again for a new one. Then set up an authenticator app or a passkey, which the console asks for.
 
-   ; EmailSquire hardening (install.md section 6); these lines override the values above.
-   disable_functions = exec,shell_exec,system,passthru,proc_open,popen,pcntl_exec
-   expose_php = Off
-   zend.exception_ignore_args = On
-   allow_url_include = Off
-   session.use_strict_mode = 1
-   post_max_size = 64K
-   opcache.validate_timestamps = 0
-   EOF
-   chown root:emailsquire /etc/emailsquire/php.ini
-   chmod 0640 /etc/emailsquire/php.ini
-   ```
+8. **Copy `/etc/emailsquire/.env` to a safe place outside the server.** Its `APP_KEY` encrypts the second factors, and without it nobody can read them in a backup of the database.
 
-   Then create three files with the contents shown in section 6: `/etc/emailsquire/php-fpm.conf` (6.3) and `/etc/systemd/system/emailsquire-fpm.service` (6.4) as they are, and `/etc/apache2/sites-available/emailsquire.conf` (6.6). Put your console name into the site, get its certificate and start both:
+Read the list "Please note:" at the end of the output, if there is one. It names everything that is left for you to do. Then [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it, and set up [backups](#17-back-up-and-restore).
 
-   ```sh
-   sed -i "s/admin\.example\.org/$ADMIN_HOST/g" /etc/apache2/sites-available/emailsquire.conf
-   a2enmod proxy_fcgi headers rewrite ssl
-   certbot certonly --apache --cert-name "$ADMIN_HOST" -d "$ADMIN_HOST"
-   systemctl daemon-reload
-   systemctl enable --now emailsquire-fpm.service
-   a2ensite emailsquire.conf
-   apache2ctl configtest && systemctl reload apache2
-   curl -i "https://$ADMIN_HOST/api/v1/me"
-   ```
+To install without questions, for example from a script, give the answers as options:
 
-   The last command answers `401` with a JSON problem body when the console is reachable. Check that Roundcube still works.
+```sh
+"$dir/scripts/emailsquire-setup" --yes --admin-host=admin.example.org \
+    --mail-host=mail.example.org --admin-email=you@example.org
+```
 
-8. Install the background units and prepare the helper directories, without starting them yet ([7](#7-install-the-queue-worker-and-scheduler), [8](#8-install-the-maildir-and-dkim-helpers)):
+`--yes` also accepts what setup would otherwise ask about, such as a name that does not lead to this server yet. certbot must already have an account on the server, because setup does not agree to Let's Encrypt's terms for you; if it has none, setup stops and shows the command to run once. Without a terminal no link is shown either. Make one yourself then:
 
-   ```sh
-   cd /opt/emailsquire/current
-   install -m 0644 deploy/systemd/emailsquire-* /etc/systemd/system/
-   systemctl daemon-reload
-   install -d -o vmail -g vmail -m 0700 /var/vmail/.emailsquire-trash
-   install -d -o _rspamd -g _rspamd -m 0750 /var/lib/rspamd/dkim
-   install -d -o root -g _rspamd -m 0770 /etc/rspamd/emailsquire
-   ```
+```sh
+/opt/emailsquire/current/scripts/root-artisan emailsquire:create-admin you@example.org
+```
 
-9. Give EmailSquire Dovecot's auth socket and its usage API ([9](#9-add-the-dovecot-auth-socket-and-doveadm-api)):
+`--webmail-url=` and the other options are in `"$dir/scripts/emailsquire-setup" --help`. Start the script directly as shown, not with `bash` in front of it.
 
-   ```sh
-   install -o root -g root -m 0600 /dev/null /etc/dovecot/conf.d/99-emailsquire.conf
-   cat > /etc/dovecot/conf.d/99-emailsquire.conf <<EOF
-   doveadm_api_key = $DOVEADM_KEY
-   doveadm_allowed_commands = "quota get" kick user
-   service doveadm {
-     inet_listener http {
-       listen = 127.0.0.1
-       port = 8080
-     }
-   }
-   service auth {
-     unix_listener emailsquire-auth {
-       mode = 0600
-       user = emailsquire
-     }
-   }
-   EOF
-   doveconf -n >/dev/null && doveadm reload
-   ```
+### What setup changes
 
-10. Move rspamd's DKIM selector map where the DKIM helper can update it ([10](#10-point-rspamd-at-the-dkim-selector-map)):
+- It installs the Debian packages that are missing: PHP 8.4 with FPM, Apache, certbot and fail2ban. It never upgrades or removes other packages.
+- It creates the system user `emailsquire`, the database `emailsquire`, and the MariaDB accounts `emailsquire_app`, `vmail` and `_rspamd` with only the rights they need.
+- It adds files of its own: `/etc/emailsquire/`, `/etc/dovecot/conf.d/99-emailsquire.conf`, the Apache site `emailsquire.conf`, the units `emailsquire-*` and a fail2ban jail.
+- It changes one file that is not its own: in `/etc/rspamd/local.d/dkim_signing.conf`, `selector_map` gets a new path, so that the console can manage DKIM keys. The existing list of selectors is copied there. The plan shows the exact change.
+- It enables the Apache modules that the console's site needs, if they are off: `mime`, `socache_shmcb`, `ssl`, `proxy`, `proxy_fcgi`, `headers` and `rewrite`.
+- It reloads Dovecot, rspamd, Apache and fail2ban where something has changed. Each change is checked before it goes live, and taken back if the service does not accept it. Postfix and your webmail's site are not changed.
 
-    ```sh
-    if [ -f /etc/rspamd/dkim_selectors.map ] && [ ! -e /etc/rspamd/emailsquire/dkim_selectors.map ]; then
-        install -o _rspamd -g _rspamd -m 0644 /etc/rspamd/dkim_selectors.map /etc/rspamd/emailsquire/dkim_selectors.map
-    fi
-    sed -i 's|^selector_map = .*|selector_map = "/etc/rspamd/emailsquire/dkim_selectors.map";|' \
-        /etc/rspamd/local.d/dkim_signing.conf
-    grep selector_map /etc/rspamd/local.d/dkim_signing.conf /etc/rspamd/override.d/dkim_signing.conf 2>/dev/null
-    systemctl reload rspamd
-    ```
+| Where | What |
+| --- | --- |
+| `/var/log/emailsquire-setup.log` | What every run did. It has no passwords, keys or links in it. |
+| `/var/backups/emailsquire/setup-<date-time>/` | Every file that a run replaced, under its full path. |
+| `/etc/emailsquire/.env` | The app's settings and secrets ([section 4](#4-configure-env)). |
+| `/etc/emailsquire/setup.conf` | Your answers, for the next run. Once `.env` exists, its values count instead. |
 
-    The `grep` must show the new path in `local.d`, and no other `selector_map` in `override.d`.
+### Run it again
 
-11. Run doctor, then start the background work ([10](#10-point-rspamd-at-the-dkim-selector-map), [13](#13-run-doctor-and-resolve-its-findings)):
+You can run setup again at any time. It continues an installation that was stopped, adds what is missing, and changes and restarts nothing if everything is in place. Run it from the release that is installed, which is also at `/opt/emailsquire/current/scripts/emailsquire-setup`. Another release needs [`--upgrade`](#16-upgrade-emailsquire).
 
-    ```sh
-    cd /opt/emailsquire/current
-    runuser -u emailsquire -- php artisan emailsquire:doctor --require-server
-    ```
+- **Your changes stay.** If you have edited one of EmailSquire's files, setup keeps your version, shows how it differs from its own and names the file at the end. It hides lines that could hold a secret and gives the command that shows everything. `.env` is never rewritten; after you change it, a run of setup rebuilds the caches and restarts what uses them.
+- **Units that you have disabled or masked stay off,** and setup says what does not happen without them. The only exception is `emailsquire-fpm.service`, because there is no console without it.
+- **The timer that deletes old mail is handled with care.** `emailsquire-maildir-purge.timer` deletes the mail of deleted mailboxes 30 days after it was moved to `/var/vmail/.emailsquire-trash`. Setup turns it on only on a new installation with nothing in that directory. Otherwise look at what is in there, then turn it on yourself:
 
-    Fix every failure with the table in section 13 and run doctor again. One failure is expected: `postfix.sender_login_maps` cannot read the root-only Postfix maps as the app user. Check it as root, then start the services:
+  ```sh
+  systemctl enable --now emailsquire-maildir-purge.timer
+  ```
 
-    ```sh
-    scripts/root-artisan emailsquire:doctor --require-server
-    systemctl enable --now emailsquire-queue.service emailsquire-schedule.timer \
-        emailsquire-maildir.timer emailsquire-maildir-purge.timer emailsquire-dkim.timer
-    ```
+### When setup stops
 
-12. Ban repeated sign-in failures with fail2ban ([11](#11-configure-fail2ban)):
+Setup says what is wrong and what to do about it. Its exit code tells how far it came:
 
-    ```sh
-    install -m 0644 deploy/fail2ban/filter.d/emailsquire.conf /etc/fail2ban/filter.d/
-    install -m 0644 deploy/fail2ban/jail.d/emailsquire.conf /etc/fail2ban/jail.d/
-    fail2ban-client -t && systemctl enable --now fail2ban && fail2ban-client reload
-    ```
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Done. |
+| 1 | A step failed. Fix the cause and run the same command again; it continues. Details are at the end of `/var/log/emailsquire-setup.log`. |
+| 2 | Wrong options, or no terminal to ask on. |
+| 3 | Refused, or you did not confirm. Nothing was changed, except that a change to Dovecot, rspamd or Apache that an earlier run was stopped in is undone first. |
 
-13. Create your server admin account ([12](#12-create-the-first-server-admin)):
+Some cases need more than the message:
 
-    ```sh
-    runuser -u emailsquire -- php artisan emailsquire:create-admin "$ADMIN_EMAIL" --name="Your Name"
-    ```
+- **certbot gets no certificate.** Check that the console's A and AAAA records lead to this server and that Let's Encrypt can reach port 80. Let's Encrypt allows only a few failed attempts an hour.
+- **The webmail is down after setup was stopped or a certificate went missing.** Take the console's site away and start Apache. The next run of setup enables it again:
 
-    Open the printed link, set your password, then add an authenticator app or a passkey on My profile. Close the shell afterwards so the generated secrets leave its memory; both are now in the configuration files.
+  ```sh
+  a2dissite emailsquire.conf
+  systemctl start apache2
+  ```
 
-Next: [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it, and set up [backups](#17-back-up-and-restore). Sections 1 to 13 below explain every step in full.
+- **Setup says that visitors who use the server's IP address would see the console.** Apache shows them the site whose file name comes first. The installer's sites are named `000-…` and stay first. If yours has a later name, the plan shows the commands that rename it; run them before you go on if you want to keep the webmail there.
+- **Setup says that Apache has no site for port 80 or 443,** or only one for all ports. The console would then take over the webmail's own name too, so setup refuses. Run the commands that it prints, which make sure that the webmail keeps its place, and start again.
+- **Dovecot logs to a file.** Setup needs the journal to see whether Dovecot accepts its file. Either set `log_path = syslog` and restart Dovecot, or write the file yourself as in [section 9](#9-add-the-dovecot-auth-socket-and-doveadm-api).
+- **Port 8080 is in use.** Choose another one for Dovecot's API with `--doveadm-port=`.
+- **apt needs a proxy.** Set it in apt's own configuration, in `/etc/apt/apt.conf.d/`. Setup ignores `http_proxy` and all other variables of your shell.
+- **Setup is finished but "could not see the console".** Your Apache rules do not let the server's own address in. Open the console from an address that they allow.
+
+A service can need up to a minute to show that it has read a new file, so a pause there is normal.
+
+### Use your own certificate
+
+To use a certificate that you have, give setup both files with their full paths, the certificate with its chain:
+
+```sh
+"$dir/scripts/emailsquire-setup" --cert=/etc/ssl/admin.example.org.pem --key=/etc/ssl/private/admin.example.org.key
+```
+
+Apache reads them from that place, so leave them there. The paths are remembered. When you replace the files, run setup again or reload Apache (`systemctl reload apache2`), because Apache goes on with the old certificate until then. `--cert= --key=` changes back to certbot.
+
+Certificates that setup gets with certbot are renewed and loaded without your help. If setup uses one that you got with certbot before, it checks whether anything reloads Apache after a renewal. If nothing does, it shows this command:
+
+```sh
+printf '#!/bin/sh\nsystemctl reload apache2\n' | install -D -m 0755 /dev/stdin /etc/letsencrypt/renewal-hooks/deploy/reload-apache
+```
 
 ## 1. Check requirements
+
+`emailsquire-setup` checks all of this and installs the missing packages. Follow sections 1 to 12 only if you install by hand.
 
 1. Confirm that you already run the Trixie ISPmail stack. Its package names are `mariadb-server`, `postfix`, `postfix-mysql`, `dovecot-core`, `dovecot-imapd`, `dovecot-lmtpd`, `dovecot-mysql` and `rspamd`. This guide does not reinstall the mail stack. Restored Bookworm data on a Trixie server is supported, including legacy password hashes and a missing domain-name unique index; doctor reports these.
 
@@ -268,9 +167,9 @@ Next: [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it,
    php -m
    ```
 
-   You need PDO MySQL, OpenSSL and POSIX in CLI PHP for the helpers, and the Laravel extensions in FPM. The test image installs the CLI packages above; FPM is listed in the backend plan. The project's PHP requirement is `^8.4`. Builds use Composer 2 and Node.js 22, as in CI; use at least 22.12 for the locked Vite dependencies. Neither is needed on the mail host when you deploy a built release.
+   You need PDO MySQL, OpenSSL and POSIX in CLI PHP for the helpers, and the Laravel extensions in FPM. The project's PHP requirement is `^8.4`. Builds use Composer 2 and Node.js 22, as in CI; use at least 22.12 for the locked Vite dependencies. Neither is needed on the mail host when you deploy a built release.
 
-3. Reserve a separate HTTPS origin for EmailSquire, apart from Roundcube. Passkeys require a secure browser origin, and the session cookie is Secure by default. `APP_URL` must name the exact HTTPS origin you will visit. Point its DNS at this server; step 6 obtains a certificate through the existing certbot setup before enabling the HTTPS vhost.
+3. Reserve a separate HTTPS origin for EmailSquire, apart from Roundcube. Passkeys require a secure browser origin, and the session cookie is Secure by default. `APP_URL` must name the exact HTTPS origin you will visit. Point its DNS at this server; section 6 obtains a certificate through the existing certbot setup before enabling the HTTPS vhost.
 
 4. Check the existing users, directories and socket:
 
@@ -283,6 +182,8 @@ Next: [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it,
    Mail homes are `/var/vmail/<domain>/<local>/Maildir`; the helper archives the entire `<local>` home, including Sieve files. `/var/vmail` belongs to `vmail:vmail` (the test host uses `0750`), and the DKIM directory belongs to `_rspamd:_rspamd`. Do not give the app user access to mail contents or DKIM private keys. Keep the host clock synchronised for TOTP and task timestamps. Allow system DNS lookups and, if you enable HIBP checks, outbound HTTPS.
 
 ## 2. Create the OS user and prepare database access
+
+`emailsquire-setup` does this section. These are the steps by hand.
 
 1. Create the application user and deployment directories:
 
@@ -307,7 +208,7 @@ Next: [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it,
 
    Use a single MariaDB instance and a single runtime connection: its default schema is `emailsquire`, and the guide tables are schema-qualified with `EMAILSQUIRE_GUIDE_SCHEMA`. This lets transactions span both schemas. Do not reuse the guide's `mailadmin` account or grant schema-wide privileges to the app. The app needs no DDL rights.
 
-3. Plan the accounts now, but generate and apply their grants after migrations in step 5. `emailsquire:grants` refuses to emit SQL unless it can see all the required app tables. Its defaults are:
+3. Plan the accounts now, but apply their grants after migrations in section 5. `emailsquire:grants` refuses to work unless it can see all the required app tables. Its defaults are:
 
    | Account | Authentication and access |
    | --- | --- |
@@ -318,7 +219,7 @@ Next: [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it,
 
    Both helpers receive `SELECT` and `UPDATE (status, attempts, last_error, note, result, run_after, updated_at)` on `emailsquire.helper_tasks`. They cannot rewrite task instructions, insert tasks or write `applied_at`. Their MariaDB account names must match their effective OS user names.
 
-   Check any existing accounts with `SHOW GRANTS`. `CREATE USER IF NOT EXISTS` neither resets their passwords/authentication nor removes excess grants. Prefer Debian's passwordless root socket authentication. If it is unavailable, use the separate root-controlled procedure in step 5 to supply administrator credentials only to the command that needs them. Never put a privileged password in the runtime `.env` or configuration cache.
+   Check any existing accounts with `SHOW GRANTS`. `CREATE USER IF NOT EXISTS` neither resets their passwords/authentication nor removes excess grants. Prefer Debian's passwordless root socket authentication. If it is unavailable, use the separate root-controlled procedure in section 5 to supply administrator credentials only to the command that needs them. Never put a privileged password in the runtime `.env` or configuration cache.
 
 ## 3. Get the code and build a release
 
@@ -341,24 +242,22 @@ Next: [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it,
    scripts/verify-release.sh dist/*.tar.gz
    ```
 
-   The build script rebuilds from committed `HEAD`, installs production Composer dependencies and builds the SPA; it does not package working-tree edits. CI's `release` job uploads the same tarball as the `emailsquire-release` artifact on `main`. The repository does not establish a published release version or permanent binary download URL. Obtain the chosen artifact through your deployment process and transfer it to the host. Build without production secrets; configuration caches are generated on the host.
+   The build script rebuilds from committed `HEAD`, installs production Composer dependencies and builds the SPA; it does not package working-tree edits. CI's `release` job uploads the same tarball as the `emailsquire-release` artifact on `main`. Transfer the archive to the host. Build without production secrets; configuration caches are generated on the host.
 
-3. On the mail host, extract into a new release directory. The script's archive has its files at the archive root:
+3. On the mail host, extract as root into a new release directory. The archive has its files at the archive root, and its file `VERSION` names the release:
 
    ```sh
-   EMAILSQUIRE_VERSION=REPLACE_WITH_RELEASE_ID
-   EMAILSQUIRE_RELEASE=/opt/emailsquire/releases/$EMAILSQUIRE_VERSION
-   install -d -o root -g root -m 0755 "$EMAILSQUIRE_RELEASE"
-   tar -xzf /tmp/emailsquire-release.tar.gz -C "$EMAILSQUIRE_RELEASE"
-   chown -R root:root "$EMAILSQUIRE_RELEASE"
-   find "$EMAILSQUIRE_RELEASE" -type d -exec chmod 0755 {} +
-   find "$EMAILSQUIRE_RELEASE" -type f -exec chmod 0644 {} +
-   chmod 0755 "$EMAILSQUIRE_RELEASE/scripts/root-artisan"
+   EMAILSQUIRE_VERSION="$(tar -xzOf /tmp/emailsquire-release.tar.gz ./VERSION)"
+   EMAILSQUIRE_RELEASE="/opt/emailsquire/releases/$EMAILSQUIRE_VERSION"
+   install -d -o root -g root -m 0755 /opt/emailsquire /opt/emailsquire/releases "$EMAILSQUIRE_RELEASE"
+   tar -xzf /tmp/emailsquire-release.tar.gz --no-same-owner -C "$EMAILSQUIRE_RELEASE"
    ```
 
-   Use a new directory each time. Root owns the code, and service users can only read it. Directories `0755` and code files `0644` let `vmail` and `_rspamd` traverse the release and read their helpers.
+   Use a new directory each time. With `--no-same-owner` everything belongs to root, and the modes come from the archive: directories `0755`, files `0644`, and `0755` for `scripts/emailsquire-setup` and `scripts/root-artisan`. So `vmail` and `_rspamd` can read their helpers, and no service user can change the code. Do not change the modes afterwards: without its own, `emailsquire-setup` does not start.
 
-4. For this first installation, initialise persistent storage and move bootstrap cache outside the code tree:
+   With `emailsquire-setup`, stop here and run it. It does the next step and everything up to section 12.
+
+4. By hand only: for this first installation, initialise persistent storage and move bootstrap cache outside the code tree:
 
    ```sh
    cp -a "$EMAILSQUIRE_RELEASE/storage/." /var/lib/emailsquire/storage/
@@ -376,7 +275,9 @@ Next: [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it,
 
 ## 4. Configure `.env`
 
-1. On a fresh installation only, create `/etc/emailsquire/.env` from the example, then edit it as root. If it already exists, edit it without copying over it:
+`emailsquire-setup` writes this file with new secrets if there is none, and never changes the contents of an existing one. Steps 1 and 2 are the manual way. The tables in steps 3 and 4 explain the settings for every installation. After you change a setting, run `/opt/emailsquire/current/scripts/emailsquire-setup` again, or rebuild the caches and restart the services yourself as in [section 5](#5-migrate-and-apply-grants).
+
+1. By hand, on a fresh installation only, create `/etc/emailsquire/.env` from the example, then edit it as root. If it already exists, edit it without copying over it:
 
    ```sh
    install -o root -g emailsquire -m 0640 /opt/emailsquire/current/.env.example /etc/emailsquire/.env
@@ -462,7 +363,7 @@ Next: [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it,
    | `DB_CONNECTION`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD` | Runtime connection and app schema; guide reads and writes use the same connection. Use `mysql` with MariaDB. |
    | `DB_SOCKET`, `DB_HOST`, `DB_PORT` | A non-empty socket selects the local Unix socket here; otherwise host/port select TCP. The grants' account host must match the connection. Leave `DB_URL` unset so it cannot override these settings. |
    | `DB_CHARSET`, `DB_COLLATION` | Keep `utf8mb4` / `utf8mb4_unicode_ci`. Maildir task matching relies on a case-insensitive collation. `MYSQL_ATTR_SSL_CA` is for an alternative TLS DB connection, not this socket layout. |
-   | `DB_MIGRATOR_SOCKET`, `DB_MIGRATOR_USERNAME`, `DB_MIGRATOR_PASSWORD` | The `migrator` connection defaults to `/run/mysqld/mysqld.sock`, `root` and an empty password; its schema comes from `DB_DATABASE`. Leave these unset in runtime `.env`. Alternative administrator credentials belong only in the root-controlled command environment in step 5. `config:cache` serialises every connection, even unused ones, so never run it with privileged passwords in the environment. |
+   | `DB_MIGRATOR_SOCKET`, `DB_MIGRATOR_USERNAME`, `DB_MIGRATOR_PASSWORD` | The `migrator` connection defaults to `/run/mysqld/mysqld.sock`, `root` and an empty password; its schema comes from `DB_DATABASE`. Leave these unset in runtime `.env`. Alternative administrator credentials belong only in the root-controlled command environment in section 5. `config:cache` serialises every connection, even unused ones, so never run it with privileged passwords in the environment. |
    | `EMAILSQUIRE_GUIDE_SCHEMA` | Existing guide schema, default `mailserver`; there is no separate guide connection. Match helper `--guide-schema` if you change it. |
    | `SESSION_DRIVER`, `SESSION_LIFETIME`, `SESSION_ENCRYPT` | Database sessions, 30-minute idle expiry, optional session-payload encryption. The app also enforces 12-hour console and 2-hour portal absolute limits. |
    | `SESSION_COOKIE`, `SESSION_SECURE_COOKIE`, `SESSION_HTTP_ONLY`, `SESSION_SAME_SITE`, `SESSION_PATH`, `SESSION_DOMAIN` | Keep `__Host-emailsquire`, Secure, HttpOnly, Strict, `/`, and no Domain. These require HTTPS. Keep `SESSION_EXPIRE_ON_CLOSE` at default `false` unless you want browser-close expiry. |
@@ -510,23 +411,49 @@ Next: [import ISPmail Admin data](#14-import-from-ispmail-admin) if you used it,
 
 ## 5. Migrate and apply grants
 
-Root must never run plain `php artisan` in a release: Laravel loads executable PHP caches owned by `emailsquire`, allowing a compromised service account to execute code as root. Use the shipped, root-owned `scripts/root-artisan` wrapper for every privileged command; it replaces all bootstrap caches, compiled views and storage with a fresh root-only temporary directory, removed when the command exits. What such a command logs appears in the terminal (stderr), not in `laravel.log`. Run `artisan down` and `up` as `emailsquire`: through the wrapper they would act on the temporary directory, not on the app.
+`emailsquire-setup` does steps 1 to 3 of this section. The rule about root in the next paragraph is for every installation.
 
-1. Run migrations as the schema administrator before serving requests:
+Root must never run plain `php artisan` in a release: Laravel loads executable PHP caches owned by `emailsquire`, allowing a compromised service account to execute code as root. Use the shipped, root-owned `scripts/root-artisan` wrapper for every privileged command; it replaces all bootstrap caches, compiled views and storage with a fresh root-only temporary directory, removed when the command exits. So it always reads `.env` as it is now, and there is no cache to clear first. What such a command logs appears in the terminal (stderr), not in `laravel.log`. Run `artisan down` and `up` as `emailsquire`: through the wrapper they would act on the temporary directory, not on the app.
+
+1. Run the migrations as the schema administrator before serving requests, then create the MariaDB accounts and give them their rights:
 
    ```sh
    cd /opt/emailsquire/current
-   scripts/root-artisan config:clear
    scripts/root-artisan migrate --database=migrator --force
-   scripts/root-artisan emailsquire:grants --database=migrator > /root/emailsquire-grants.sql
-   chmod 0600 /root/emailsquire-grants.sql
+   scripts/root-artisan emailsquire:grants --database=migrator --apply
    ```
 
-   Run this block in root's shell. `--database=migrator` selects the named connection in `config/database.php`, using root's socket authentication and `DB_DATABASE` for the app schema. Grant generation uses that connection to read the table list and the configured app/guide schema names for its SQL. Runtime `DB_USERNAME` stays `emailsquire_app`. For a different runtime account/host, pass `--app-user=... --host=...` matching `.env`.
+   `--database=migrator` selects the named connection in `config/database.php`, using root's socket authentication and `DB_DATABASE` for the app schema. `--apply` creates the three accounts of section 2 if they do not exist and gives each one its rights, table by table. The app account gets `DB_PASSWORD` from `.env`, which is neither shown nor logged. The command can be repeated. For a different runtime account or host, pass `--app-user=... --host=...` matching `.env`.
 
-   Clear only the configuration cache before these commands so configuration is read afresh; cached configuration ignores command-scoped database overrides. This is before first service activation. On an existing installation, stop app requests and background work as in step 16 first, then rebuild runtime caches without administrator credentials before resuming service.
+   It only adds rights, and leaves the password of an existing account alone. Check the result, and correct an existing account's password or excess rights yourself:
 
-   If root socket authentication is unavailable, replace the migration and grant-generation commands above with this block in root's shell. Replace the administrator username and socket path. The password prompt does not echo; the shell variable exists only in the subshell, and each command receives credentials only for its own process:
+   ```sh
+   mariadb <<'SQL'
+   SHOW GRANTS FOR 'emailsquire_app'@'localhost';
+   SHOW GRANTS FOR 'vmail'@'localhost';
+   SHOW GRANTS FOR '_rspamd'@'localhost';
+   SQL
+   ```
+
+   A schema-wide grant cannot be narrowed by a table-level revoke; revoke it and apply the grants again.
+
+   On an existing installation, stop app requests and background work first, as in [section 16](#upgrade-by-hand).
+
+2. Two alternatives to the commands in step 1:
+
+   **To read the SQL before it runs,** leave out `--apply`. The command then prints it:
+
+   ```sh
+   (umask 077; scripts/root-artisan emailsquire:grants --database=migrator > /root/emailsquire-grants.sql)
+   ```
+
+   Replace `CHANGE-ME` in the file with `DB_PASSWORD`, correctly SQL-escaped. Then apply the file and remove it, because it has the password in it:
+
+   ```sh
+   mariadb < /root/emailsquire-grants.sql && rm /root/emailsquire-grants.sql
+   ```
+
+   **If root cannot use MariaDB's socket without a password,** give the administrator's credentials only to the commands that need them. Replace the user name and the socket path. The prompt does not echo, and the variable exists only in the subshell:
 
    ```sh
    (
@@ -536,28 +463,14 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
            DB_MIGRATOR_USERNAME=REPLACE_WITH_DB_ADMIN \
            DB_MIGRATOR_PASSWORD="$EMAILSQUIRE_MIGRATION_PASSWORD" \
            scripts/root-artisan migrate --database=migrator --force || exit 1
-       umask 077
        DB_MIGRATOR_SOCKET=/run/mysqld/mysqld.sock \
            DB_MIGRATOR_USERNAME=REPLACE_WITH_DB_ADMIN \
            DB_MIGRATOR_PASSWORD="$EMAILSQUIRE_MIGRATION_PASSWORD" \
-           scripts/root-artisan emailsquire:grants --database=migrator > /root/emailsquire-grants.sql
+           scripts/root-artisan emailsquire:grants --database=migrator --apply
    )
    ```
 
-   The shipped `migrator` connection has a Unix socket, database, username and password; it does not define TCP host/port settings. This alternative therefore still needs a local socket account with the required administrator rights. Use the same command-scoped procedure for later administrator operations, including IMA import. Do not export the credentials into the parent shell, write them into app configuration or run `config:cache` inside this subshell. Apply the reviewed grants through your root-controlled MariaDB administrator procedure too.
-
-2. Review the SQL file. Replace `CHANGE-ME` with the same strong password in `DB_PASSWORD`, correctly SQL-escaped. Do not execute the placeholder or pipe unreviewed output into MariaDB. Confirm table/column scope, then apply:
-
-   ```sh
-   mariadb < /root/emailsquire-grants.sql
-   mariadb <<'SQL'
-   SHOW GRANTS FOR 'emailsquire_app'@'localhost';
-   SHOW GRANTS FOR 'vmail'@'localhost';
-   SHOW GRANTS FOR '_rspamd'@'localhost';
-   SQL
-   ```
-
-   Correct existing accounts' authentication/passwords and revoke excess privileges separately. A schema-wide grant cannot be narrowed by a table-level revoke; replace broad grants with generated per-table grants. Protect and remove the SQL file through your normal secret-handling process after use.
+   The shipped `migrator` connection has a Unix socket, database, username and password; it does not define TCP host/port settings, so this still needs a local socket account with the required administrator rights. Use the same procedure for later administrator operations, including IMA import. Do not export the credentials into the parent shell, write them into app configuration or run `config:cache` inside this subshell.
 
 3. Build caches as the app user:
 
@@ -574,91 +487,39 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
 ## 6. Configure Apache and PHP-FPM
 
-1. Use a dedicated FPM master, separate from Roundcube's mod_php. Copy the packaged FPM ini for the app:
+`emailsquire-setup` does this section. The files are the same: it fills in the templates in `deploy/` with your names. Read on if you install by hand, or want to know why something is set as it is. The optional allowlist in step 6 is for every installation.
+
+1. Use a dedicated FPM master, separate from Roundcube's mod_php. Its ini is the packaged one with EmailSquire's settings from `deploy/php/php.ini.append` at the end, where they override the values above them:
 
    ```sh
-   cp /etc/php/8.4/fpm/php.ini /etc/emailsquire/php.ini
-   chown root:emailsquire /etc/emailsquire/php.ini
-   chmod 0640 /etc/emailsquire/php.ini
+   cd /opt/emailsquire/current
+   install -o root -g emailsquire -m 0640 /dev/null /etc/emailsquire/php.ini
+   cat /etc/php/8.4/fpm/php.ini deploy/php/php.ini.append > /etc/emailsquire/php.ini
    ```
 
    Debian Apache workers run as `www-data`; check `/etc/apache2/envvars`. The socket below is `emailsquire:www-data 0660`. The FPM unit gives its master the supplementary group `www-data` so it can set that socket group. Do not add `www-data` to the `emailsquire` group or widen `.env` permissions. Do not enable Debian's global `php8.4-fpm` Apache configuration with `a2enconf`: the handler belongs only in this app's vhost, while Roundcube keeps mod_php.
 
-2. Edit `/etc/emailsquire/php.ini` so these directives have the following effective values:
+2. What the added settings do: PHP cannot start programs (`disable_functions`), error messages contain no arguments, which can be secret (`zend.exception_ignore_args`), a request may have at most 64 KiB (`post_max_size`), and PHP does not look for changed code until FPM is restarted (`opcache.validate_timestamps`).
 
-   ```ini
-   disable_functions = exec,shell_exec,system,passthru,proc_open,popen,pcntl_exec
-   expose_php = Off
-   zend.exception_ignore_args = On
-   allow_url_include = Off
-   session.use_strict_mode = 1
-   post_max_size = 64K
-   opcache.validate_timestamps = 0
-   ```
+   This is FPM-only hardening. Do not disable CLI process functions globally: queue timeouts use CLI facilities. There is no tested list for `open_basedir`. If you set one, validate app requests, Dovecot/MariaDB sockets and catch-all detection under FPM. Keep `EMAILSQUIRE_FPM_PHP_INI` pointing at the ini actually loaded. Doctor reads that file; it does not prove FPM loaded it.
 
-   This is FPM-only hardening. Do not disable CLI process functions globally: queue timeouts use CLI facilities. The plan also suggests `open_basedir`; its listed allowlist does not cover every server-check/config path. No complete tested allowlist is supplied, so if you enable it, validate app requests, Dovecot/MariaDB sockets and catch-all detection under FPM. Keep `EMAILSQUIRE_FPM_PHP_INI` pointing at the ini actually loaded. Doctor reads that file; it does not prove FPM loaded it.
+3. Install the pool, which has the socket and the number of workers:
 
-3. Create `/etc/emailsquire/php-fpm.conf`:
-
-   ```ini
-   [global]
-   daemonize = no
-   error_log = /var/lib/emailsquire/storage/logs/fpm.log
-
-   [emailsquire]
-   user = emailsquire
-   group = emailsquire
-   listen = /run/php/emailsquire/fpm.sock
-   listen.owner = emailsquire
-   listen.group = www-data
-   listen.mode = 0660
-   pm = ondemand
-   pm.max_children = 5
-   pm.process_idle_timeout = 10s
-   clear_env = yes
-   catch_workers_output = yes
-   security.limit_extensions = .php
+   ```sh
+   install -o root -g emailsquire -m 0640 deploy/php/php-fpm.conf /etc/emailsquire/php-fpm.conf
    ```
 
    `pm.max_children` is an example capacity limit; size it for your memory/load. The master already runs as `emailsquire`, so FPM may report that pool user/group directives are ignored. It still runs as the service user.
 
-4. Create `/etc/systemd/system/emailsquire-fpm.service`, using the hardening from the plan and shipped units:
+4. Install the service:
 
-   ```ini
-   [Unit]
-   Description=EmailSquire PHP-FPM
-   After=mariadb.service
-
-   [Service]
-   Type=simple
-   User=emailsquire
-   Group=emailsquire
-   SupplementaryGroups=www-data
-   Environment=PHP_INI_SCAN_DIR=/etc/php/8.4/fpm/conf.d
-   ExecStart=/usr/sbin/php-fpm8.4 --nodaemonize --fpm-config /etc/emailsquire/php-fpm.conf -c /etc/emailsquire/php.ini
-   RuntimeDirectory=php/emailsquire
-   RuntimeDirectoryMode=0755
-   Restart=on-failure
-   ReadWritePaths=/var/lib/emailsquire/storage
-   NoNewPrivileges=yes
-   ProtectSystem=strict
-   ProtectHome=yes
-   PrivateTmp=yes
-   PrivateDevices=yes
-   ProtectKernelTunables=yes
-   ProtectKernelModules=yes
-   ProtectControlGroups=yes
-   RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-   RestrictNamespaces=yes
-   LockPersonality=yes
-   SystemCallArchitectures=native
-   CapabilityBoundingSet=
-
-   [Install]
-   WantedBy=multi-user.target
+   ```sh
+   install -o root -g root -m 0644 deploy/systemd/emailsquire-fpm.service /etc/systemd/system/
    ```
 
-   Do not add `MemoryDenyWriteExecute=yes` with PHP's default PCRE JIT; the units intentionally omit it. An optional alternative is to disable PCRE JIT with `pcre.jit=0` in the ini loaded by the affected PHP process, then enable `MemoryDenyWriteExecute=yes`. Validate startup, regular-expression use, queue work and app requests on the host before keeping this combination; CLI workers and FPM can load different ini files. This complete FPM config/unit is an operator example assembled from the plan, not a file under `deploy/systemd/`.
+   It runs the master as `emailsquire`, with write access to the app's storage only. Like all of EmailSquire's units it does not start while `/var/lib/emailsquire/maintenance` exists, which upgrades use.
+
+   Do not add `MemoryDenyWriteExecute=yes` with PHP's default PCRE JIT; the units intentionally omit it. An optional alternative is to disable PCRE JIT with `pcre.jit=0` in the ini loaded by the affected PHP process, then enable `MemoryDenyWriteExecute=yes`. Validate startup, regular-expression use, queue work and app requests on the host before keeping this combination; CLI workers and FPM can load different ini files.
 
 5. Enable the modules this Apache 2.4 configuration uses. `a2enmod proxy_fcgi` also enables its `proxy` dependency; `headers` covers static assets, `rewrite` handles redirects/routing and `ssl` terminates TLS. No `setenvif` directive is needed here:
 
@@ -676,72 +537,13 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
    `certonly --apache` uses temporary challenge configuration and leaves certificate installation to you; do not select, edit or replace Roundcube's vhost or expand its certificate. Use the certificate paths reported by certbot below. Keep the existing certbot renewal timer and check renewal with `certbot renew --dry-run` after installation. See [certbot's Apache plugin](https://eff-certbot.readthedocs.io/en/stable/using.html#apache).
 
-6. Create `/etc/apache2/sites-available/emailsquire.conf`. Replace the hostname and certificate paths:
+6. Create `/etc/apache2/sites-available/emailsquire.conf` from the template `deploy/apache/emailsquire.conf.in`. Replace the host name and the certificate paths in this command with yours:
 
-   ```apache
-   <VirtualHost *:80>
-       ServerName admin.example.org
-       # Discard access records, including setup-token paths on redirects.
-       CustomLog /dev/null combined
-       ErrorLog ${APACHE_LOG_DIR}/emailsquire-error.log
-       LogLevel warn
-       RewriteEngine On
-       # Let certbot's temporary Apache challenge alias handle renewal.
-       RewriteCond %{REQUEST_URI} !^/\.well-known/acme-challenge/
-       RewriteRule ^ https://admin.example.org%{REQUEST_URI} [R=301,L,NE]
-   </VirtualHost>
-
-   <VirtualHost *:443>
-       ServerName admin.example.org
-       DocumentRoot /opt/emailsquire/current/public
-       SSLEngine on
-       SSLCertificateFile /etc/letsencrypt/live/admin.example.org/fullchain.pem
-       SSLCertificateKeyFile /etc/letsencrypt/live/admin.example.org/privkey.pem
-       Include /etc/letsencrypt/options-ssl-apache.conf
-       CustomLog /dev/null combined
-       ErrorLog ${APACHE_LOG_DIR}/emailsquire-error.log
-       LogLevel warn
-       LimitRequestBody 65536
-       ProxyRequests Off
-
-       # Roundcube uses global mod_php; this vhost must use only FPM.
-       php_admin_flag engine off
-
-       RewriteEngine On
-       # Reject path-info aliases, other PHP scripts and hidden path segments.
-       RewriteRule ^/index\.php/ - [R=404,L]
-       RewriteRule ^/(?!index\.php$).*\.php(?:/|$) - [R=404,L,NC]
-       RewriteRule (^|/)\. - [R=404,L]
-
-       <Directory /opt/emailsquire/current/public>
-           Options FollowSymLinks
-           AllowOverride None
-           Require all granted
-           DirectoryIndex index.php
-           AcceptPathInfo Off
-
-           # Directory rewrites run after authorization on the original URL.
-           RewriteEngine On
-           RewriteRule ^api/v1(?:/|$) index.php [END]
-           RewriteCond %{REQUEST_FILENAME} -f
-           RewriteRule ^ - [END]
-           # Missing build assets are 404, never the SPA shell.
-           RewriteRule ^build(?:/|$) - [R=404,END]
-           RewriteCond %{REQUEST_FILENAME} -d
-           RewriteRule ^ - [END]
-           RewriteRule ^ index.php [END]
-       </Directory>
-
-       <FilesMatch "\.php$">
-           SetHandler "proxy:unix:/run/php/emailsquire/fpm.sock|fcgi://localhost"
-       </FilesMatch>
-
-       <Location /build/>
-           Header always set Strict-Transport-Security "max-age=31536000"
-           Header always set X-Content-Type-Options "nosniff"
-           Header always set Referrer-Policy "no-referrer"
-       </Location>
-   </VirtualHost>
+   ```sh
+   sed -e 's|@ADMIN_HOST@|admin.example.org|g' \
+       -e 's|@CERT_FILE@|/etc/letsencrypt/live/admin.example.org/fullchain.pem|' \
+       -e 's|@KEY_FILE@|/etc/letsencrypt/live/admin.example.org/privkey.pem|' \
+       deploy/apache/emailsquire.conf.in > /etc/apache2/sites-available/emailsquire.conf
    ```
 
    The HTTP vhost redirects to the fixed console hostname, except for certbot's temporary HTTP-01 challenge alias during issuance/renewal. The HTTPS web root is only `public/`. Existing static files, including Vite's `public/build/` assets, are served directly; `/api/v1` and other non-file requests go to `public/index.php`, preserving the original request URI and query string. Laravel serves the React shell for client routes such as `/setup/...`, `/invite` and `/my/...`, JSON under `/api/v1` and health at `/up`. Do not rewrite `/api/v1` to static `index.html`, strip its prefix or expose the app directory as the web root. All routing lives in the vhost's `<Directory>` block; `AllowOverride None` ignores the shipped `.htaccess`. `Options FollowSymLinks` permits the root-controlled `current` release symlink and disables directory indexes and MultiViews.
@@ -750,7 +552,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
    Setup tokens are URL-path credentials. Apache has no `CustomLog off` directive: `CustomLog /dev/null combined` in both vhosts discards access records and overrides inherited `CustomLog`, including on HTTP redirects. It does not establish token-free logs: Apache error messages can contain request paths. Keep `/var/log/apache2/emailsquire-error.log` and its rotated copies root-controlled, accessible only to root and the designated log-reading group (for example `root:adm 0640`), and preserve those permissions in log rotation. Avoid debug/trace logging. Restrict FPM and application logs too. Redact `/setup/<token>` paths before exporting logs to monitoring, support tickets or other readers; check all effective Apache includes and proxy logs for re-enabled request logging. A global [`GlobalLog`](https://httpd.apache.org/docs/2.4/mod/mod_log_config.html#globallog) still applies even with a vhost `CustomLog`; exclude this hostname there if one is configured. Validate the policy with a disposable setup link before issuing a real one.
 
-   Optionally restrict console API access to office or VPN addresses while keeping mailbox-owner sign-in and the portal public. Add these sections inside the HTTPS vhost, replacing the example networks and keeping this order:
+   Optionally restrict console API access to office or VPN addresses while keeping mailbox-owner sign-in and the portal public. Add these sections inside the HTTPS vhost in `/etc/apache2/sites-available/emailsquire.conf`, replacing the example networks and keeping this order. `emailsquire-setup` keeps the changed file:
 
    ```apache
    <Location /api/v1>
@@ -796,6 +598,8 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
 ## 7. Install the queue worker and scheduler
 
+`emailsquire-setup` installs and starts these units. These are the steps by hand, and what the units do.
+
 1. Copy the shipped units:
 
    ```sh
@@ -806,9 +610,9 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    systemctl daemon-reload
    ```
 
-   Leave the worker and scheduler stopped until the preflight checkpoint in step 10.
+   Leave the worker and scheduler stopped until the preflight checkpoint in section 10.
 
-2. Check unit definitions now; check timers and logs after activation in step 10:
+2. Check unit definitions now; check timers and logs after activation in section 10:
 
    ```sh
    systemctl cat emailsquire-queue.service emailsquire-schedule.service
@@ -834,6 +638,8 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
 ## 8. Install the maildir and DKIM helpers
 
+`emailsquire-setup` does this section for the default paths. These are the steps by hand, and what the helpers do.
+
 1. Keep the mail root owned by `vmail` and confirm the mail filesystem is mounted. Create trash without recursively changing existing mailbox ownership:
 
    ```sh
@@ -842,7 +648,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
    Trash must be on the same filesystem as mail root: archiving uses `rename()`. Keep the default inside `/var/vmail`. Under systemd, use one `ReadWritePaths=/var/vmail`; adding trash as a second entry creates a separate bind mount and can cause `EXDEV` on the same disk. For trash elsewhere, both maildir services need one common parent as their writable path.
 
-2. Copy the maildir units; leave their timers stopped until the preflight checkpoint in step 10:
+2. Copy the maildir units; leave their timers stopped until the preflight checkpoint in section 10:
 
    ```sh
    cd /opt/emailsquire/current
@@ -862,7 +668,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
    `run` is due one minute after boot and every minute after activation; accuracy is one second. Purge runs daily and catches up after downtime. It removes archives older than 30 days using the UTC stamp in their name. Run/purge share `/var/vmail/.emailsquire-maildir.lock` and never overlap.
 
-3. If paths, schema names or socket differ, use systemd overrides with the required options. For example, a manual run uses the following command; run it only after the preflight checkpoint in step 10:
+3. If paths, schema names or socket differ, use systemd overrides with the required options. For example, a manual run uses the following command; run it only after the preflight checkpoint in section 10:
 
    ```sh
    runuser -u vmail -- php /opt/emailsquire/current/helpers/maildir.php run \
@@ -883,13 +689,13 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    install -m 0644 deploy/systemd/emailsquire-dkim.timer /etc/systemd/system/
    ```
 
-   The key directory's `0750` mode above is a conservative choice for this example; the sources require its owner to be `_rspamd` but do not mandate a directory mode. Enable its timer only after the preflight checkpoint in step 10. Its command is:
+   The key directory's `0750` mode above is a conservative choice for this example; the sources require its owner to be `_rspamd` but do not mandate a directory mode. Enable its timer only after the preflight checkpoint in section 10. Its command is:
 
    ```text
    /usr/bin/php /opt/emailsquire/current/helpers/dkim.php run
    ```
 
-   It runs every minute as `_rspamd:_rspamd`, with `UMask=0077`, Unix sockets only and `ReadWritePaths=/var/lib/rspamd/dkim /etc/rspamd/emailsquire`. Its full option syntax is below; run it only after the preflight checkpoint in step 10:
+   It runs every minute as `_rspamd:_rspamd`, with `UMask=0077`, Unix sockets only and `ReadWritePaths=/var/lib/rspamd/dkim /etc/rspamd/emailsquire`. Its full option syntax is below; run it only after the preflight checkpoint in section 10:
 
    ```sh
    runuser -u _rspamd -- php /opt/emailsquire/current/helpers/dkim.php run \
@@ -905,42 +711,34 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
 ## 9. Add the Dovecot auth socket and doveadm API
 
-1. Create `/etc/dovecot/conf.d/99-emailsquire.conf`, matching the Trixie test host. Replace the key with a random value also set in `DOVEADM_API_KEY`:
+`emailsquire-setup` does this section, unless Dovecot has an API key already or does not log to the journal. Then it tells you, and you write the file as shown here.
 
-   ```text
-   doveadm_api_key = REPLACE_WITH_RANDOM_DOVEADM_KEY
-   doveadm_allowed_commands = "quota get" kick user
-   service doveadm {
-     inet_listener http {
-       listen = 127.0.0.1
-       port = 8080
-     }
-   }
-   service auth {
-     unix_listener emailsquire-auth {
-       mode = 0600
-       user = emailsquire
-     }
-   }
+1. Create `/etc/dovecot/conf.d/99-emailsquire.conf` from the template. The first command makes it readable only to root before the key is in it:
+
+   ```sh
+   cd /opt/emailsquire/current
+   install -o root -g root -m 0600 /dev/null /etc/dovecot/conf.d/99-emailsquire.conf
+   sed 's/@DOVEADM_PORT@/8080/' deploy/dovecot/99-emailsquire.conf.in > /etc/dovecot/conf.d/99-emailsquire.conf
    ```
+
+   Then replace `@DOVEADM_API_KEY@` in it, in an editor, with the value of `DOVEADM_API_KEY` in `/etc/emailsquire/.env`. `openssl rand -hex 32` makes a new one if `.env` has none yet. Use the port of `DOVEADM_URL` if that is not 8080.
 
    The command allowlist limits the shared key to quota reads, session kicks and user lookups, refusing mail-reading commands such as `fetch`. Keep `"quota get"` quoted and space-separated from `kick user`; a comma-separated list blocks quota reads.
 
    The relative listener creates `/run/dovecot/emailsquire-auth` on the guide layout. Preserve existing Postfix auth/LMTP listeners. If you already configure doveadm or its API key, reconcile definitions instead of adding conflicting ones.
 
-2. Protect the config, validate Dovecot and reload:
+2. Validate Dovecot and reload. Go on only if the second command prints what is expected:
 
    ```sh
-   chown root:root /etc/dovecot/conf.d/99-emailsquire.conf
-   chmod 0600 /etc/dovecot/conf.d/99-emailsquire.conf
-   doveconf -n >/dev/null
-   doveadm reload
+   doveconf -n >/dev/null && doveadm reload
    stat -c '%U %a %n' /run/dovecot/emailsquire-auth
    ```
 
-   Expect `emailsquire 600`. Do not widen the socket mode. Portal password checks use Dovecot's auth-client protocol with the real client IP so penalties/logging remain per client. HTTP `authTest` is unavailable; the API serves usage/session kicks only. Keep 8080 on loopback. Unreachable doveadm makes usage unavailable; unreachable auth refuses portal sign-in.
+   Expect `emailsquire 600`. Do not widen the socket mode. Portal password checks use Dovecot's auth-client protocol with the real client IP so penalties/logging remain per client. HTTP `authTest` is unavailable; the API serves usage/session kicks only. Keep the port on loopback. Unreachable doveadm makes usage unavailable; unreachable auth refuses portal sign-in.
 
 ## 10. Point rspamd at the DKIM selector map
+
+`emailsquire-setup` does this section, except for your existing DKIM keys: step 5 says how to read them into the console.
 
 1. Copy existing selector-map contents to the helper's directory, keeping the original as backup. Copy only once; do not overwrite an EmailSquire-managed map:
 
@@ -985,7 +783,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    runuser -u emailsquire -- php artisan emailsquire:doctor --require-server --json
    ```
 
-   Resolve findings using step 13 and rerun before proceeding. In particular, check guide schema/data and unsafe rspamd configuration permissions. The default root-only sender-map check is the documented exception: `postfix.sender_login_maps` skips under the app user because maps are `root:postfix 0640`, and `--require-server` reports that as a failure. Preserve those permissions and inspect that check as root:
+   Resolve findings using section 13 and rerun before proceeding. In particular, check guide schema/data and unsafe rspamd configuration permissions. The default root-only sender-map check is the documented exception: `postfix.sender_login_maps` skips under the app user because maps are `root:postfix 0640`, and `--require-server` reports that as a failure. Preserve those permissions and inspect that check as root:
 
    ```sh
    scripts/root-artisan emailsquire:doctor --require-server
@@ -1002,11 +800,13 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    systemctl list-timers 'emailsquire-*'
    ```
 
-   After administrator setup in step 12, use a domain's DNS tab to “Read keys from the server” and inspect/import existing keys. Generate, publish the TXT record, check DNS, then activate once the latest check shows that exact key. A server admin can force activation, which is audited. Wait at least 15 minutes after activation before retiring an old key. Legacy selectors are displayed but not activated/retired by the `esYYYYMMDD` workflow. Later helper activations need no reload; rspamd rereads the renamed map.
+   After administrator setup in section 12, use a domain's DNS tab to “Read keys from the server” and inspect/import existing keys. Generate, publish the TXT record, check DNS, then activate once the latest check shows that exact key. A server admin can force activation, which is audited. Wait at least 15 minutes after activation before retiring an old key. Legacy selectors are displayed but not activated/retired by the `esYYYYMMDD` workflow. Later helper activations need no reload; rspamd rereads the renamed map.
 
    Domain deletion leaves its keys and map line on disk. Review/remove them manually when no longer needed; they are not purged automatically.
 
 ## 11. Configure fail2ban
+
+`emailsquire-setup` does this section. These are the steps by hand, and what the jail counts.
 
 1. Install the filter and jail:
 
@@ -1014,7 +814,10 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    cd /opt/emailsquire/current
    install -m 0644 deploy/fail2ban/filter.d/emailsquire.conf /etc/fail2ban/filter.d/
    install -m 0644 deploy/fail2ban/jail.d/emailsquire.conf /etc/fail2ban/jail.d/
+   runuser -u emailsquire -- touch /var/lib/emailsquire/storage/logs/laravel.log
    ```
+
+   The last command matters: if a jail's log is missing, fail2ban does not start at all, and then your other jails are off as well. The app creates its log only with its first message.
 
    The jail watches `/var/lib/emailsquire/storage/logs/laravel.log`, uses `backend=auto` and counts 10 failures in 10 minutes. Console, mailbox and passkey failures match, as do older lines without `kind=`. Ban duration, action and port selection come from your fail2ban defaults; the shipped jail does not specify them. Review them for Apache's HTTP/HTTPS ports. This jail reads application authentication logs, not Apache access logs; keep the vhost's access logging disabled.
 
@@ -1039,6 +842,8 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
 ## 12. Create the first server admin
 
+`emailsquire-setup` shows the link of step 1 at the end, if it runs in a terminal. Steps 2 and 3 are for every installation.
+
 1. Create a console account and print its setup link:
 
    ```sh
@@ -1054,7 +859,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
 ## 13. Run doctor and resolve its findings
 
-1. Use these checks for the preflight in step 10 and repeat after changes or upgrades. Run as the app user so access checks reflect the application:
+1. `emailsquire-setup` runs doctor before it starts anything and stops if a check fails that has to be right. Run it yourself after changes, and as the preflight of section 10 when you install by hand. Run it as the app user so access checks reflect the application:
 
    ```sh
    cd /opt/emailsquire/current
@@ -1068,7 +873,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
    | Check ID | What you should do for fail, warn or skip |
    | --- | --- |
-   | `database.connection` | Check MariaDB, socket/TCP settings, account host/password. Replace an applied `CHANGE-ME` password with `ALTER USER` and matching `DB_PASSWORD`; rebuild config cache. |
+   | `database.connection` | Check MariaDB, socket/TCP settings, account host/password. If the account has another password than `DB_PASSWORD`, change it with `ALTER USER`; after a change in `.env`, rebuild the config cache. |
    | `guide.schema` | Confirm guide schema, table visibility and reported column types/lengths against Trixie. Do not migrate the guide schema with Laravel. Other guide checks skip until resolved. |
    | `guide.domain_unique_key` | Back up and merge duplicate domains and dependent rows deliberately; then add doctor's unique index (`ALTER TABLE mailserver.virtual_domains ADD UNIQUE KEY (name);`). A missing index without duplicates is a warning after some Bookworm restores. |
    | `guide.password_schemes` | Reset weak/unrecognised hashes. Legacy SHA-crypt is a warning, remains usable and upgrades on password change. Never copy hashes into logs/tickets. |
@@ -1076,7 +881,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    | `guide.domain_mismatch` | Back up and correct wrong/missing `domain_id` references after verifying the intended domain. |
    | `guide.alias_shadows_mailbox` | Decide whether forwarding without a copy is intended. Enable keep-a-copy (`source → source`) if you want local mail too; do not remove deliberate forwarding automatically. |
    | `guide.duplicate_aliases` | Review/remove duplicate source/destination pairs while preserving intended targets. |
-   | `app.migrated` | Run administrator migrations on `migrator`, regenerate/apply grants. The app needs read-only access to `migrations`. |
+   | `app.migrated` | After a new release, upgrade as in section 16. By hand, run the migrations on `migrator` and apply the grants (section 5). The app needs read-only access to `migrations`. |
    | `app.orphans` | Review listed app references to domains/mailboxes changed outside EmailSquire. Correct/remove stale references under an administrator-controlled maintenance procedure. Usage refresh prunes stale usage snapshots. Check remaining DKIM files. No general repair command is supplied. |
    | `helper.maildir_queue` | Check timer, journal, socket grants, mounts, space and permissions. Inspect with `emailsquire:maildir-tasks`; fix the cause before retrying failed IDs. It flags failed tasks and pending tasks overdue by 10 minutes, but not every stuck running task. |
    | `postfix.alias_maps` | Make `main.cf` readable to the app and include an email-to-itself map in `virtual_alias_maps`. The guide uses `mysql:/etc/postfix/mariadb-email2email.cf` beside the alias map. Preserve extra maps, reload Postfix and rerun doctor. Catch-all remains unavailable until OK. |
@@ -1109,7 +914,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
 1. Back up and stop old ISPmail Admin writes before switching operators. Domains, mailboxes and aliases already use the same tables; no migration is needed for them. Run doctor first and resolve anomalous rows.
 
-2. Import blocked addresses, using the administrator connection to read the old table. The commands below use root's passwordless socket authentication. If you need an administrator password, first stop app requests/background work and clear configuration cache as in step 5, then apply its command-scoped `DB_MIGRATOR_*` variables to each import command. Rebuild runtime caches without administrator credentials before resuming service:
+2. Import blocked addresses, using the administrator connection to read the old table. The commands below use root's passwordless socket authentication. If you need an administrator password, put the `DB_MIGRATOR_*` variables in front of each import command, as in section 5:
 
    ```sh
    cd /opt/emailsquire/current
@@ -1193,7 +998,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
 
 ## 15a. Install and upgrade modules
 
-Skip this section unless you run a module. A module is an add-on that adds API routes, database tables, background work and console screens to EmailSquire, without rebuilding the core. It is built and released separately from EmailSquire, as its own tarball, and lives beside the core releases: `/opt/emailsquire-modules/<name>/releases/<id>`, with a `current` link to the active one. A core upgrade leaves modules alone.
+Skip this section unless you run a module. A module is an add-on that adds API routes, database tables, background work and console screens to EmailSquire, without rebuilding the core. It is built and released separately from EmailSquire, as its own tarball, and lives beside the core releases: `/opt/emailsquire-modules/<name>/releases/<id>`, with a `current` link to the active one. A core upgrade leaves the module's files alone. `emailsquire-setup --upgrade` checks the listed modules before it stops anything, links them into the new release and runs their migrations; it refuses to go on if a module does not accept the new core.
 
 **A loaded module is fully trusted.** Its PHP runs in the same process as the console, with the same database rights (and as root when you use `scripts/root-artisan`), and its JavaScript runs in the same browser origin as the console. The only boundary is that you list it and that root alone can change its files. Install only modules you trust.
 
@@ -1227,17 +1032,15 @@ A module that fails a check is refused, not loaded, and the console keeps runnin
 
    ```sh
    cd /opt/emailsquire/current
-   scripts/root-artisan config:clear
    scripts/root-artisan emailsquire:modules:check
    scripts/root-artisan emailsquire:modules:link
    scripts/root-artisan migrate --database=migrator --force
-   scripts/root-artisan emailsquire:grants --database=migrator > /root/emailsquire-grants.sql
-   chmod 0600 /root/emailsquire-grants.sql
+   scripts/root-artisan emailsquire:grants --database=migrator --apply
    ```
 
    If `emailsquire:modules:check` exits 1, stop here: fix or unlist the refused module and run it again before you migrate. It lists each module as `loaded` or `refused` with the reason, and exits 1 if any listed module was refused. `emailsquire:modules:link` links each loaded module's `public/` directory to `public/modules/<name>` in the release and removes links of modules that are no longer listed; it also exits 1 when a module was refused. `migrate` runs the module's migrations with the core's; module tables carry the module's table prefix and live in the app schema. Never run plain `php artisan` as root.
 
-   Then review and apply `/root/emailsquire-grants.sql` as in section 5, before you restart anything: module tables are new tables, and without their grants the app user is denied access to them.
+   The last command must come before you restart anything: module tables are new tables, and without their grants the app user is denied access to them. Section 5 shows how to read the SQL first.
 
 4. Rebuild the caches as the app user, restart long-running processes and run doctor:
 
@@ -1256,19 +1059,108 @@ A module that fails a check is refused, not loaded, and the console keeps runnin
 
    Server admins also see a notice in the console naming any module whose browser bundle failed to load, took longer than 5 seconds, or was refused (for example because its screen path clashes with the console's or another module's).
 
-To upgrade a module, extract the new release beside the old one and repeat steps 1, 3 and 4 (the `.env` entry stays the same when it names `current`). Keep the previous release until you have verified the module. To remove a module, delete its path from `EMAILSQUIRE_MODULES`, then run `config:clear` and `emailsquire:modules:link` as root and the cache and restart commands of step 4. Its tables stay in the app schema for you to drop, and its audit rows stay in the audit log.
+To upgrade a module, extract the new release beside the old one and repeat steps 1, 3 and 4 (the `.env` entry stays the same when it names `current`). Keep the previous release until you have verified the module. To remove a module, delete its path from `EMAILSQUIRE_MODULES`, then run `scripts/root-artisan emailsquire:modules:link` as root and the cache and restart commands of step 4. Its tables stay in the app schema for you to drop, and its audit rows stay in the audit log.
 
 ## 16. Upgrade EmailSquire
+
+Upgrade with `scripts/emailsquire-setup --upgrade` of the new release. This also works if the installed release is v0.2.0 or was installed by hand. Use [the manual steps](#upgrade-by-hand) only on a server that setup refuses.
+
+1. Read the release notes, and [back up](#17-back-up-and-restore) the server. Setup copies only EmailSquire's own database, and to the same disk.
+
+2. Get the new archive onto the server and extract it beside the installed release, as in steps 3 and 4 of the [quick install](#quick-install). Use a new directory for every release, and leave the installed one where it is: you need it if you want to go back. Do not use the `chmod` commands of older guides after that. They take away the script's permission to run.
+
+3. Look at the plan. This changes nothing:
+
+   ```sh
+   "$dir/scripts/emailsquire-setup" --upgrade --dry-run
+   ```
+
+4. Upgrade:
+
+   ```sh
+   "$dir/scripts/emailsquire-setup" --upgrade
+   ```
+
+   It asks nothing. While the installed version still runs, it checks whether the new one fits: packages, PHP, your settings and your modules. Then it stops EmailSquire, copies its database, changes the tables and starts the new version. Mail goes on as before, but the console and the portal answer 503 meanwhile. If a background job is at work, setup waits up to five minutes for it.
+
+5. Read "Please note:" at the end, if it is there, and try the console, the portal and an outgoing mail. Remove the old release's directory only when you are sure that the new version works.
+
+An upgrade does not touch the certificate, the Apache site, Debian packages or administrators. If the new release needs another package, setup refuses and shows the `apt-get` command. Files that you have changed are kept, as in [Run it again](#run-it-again). Services that did not run before are not started, except those that are new in the release.
+
+The exit codes are those of the [quick install](#when-setup-stops). An upgrade that has nothing to do ends with 0.
+
+### When an upgrade stops
+
+Read the last lines: they say what runs now and which commands can follow.
+
+- **Before the database was changed,** the installed version goes on running or is started again. Fix the cause and upgrade again.
+- **After that, EmailSquire stays off,** also when the server restarts, so that the old code never meets the new tables. Mail still goes on. Fix the cause and run the same command again, or go back.
+- **When the new version has been started,** setup no longer goes back, because the new version may have written to the database by then. Fix the cause and run the same command again: only the services are left to start.
+
+To see the commands again, run the setup of the new release without any option. It refuses, changes nothing and shows them.
+
+To go back, run the command that setup shows. If the old release has `scripts/emailsquire-setup`, that is its own `--upgrade`:
+
+```sh
+/opt/emailsquire/releases/REPLACE_WITH_OLD_RELEASE/scripts/emailsquire-setup --upgrade
+```
+
+v0.2.0 has no such script, so setup prints a block of commands instead. Paste the whole block as root, as it is. Its first command checks whether the block still fits and changes nothing if it does not; then it says what to do instead. This way back does not restore `/etc/emailsquire/php.ini` and `/etc/dovecot/conf.d/99-emailsquire.conf` if the upgrade replaced them. The old ones are then in `/var/backups/emailsquire/setup-<date-time>/`. Units that only the new release has stay in `/etc/systemd/system/`, not enabled.
+
+While an upgrade is unfinished:
+
+- Leave `/var/lib/emailsquire/maintenance` alone. This file keeps EmailSquire off, and setup removes it at the right moment. If somebody has removed it and it has to be put back, setup shows the command for it.
+- Do not start EmailSquire's services yourself.
+- To keep a unit off after the upgrade, use `systemctl disable` or `systemctl mask`. One that you only `stop` is started again.
+
+The path of the installed release may only have letters, digits and `. _ - /` in it, because setup prints commands with it. Setup refuses another one and says how to change it.
+
+### The copies of the database
+
+Setup puts them into `/var/backups/emailsquire/upgrade-<version>/`, where `<version>` is the new release:
+
+| File | What it is |
+| --- | --- |
+| `emailsquire.sql` | The database as it was before the upgrade. |
+| `saved-<date-time>.sql` | The database as it was just before an older copy replaced it, on the way back or when an upgrade was tried again. |
+
+The copies contain password hashes and encrypted secrets, so only root can read them. Treat them like a backup if you copy them elsewhere. Setup keeps the five newest `emailsquire.sql` and removes older ones together with the `saved-` files beside them. If you upgrade to the same version twice, the earlier directory gets a time at the end of its name.
+
+An upgrade needs free space of twice the size of EmailSquire's database plus 16 MiB there. Trying again or going back can need the same once more, for the `saved-` file. If there is not enough, setup refuses until you make room.
+
+Normally nothing is written between the copy and the moment when it is put back. If EmailSquire ran in between anyway, what it wrote is only in the `saved-` file. Setup names the file. If a run was interrupted, look into the directory yourself, because a later run may not name it again. Domains, mailboxes and forwarding are in the mail server's own database, which setup never puts back.
+
+To look into such a file, load it into a database of another name. The file itself creates and selects `emailsquire`, so those two lines must go, or it would replace the live database:
+
+```sh
+cd /var/backups/emailsquire/upgrade-REPLACE_WITH_VERSION
+sed -e '/^CREATE DATABASE /d' -e '/^USE /d' saved-REPLACE_WITH_TIME.sql > look.sql
+grep -cE '^(CREATE DATABASE|USE) ' look.sql
+```
+
+The last command must print `0`. Only then go on, for example with what the activity log has since a certain time:
+
+```sh
+mariadb -e 'CREATE DATABASE emailsquire_saved'
+mariadb emailsquire_saved < look.sql
+mariadb emailsquire_saved -e "SELECT occurred_at, action, object_key FROM audit_log WHERE occurred_at > '2026-12-15 12:00:00'"
+mariadb -e 'DROP DATABASE emailsquire_saved'
+rm look.sql
+```
+
+### Notes for older installations
 
 Releases before December 2026 could not send EmailSquire's own mail (invitations, reset links, welcome mail and security notices) through a Postfix that requires TLS, which is how `ispmail.sh` sets it up. If yours is one, `runuser -u emailsquire -- php artisan queue:failed` lists the messages that were never sent. Do not run `queue:retry all` for them: reset links are valid for 30 minutes and invitations for 72 hours, so people would get links that no longer work. Resend the invitations from the console, send welcome mail again where it is still needed, and let people request a new reset link. Then remove the old entries with `queue:forget <id>`.
 
 The app now uses STARTTLS when the mail server offers it, and checks the certificate unless the server is this machine. If `MAIL_HOST` names this server by its hostname or another server, that name must be on the certificate; for the local Postfix, use `127.0.0.1`. Doctor's `mail.smtp` shows the error otherwise.
 
-Existing installations must add `doveadm_allowed_commands = "quota get" kick user` to `/etc/dovecot/conf.d/99-emailsquire.conf` and run `doveadm reload` before the post-upgrade doctor check. This confines the shared key to the three commands EmailSquire uses.
+`/etc/dovecot/conf.d/99-emailsquire.conf` must have `doveadm_allowed_commands = "quota get" kick user`, which confines the shared key to the three commands EmailSquire uses. Without it setup refuses the upgrade. Add the line, run `doveadm reload` and upgrade again.
 
-1. Read the release notes and the upgrade notes in this section. Back up first. Build/verify a fresh artifact and extract to a new root-owned release directory as in step 3. Link existing `.env` and storage without copying over either. Move the new bootstrap cache into a separate protected `/var/lib/emailsquire/cache/<release>` directory; do not reuse old caches.
+### Upgrade by hand
 
-   After extraction and setting code ownership/modes, prepare only the new release's links:
+1. Read the release notes and the notes above. Back up first. Build/verify a fresh archive and extract it into a new release directory as in section 3, step 3. Link existing `.env` and storage without copying over either. Move the new bootstrap cache into a separate protected `/var/lib/emailsquire/cache/<release>` directory; do not reuse old caches.
+
+   After extraction, prepare only the new release's links:
 
    ```sh
    EMAILSQUIRE_VERSION=REPLACE_WITH_NEW_RELEASE_ID
@@ -1300,28 +1192,27 @@ Existing installations must add `doveadm_allowed_commands = "quota get" kick use
 
    ```sh
    cd /opt/emailsquire/releases/REPLACE_WITH_NEW_RELEASE_ID
-   scripts/root-artisan config:clear
    scripts/root-artisan emailsquire:modules:check
    scripts/root-artisan emailsquire:modules:link
    scripts/root-artisan migrate --database=migrator --force
-   scripts/root-artisan emailsquire:grants --database=migrator > /root/emailsquire-grants.sql
-   chmod 0600 /root/emailsquire-grants.sql
+   scripts/root-artisan emailsquire:grants --database=migrator --apply
    ```
 
    With modules listed in `EMAILSQUIRE_MODULES`, `emailsquire:modules:check` is the gate: exit 1 means a module does not accept the new core's API version (or fails another check), so stop, upgrade or unlist the module (section 15a) and do not activate the release. `emailsquire:modules:link` points the new release's `public/modules` at the modules' assets and also exits 1 when a module was refused. With no modules listed, both commands succeed and link nothing.
 
-   Use root's socket authentication, or the command-scoped administrator procedure in step 5 after clearing configuration cache. Keep privileged credentials out of `.env` and the rebuilt runtime cache. Review/apply grants as in step 5, especially after new tables. They are additive. Upgrading from helpers with table-wide `UPDATE` requires revoking that old grant first as MariaDB root:
+   Use root's socket authentication, or the command-scoped administrator procedure in section 5. Keep privileged credentials out of `.env` and the rebuilt runtime cache. Applied grants only add rights. Old releases gave the helpers `UPDATE` on the whole task table. Take that back, then apply the grants again, because `REVOKE` also removes the rights on single columns that the helpers need:
 
-   ```sql
-   REVOKE UPDATE ON emailsquire.helper_tasks FROM 'vmail'@'localhost';
-   REVOKE UPDATE ON emailsquire.helper_tasks FROM '_rspamd'@'localhost';
+   ```sh
+   mariadb -e "REVOKE UPDATE ON emailsquire.helper_tasks FROM 'vmail'@'localhost'"
+   mariadb -e "REVOKE UPDATE ON emailsquire.helper_tasks FROM '_rspamd'@'localhost'"
+   scripts/root-artisan emailsquire:grants --database=migrator --apply
    ```
 
-   Revoke only if the account/grant exists; “There is no such grant” means nothing was present. Then apply generated column grants. Verify `SHOW GRANTS` has `UPDATE (...)` only and no broader schema/global privilege overriding it.
+   If MariaDB answers “There is no such grant”, nothing was there to take back. Verify that `SHOW GRANTS` has `UPDATE (...)` with columns only, and no broader schema/global privilege overriding it.
 
    Older transitions: phase 2b added `admin_setup_tokens`; 2c added invitation fields; 2d added an audit index; phase 3 added `sessions.mailbox_address` and **must migrate before new code serves requests**, because every session writes it; phase 4 added DKIM/DNS tables and task result fields; passkeys added credential storage. Current migrations/grants are authoritative; do not hand-create app tables from old plans.
 
-4. If the old release was installed before December 2026, its root commands may have left root-owned files in storage. Run `chown -R emailsquire:emailsquire /var/lib/emailsquire/storage` once; `root-artisan` no longer writes there. Build the new release's caches as `emailsquire` using step 5 with unchanged `APP_KEY`. Add needed mail/portal/DNS settings, match helper options, and install updated shipped units/filter/jail. Ensure the rspamd map-directory move and DKIM timer are installed when upgrading from before phase 4.
+4. If the old release was installed before December 2026, its root commands may have left root-owned files in storage. Run `chown -R emailsquire:emailsquire /var/lib/emailsquire/storage` once; `root-artisan` no longer writes there. Build the new release's caches as `emailsquire` as in section 5, step 3, but in the new release's directory, with unchanged `APP_KEY`. Add needed mail/portal/DNS settings, match helper options, and install updated shipped units/filter/jail. Ensure the rspamd map-directory move and DKIM timer are installed when upgrading from before phase 4.
 
 5. Switch `current` using a new temporary symlink and rename on this layout:
 
@@ -1336,7 +1227,7 @@ Existing installations must add `doveadm_allowed_commands = "quota get" kick use
        emailsquire-maildir-purge.timer emailsquire-dkim.timer
    ```
 
-   FPM must restart with `opcache.validate_timestamps=0`; restarting the queue loads new code. Run both doctor views from step 13, check timers/HTTPS, and test console/portal sign-in, outgoing mail and DKIM signing. Keep queue retry-after above 100 seconds.
+   FPM must restart with `opcache.validate_timestamps=0`; restarting the queue loads new code. Run both doctor views from section 13, check timers/HTTPS, and test console/portal sign-in, outgoing mail and DKIM signing. Keep queue retry-after above 100 seconds.
 
    Retain the previous release/backup until verified. Code rollback can switch the symlink and restart, but schema rollback compatibility is not guaranteed by sources. Decide whether to restore schemas or run a reviewed rollback for the specific migration; do not blindly run `migrate:rollback` on a live server.
 
@@ -1352,13 +1243,15 @@ Existing installations must add `doveadm_allowed_commands = "quota get" kick use
 
    Substitute actual schema names. This covers only the DB. Backup storage, retention, encryption and off-host transfer are not defined here. Quiesce app/IMA writes and coordinate a consistent mail/config snapshot with your backup process; DB transactions do not snapshot Maildirs or keys.
 
+   The files in `/var/backups/emailsquire/`, which `emailsquire-setup` makes, do not replace a backup: they are on the same disk and have only what setup was about to change.
+
 2. Back up `/etc/emailsquire/.env` securely with `APP_KEY` and any previous keys. Include persistent storage, `/var/vmail` including `.emailsquire-trash`, `/var/lib/rspamd/dkim`, the selector map, effective rspamd/Dovecot/Postfix config and Apache/FPM/systemd/fail2ban config. Retain release identifier/artifact and DB account/grant definitions; schema dumps do not recreate accounts.
 
 3. Test restore on an isolated host. Restore schemas, key, mail homes, keys/map and config from the same backup set, apply reviewed grants, restore ownership/modes, deploy the matching release and rebuild caches. Run doctor before enabling writers/helpers. Inspect pending tasks before starting timers: restored queues can replay work. Never generate a replacement `APP_KEY` for restored data.
 
 ## 18. Troubleshoot and recover
 
-1. Inspect logs/units first:
+1. If `emailsquire-setup` stopped, see [When setup stops](#when-setup-stops) or [When an upgrade stops](#when-an-upgrade-stops). Otherwise inspect logs/units first:
 
    ```sh
    systemctl status emailsquire-fpm.service emailsquire-queue.service
@@ -1417,7 +1310,7 @@ Existing installations must add `doveadm_allowed_commands = "quota get" kick use
    runuser -u emailsquire -- php artisan emailsquire:refresh-usage
    ```
 
-   DNS uses the system resolver. Set actual mail host/public IPs, check records in the DNS tab and use its recheck. SPF relying only on `include:` can be amber even if your policy is intentional; the check looks for server coverage. MTA-STS/autoconfig are informational. Catch-all requires `postfix.alias_maps` OK; receiving/send-only needs all step 15 changes.
+   DNS uses the system resolver. Set actual mail host/public IPs, check records in the DNS tab and use its recheck. SPF relying only on `include:` can be amber even if your policy is intentional; the check looks for server coverage. MTA-STS/autoconfig are informational. Catch-all requires `postfix.alias_maps` OK; receiving/send-only needs all section 15 changes.
 
 9. For a lost console password, issue a setup link:
 

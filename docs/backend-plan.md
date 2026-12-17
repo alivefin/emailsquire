@@ -374,7 +374,7 @@ Notes:
 
 The shared key is restricted to `"quota get" kick user`; the space-separated allowlist refuses mail-reading commands such as `fetch`. Doctor checks that `doctor-probe@invalid` is absent (user lookup exit code 67) before requesting a metadata-only `fetch` (`field: [guid]`, a random 32-hex mailbox search). An existing probe user fails without fetching. Only an explicit command-level `unAuthorized` denial passes; invalid requests, malformed replies, HTTP key rejection and transport failures retain their own diagnostics. Existing installations must add this allowlist when upgrading.
 
-Installing the app adds `/etc/dovecot/conf.d/99-emailsquire.conf`. This was verified on Dovecot 2.4.1 (Debian Trixie) in the phase 0 prototype:
+Installing the app adds `/etc/dovecot/conf.d/99-emailsquire.conf`, from the template `deploy/dovecot/99-emailsquire.conf.in`. This was verified on Dovecot 2.4.1 (Debian Trixie) in the phase 0 prototype:
 
 ```
 doveadm_api_key = <random, also in .env as DOVEADM_API_KEY>
@@ -472,6 +472,39 @@ A CLI that is also shown on an admin page. It is how the app copes with servers 
   - `APP_DEBUG=false` and `APP_ENV=production`.
   - The `config:cache` and `route:cache` files are present.
 
+### `scripts/emailsquire-setup` (as built)
+
+One script installs EmailSquire on a server set up by `ispmail.sh`, repairs or continues an installation, and upgrades it (`--upgrade`). The [quick install](install.md#quick-install) tells the owner how to use it. The parts are in `scripts/setup/`: `lib.sh` (files, state, live changes), `preflight.sh` (questions, checks, plan), `steps.sh` (packages to rspamd), `serve.sh` (units to the first administrator) and `upgrade.sh`. The files that it installs are in `deploy/`, and the manual sections of the guide use the same ones, so there is one version of each.
+
+**Nothing changes before the plan is confirmed.** Preflight collects the server's problems, so that the owner can fix them in one go, and refuses a server it does not understand. A wrong guess on a mail server costs more than a manual installation, which stays documented for those servers. The one exception is a live change that an earlier run was stopped in: it is undone first, because everything that setup looks at depends on it.
+
+**Every step can be stopped after any command** and run again: it looks at what is there and does what is missing. A run on a finished installation changes and restarts nothing.
+
+**The owner's files win.** `/var/lib/emailsquire/generated` has a hash of every file that setup wrote. A file that differs from its hash was edited, so it is kept, and the difference is shown without the lines that could hold a secret. `.env` is written once and never rewritten: it has `APP_KEY`, and from then on its values count instead of the answers in `setup.conf`. Units that the owner turned off stay off, except PHP-FPM. The purge timer deletes mail for good, so setup turns it on only on a new installation with an empty trash.
+
+**Live services** are Dovecot, rspamd and Apache; a mistake there stops mail or the webmail. All changes to their files go through `replace_live` in `lib.sh`:
+
+1. The service's own checker reads a private copy of the whole configuration with the new file in it, so a broken file is never in the real directory.
+2. The old file is backed up, and the change is written to `/var/lib/emailsquire/pending` before the swap. After a power cut the next run knows what to undo.
+3. The service is reloaded and has up to 60 seconds to prove that it runs with the new file. **The exit code of a reload is no proof:** `systemctl reload` succeeds when the signal was sent, and the service can refuse the file afterwards and go on with the old one, until the next restart fails. The proof is the service's own sign: Dovecot's journal, new rspamd workers, Apache's processes and pid file. Then setup tests the function itself, such as the auth socket or the console's answer.
+4. Without proof the old file comes back and the service is reloaded again.
+
+**Secrets** are never arguments, output or log lines. The link for the first administrator goes to the terminal only.
+
+**Certificates** come from `certbot certonly`, which leaves the webmail's site alone. Let's Encrypt's terms are the owner's to accept, so `--yes` needs an existing account. The console's site is enabled last, after doctor: nobody can reach a half-installed console.
+
+**State.** `/var/lib/emailsquire/state` has `key=value` lines. `state` says what the server is in: `setup-started`, `tarball` (installed by setup) or `upgrading`; `package`, `adopting` and `removed` are reserved for a Debian package, and setup refuses to touch such an installation. Beside it are `version`, what a run has to remember for the next one (`packages`, `schema_created`, `migration`, `fail2ban`, `running`, `units`, `takes_over`, `old_trash`) and the keys of an upgrade (`upgrade_*`). An unknown state is refused, because a newer release may have written it.
+
+**Upgrades** must never let old code meet new tables, or lose a row:
+
+- `/var/lib/emailsquire/maintenance` is the marker. Every shipped unit has `ConditionPathExists=!/var/lib/emailsquire/maintenance`, so nothing starts while it exists, not even after a reboot in the middle of a migration. `emailsquire-*` units that the release does not know, such as a module's, get the condition through a drop-in. Artisan's own maintenance mode is not enough: it stops requests, not the timers and helpers.
+- Everything that can be checked is checked while the old version runs: packages, PHP, modules, doctor. Then setup waits for running jobs, stops the units, dumps the app schema to `/var/backups/emailsquire/upgrade-<version>/emailsquire.sql` and migrates. The guide schema is neither dumped nor restored, because mail uses it all the time.
+- If an upgrade fails before the migration, the old version is started again. After that, EmailSquire stays off until an upgrade succeeds or goes back; the way back puts the dump in place.
+- The marker has the line `upgrade_id=…`, and so has the state. The dump is put back only while both name the same upgrade. The id leaves the state before the marker goes, so a stop between the two can never make an old dump look current. `upgrade_accepted=…` in the marker records that the owner put a lost marker back by the command that setup shows.
+- Once `upgrade_open` is in the state, the new version may have written something, and the dump is never put back.
+- **Nothing is dropped before it is saved:** each time an older dump replaces the database, the present one goes to `saved-<date-time>.sql` beside it first. Something may have written to it in spite of the marker, and only the owner can tell whether that matters.
+- v0.2.0 has no setup script, so the way back to it is a block of printed commands. Its first command checks that the block still fits.
+
 ### Moving from ISPmail Admin
 
 The tables are the same, so no data migration is needed. `sudo php artisan emailsquire:import-ima --database=migrator [--drop]` copies `blacklist_email` into `blocked_addresses` (HTML entities in the old rows are decoded) and, with `--drop`, drops the old table. Run `doctor` first: rows written by earlier tools may sit under the wrong `domain_id`, and `doctor` lists them.
@@ -505,6 +538,8 @@ Operators can install modules: PHP code, migrations and a browser bundle that li
 **Module repositories' tests** need the core's `Tests\Support` classes autoloaded (the core's dev dependencies and its `tests/Support`) and a migrated app schema, so a module's Pest suite runs against a core checkout.
 
 ## 9. Hardening and operations
+
+Section 8 describes `scripts/emailsquire-setup`, which installs and upgrades a server. The files that it installs, and that the manual steps use, are in `deploy/`: the Apache site, the Dovecot file and the production `.env` as templates (`*.in`), PHP-FPM's pool and ini settings, the systemd units and fail2ban's files.
 
 Use the [installation and operator guide](install.md) for the current deployment layout, build and cache steps, database grants, Apache and PHP-FPM configuration, systemd services, helpers, Dovecot/rspamd setup, fail2ban, account recovery, upgrades and backups. It replaces the duplicated operator procedures here and identifies deployment details that still need verification on the target host.
 
@@ -599,6 +634,7 @@ All database tests run against **MariaDB, not SQLite**. SQLite has no schema-qua
 | Policy | The full section 6 matrix as a Pest dataset: every role × action × own-domain or other-domain. Cross-domain and cross-mailbox access attempts are explicit regression cases. | Pest feature tests against the API |
 | Architecture | Only repositories write guide tables; every controller authorises; no `DB::raw` outside repositories; no `env()` outside config | Pest `arch()` |
 | Mail truth (end-to-end) | A compose stack with Postfix and Dovecot 2.4 configured like the guide on `debian:trixie`. After API calls, assert what the mail server actually sees: `postmap -q` against the guide's `.cf` files, the auth socket, the doveadm API, and real delivery with `swaks` for forwarding, keep copy, aliases and disabled mailboxes. This is the test that proves "Postfix doesn't notice the app". | Docker Compose in CI |
+| Installation and upgrade | `scripts/emailsquire-setup` from a real release archive on a server like the one `ispmail.sh` sets up, under systemd: a fresh installation, refusals, files that the owner changed, kills and restarts in the middle, services that refuse a file, upgrades from v0.2.0 and back. After every failure, mail and the webmail have to work. A mock would have accepted a reload that the real service refuses. | `tests/install/run.sh`, one Docker container per scenario; CI's `install` job, which a release needs |
 | Helpers | Maildir archive with crafted bad inputs: symlinked paths, `..` in local parts, the address re-created before the task runs, a task whose mailbox still exists | Pest against a temp-dir tree |
 | Security | CSRF (missing token, foreign `Origin`), session fixation, rate limits, step-up enforcement, 404-not-403, required 2FA for admins, a secret-redaction test over every log and audit line | Pest, plus a ZAP baseline scan in CI |
 | Static analysis | Larastan at max level; Psalm taint analysis on `app/` for SQL, shell and path sinks | CI |
@@ -669,6 +705,13 @@ Decided:
   12. The `enabled` and `sendonly` columns are detected (cached 10 min) and never added by the app; section 10 gives the server changes.
   13. New audit actions: `dkim.generated`, `dkim.activated`, `dkim.retired`, `domain.dns_checked` (on demand only), `forwarding.catch_all_set`, `forwarding.catch_all_removed`, `mailbox.receiving_changed`, `mailbox.sendonly_changed`.
   14. Out of scope: publishing DNS through provider APIs, DMARC report parsing, ARC, BIMI.
+
+- **Installer** (Dec 15, 2026; details in section 8):
+  1. One Bash script in the release installs, repairs and upgrades. It supports servers set up by `ispmail.sh` with the default paths and refuses others, for which the manual steps stay.
+  2. It shows its plan first and never overwrites what the owner has changed.
+  3. A change to a live service is checked in a copy, proven after the reload and undone without proof.
+  4. An upgrade that fails after the migration leaves EmailSquire off instead of running old code on new tables. Mail is not affected.
+  5. The way back restores no database but the app schema, and only until the new version has been started.
 
 Still open (from the brief): nothing for phase 4.
 
