@@ -78,6 +78,14 @@ dry_run() {
         grep -q "Reload.*$service" <<< "$OUT" || fail "the plan does not say that $service is reloaded"
     done
 
+    # The owner's own last line is not part of the difference, also if it does not end.
+    cp -p "$DKIM_CONF" "$STATE_DIR/dkim.conf"
+    printf '# hush' >> "$DKIM_CONF"
+    unchanged 0 setup --dry-run
+    says '+selector_map = "/etc/rspamd/emailsquire/dkim_selectors.map";'
+    assert_not_contains "$OUT" hush
+    cp -p "$STATE_DIR/dkim.conf" "$DKIM_CONF"
+
     # A package that is on hold is installed as well.
     apt-mark hold apache2 > /dev/null
     unchanged 0 setup --dry-run

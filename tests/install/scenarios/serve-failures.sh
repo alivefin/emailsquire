@@ -384,6 +384,27 @@ addresses() {
     assert_eq 'on ::1' "$OUT"
     rm /etc/apache2/conf-enabled/test.conf
     systemctl restart apache2
+
+    # Setup may say that it could not see the console only if every address refuses it. "wrong" is a 401 of somebody else.
+    # asked STATUS...: one address for each, which answers with it. Says whether that counts as an answer.
+    # shellcheck disable=SC2016 # the inner shell expands it
+    asked() {
+        library 'ask_console() { echo; case "$1" in wrong*) printf 401 ;; *) printf "%s" "${1%-*}" ;; esac; }
+            has_access_rules() { :; }; as_user() { :; }
+            ADDRESSES="'"$*"'"; if console_answers; then echo "unseen $CONSOLE_UNSEEN"; else echo "no: $VERIFY_PROBLEM"; fi'
+    }
+    asked 403-1 403-2
+    assert_eq 'unseen 403' "$OUT"
+    asked 403-1 wrong-2
+    assert_contains "$OUT" 'unseen 40'
+    for status in 503 500 000 404 200; do
+        asked 403-1 "$status-2"
+        assert_contains "$OUT" 'no: '
+        if [[ "$status" == 000 ]]; then says 'no answer' 000-2; else says "status $status" "$status-2"; fi
+        asked "$status-1" 403-2
+        assert_contains "$OUT" 'no: '
+        says "$status-1"
+    done
     stub "$(command -v ip)" "echo '1: lo inet 127.0.0.1/8 scope host lo'"
     library 'open_log; find_certificate; step_apache'
     unstub

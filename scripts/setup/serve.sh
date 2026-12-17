@@ -7,7 +7,14 @@
 # What visitors get now, for a message about a failure.
 console_state() {
     if [[ -e "$(console_site)" ]]; then
-        echo 'Setup has changed nothing in Apache, which goes on serving the console as before.'
+        ADDRESSES="${ADDRESSES:-$(own_addresses || true)}"
+        if ! console_answers; then
+            echo "Setup has changed nothing in Apache, but the console does not answer now. $VERIFY_PROBLEM"
+        elif [[ -n "$CONSOLE_UNSEEN" ]]; then
+            echo 'Setup has changed nothing in Apache. It could not see whether the console works now.'
+        else
+            echo 'Setup has changed nothing in Apache, which goes on serving the console.'
+        fi
     elif [[ "$SITE_BROKEN" == yes ]]; then
         echo "The console's site is disabled, because Apache would not have started again with it. Apache goes on with its other sites as before."
     else
@@ -62,6 +69,8 @@ step_units() {
     say "Installing EmailSquire's units and its settings for PHP"
     install_generated "$PHP_INI" 0640 root:emailsquire < <(printf '%s\n' "$ini")
     install_generated "$FPM_CONF" 0640 root:emailsquire < <(printf '%s\n' "$pool")
+    # Before the first one is there.
+    if ((${#UNITS_MISSING[@]} > 0)); then state_set units "${UNITS_MISSING[*]}"; fi
     for file in "$RELEASE_DIR"/deploy/systemd/*; do
         install_generated "/etc/systemd/system/${file##*/}" 0644 root:root < "$file"
     done
@@ -418,6 +427,7 @@ When the cause is fixed, run setup again."
     done
     if [[ -n "$WARNINGS" ]]; then say 'doctor warns of this, which does not stop setup:' "$WARNINGS"; fi
     if [[ -n "$failures" ]]; then
+        for who in "${!UNITS_OFF[@]}"; do failures+=$'\n'"    Perhaps because of this: $(about_unit_off "$who")"; done
         die "doctor found something that has to be fixed first:
 ${failures%$'\n'}
 $(console_state) The install guide explains each check: $INSTALL_GUIDE
@@ -437,17 +447,22 @@ running_version() {
     } | sha256sum | cut -d ' ' -f 1
 }
 
-# show_unit PROPERTY UNIT
-show_unit() { limited systemctl show --property="$1" --value -- "$2"; }
-
-# Sets WANTED to our units without those that the owner has masked.
+# Sets WANTED to our units without those that the owner has masked or turned off. ONLY_RUNNING are services that run
+# although they are not enabled. They get a restart when the others do, and are not enabled. Not the timers: they could
+# catch up on what they missed.
 WANTED=()
+ONLY_RUNNING=()
 find_units() {
     local unit
-    WANTED=()
+    WANTED=() ONLY_RUNNING=()
     for unit in "${SERVICES[@]}"; do
         if [[ "$(show_unit LoadState "$unit")" != masked ]]; then
-            WANTED+=("$unit")
+            if [[ ! -v "UNITS_OFF[$unit]" ]]; then
+                WANTED+=("$unit")
+                continue
+            fi
+            TODO+=("$(about_unit_off "$unit")")
+            if [[ "$unit" == *.service && "$(show_unit ActiveState "$unit")" == active ]]; then ONLY_RUNNING+=("$unit"); fi
         elif [[ "$unit" == emailsquire-fpm.service ]]; then
             die "The unit $unit is masked, so the console cannot run. $(console_state) Unmask it, then run setup again: systemctl unmask $unit"
         else
@@ -456,17 +471,20 @@ find_units() {
     done
 }
 
-# Prints the units in WANTED that are not active, or that started again within two seconds.
+# Prints the units in WANTED and ONLY_RUNNING that are not active, or that started again within two seconds.
 failing_units() {
     local unit state
     local -A before=()
-    for unit in "${WANTED[@]}"; do before[$unit]="$(show_unit ActiveState,MainPID "$unit")"; done
+    for unit in "${WANTED[@]}" "${ONLY_RUNNING[@]}"; do before[$unit]="$(show_unit ActiveState,MainPID "$unit")"; done
     sleep 2
-    for unit in "${WANTED[@]}"; do
+    for unit in "${WANTED[@]}" "${ONLY_RUNNING[@]}"; do
         state="$(show_unit ActiveState,MainPID "$unit")"
         if [[ "$state" != "${before[$unit]}" ]] || ! grep -qx active <<< "$state"; then echo "$unit"; fi
     done
 }
+
+# From now on a unit that is off was turned off by somebody.
+units_are_on() { if [[ -n "$(state_get units)" ]]; then state_set units ''; fi; }
 
 # Timers that were skipped during a maintenance do not start again by themselves, so each unit is started here.
 step_start() {
@@ -478,20 +496,24 @@ step_start() {
         if [[ "$state" != enabled || "$(show_unit ActiveState "$unit")" != active ]]; then start+=("$unit"); fi
     done
     version="$(running_version)"
-    if ((${#start[@]} == 0)) && [[ "$(state_get running)" == "$version" ]]; then return 0; fi
+    if ((${#start[@]} == 0)) && [[ "$(state_get running)" == "$version" ]]; then
+        units_are_on
+        return 0
+    fi
 
     if [[ "$(state_get running)" != "$version" ]]; then
         say "Starting EmailSquire's services: ${WANTED[*]}"
         (limited systemctl enable "${WANTED[@]}") >> "$LOG_FILE" 2>&1 || code=$?
         # The worker finishes the mail that it is sending, for which systemd gives it 90 seconds.
-        if ((code == 0)); then (timeout --kill-after=5 120 systemctl restart "${WANTED[@]}") >> "$LOG_FILE" 2>&1 || code=$?; fi
+        if ((code == 0)); then (timeout --kill-after=5 120 systemctl restart "${WANTED[@]}" "${ONLY_RUNNING[@]}") >> "$LOG_FILE" 2>&1 || code=$?; fi
     else
         say "Starting EmailSquire's services: ${start[*]}"
         (limited systemctl enable --now "${start[@]}") >> "$LOG_FILE" 2>&1 || code=$?
     fi
     failing="$(failing_units)"
-    if ((code == 0)) && [[ -z "$failing" && -S /run/php/emailsquire/fpm.sock ]]; then
+    if ((code == 0)) && [[ -z "$failing" && -S "$FPM_SOCKET" ]]; then
         state_set running "$version"
+        units_are_on
         return 0
     fi
     failing="${failing:-emailsquire-fpm.service}"
@@ -528,13 +550,13 @@ ask_console() {
 #
 # The owner may let only some addresses in, and this server's own may not be one of them. With the list of the install
 # guide only the administrators' part is closed, so the part for mailbox owners is asked as well. If that is closed too,
-# setup cannot see whether the console works: then CONSOLE_UNSEEN is the status that Apache answers with, and this
-# counts as an answer only if everything else is as it has to be.
+# setup cannot see whether the console works: then CONSOLE_UNSEEN is the status that Apache answers with. That counts as
+# an answer only if it is so on every address and everything else is as it has to be.
 ADDRESSES=''
 CONSOLE_ADDRESS=''
 CONSOLE_UNSEEN=''
 console_answers() {
-    local address path answer status='' closed='' closed_address=''
+    local address path answer status='' closed='' closed_address='' broken=''
     CONSOLE_UNSEEN=''
     for address in $ADDRESSES; do
         for path in /api/v1/me /api/v1/portal/me; do
@@ -547,25 +569,31 @@ console_answers() {
             fi
             [[ "$status" == 401 || "$status" == 403 ]] || break
         done
-        if [[ "$status" == 000 ]]; then
-            VERIFY_PROBLEM="There was no answer from https://$ADMIN_HOST on $address."
-            continue
+        if [[ "$status" == 401 || "$status" == 403 ]]; then
+            closed="$status" closed_address="$address"
+        elif [[ "$status" =~ ^[1-9][0-9][0-9]$ ]]; then
+            broken="https://$ADMIN_HOST on $address answered with the status $status, and not as EmailSquire does."
+        else
+            broken="There was no answer from https://$ADMIN_HOST on $address."
         fi
-        VERIFY_PROBLEM="https://$ADMIN_HOST on $address answered with the status $(plain "$status"), and not as EmailSquire does."
-        if [[ "$status" == 401 || "$status" == 403 ]]; then closed="$status" closed_address="$address"; fi
     done
-    if [[ -z "$closed" ]]; then return 1; fi
+    if [[ -n "$broken" || -z "$closed" ]]; then
+        VERIFY_PROBLEM="${broken:-There is no address on which the console could be asked.}"
+        return 1
+    fi
+    VERIFY_PROBLEM="https://$ADMIN_HOST on $closed_address answered with the status $closed, and not as EmailSquire does."
     if ! has_access_rules; then
         VERIFY_PROBLEM+=" If Apache has a rule somewhere else that keeps $closed_address out, the console may be all right: let that address in, at least to /api/v1/portal/me, so that setup can see the console."
         return 1
     fi
-    if ! as_user www-data test -r "$CURRENT_LINK/public/index.php" -a -w /run/php/emailsquire/fpm.sock; then
+    if ! as_user www-data test -r "$CURRENT_LINK/public/index.php" -a -w "$FPM_SOCKET"; then
         VERIFY_PROBLEM+=" Apache's user www-data cannot read $CURRENT_LINK/public or use PHP-FPM's socket."
         return 1
     fi
     CONSOLE_UNSEEN="$closed" CONSOLE_ADDRESS="$closed_address"
 }
-# The owner's site says who may visit it. Setup's own does not.
+# The owner's site says who may visit it. Setup's own does not. Which part of the site a rule is for is not looked at, so
+# the last message must not say that anybody gets in.
 has_access_rules() {
     site_is_kept || return 1
     grep -sE '^[[:space:]]*([Rr]equire|[Aa]llow|[Dd]eny)[[:space:]]' "$(console_site)" | grep -qviE 'require[[:space:]]+all[[:space:]]+granted'
@@ -763,7 +791,7 @@ say_finished() {
     if [[ -z "$CONSOLE_UNSEEN" ]]; then
         say '' "EmailSquire is installed and answers at https://$ADMIN_HOST"
     else
-        say '' "EmailSquire is installed, but setup could not see the console. Apache refuses this server's own address at https://$ADMIN_HOST (status $CONSOLE_UNSEEN), and $(plain "$(console_site)") has rules about who may visit it. Open the console from an address that they allow, to see whether it works."
+        say '' "EmailSquire is installed, but setup could not see the console. Apache refuses this server's own address at https://$ADMIN_HOST (status $CONSOLE_UNSEEN), and $(plain "$(console_site)") has rules about who may visit it. Open the console from an address that they allow, to see whether it works. If that is refused as well, Apache may refuse everybody: look at the lines with Require, Allow and Deny in that file and in $APACHE_DIR, and at the end of /var/log/apache2/error.log."
     fi
     if [[ "$LINK_SHOWN" == yes ]]; then
         say '' 'What to do next:' \

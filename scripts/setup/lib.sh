@@ -241,14 +241,14 @@ value_in() {
     sed -n "s/^$2=//p" "$1" | tail -n 1
 }
 
-# Keys: state, version, packages, schema_created, migration.
+# Keys: state, version, packages, schema_created, migration, fail2ban, running, units.
 state_get() { value_in "$STATE_FILE" "$1"; }
 
 # save_own FILE CONTENT: replaces a file of setup's own in one step, so that a power cut leaves the old or
 # the new one.
 save_own() {
     local dir="${1%/*}"
-    install -d -o root -g root -m 0755 "$dir"
+    [[ -d "$dir" ]] || install -d -o root -g root -m 0755 "$dir"
     printf '%s\n' "$2" > "$1.new"
     chmod 0644 "$1.new"
     sync "$1.new"
@@ -420,37 +420,149 @@ record_both() {
 # The files that were kept although this release has others. The last message names them.
 KEPT=()
 
+# is_harmless LINE: nothing in LINE can be a secret. The operator can have written one anywhere: as env[...] for PHP-FPM,
+# as Environment= in a unit, in the path of a <Location>, in a comment. So both the directive and its value have to be on
+# this list. Values are numbers, on and off, addresses, a few fixed words, and paths where a directive names a file.
+HARMLESS=()
+list_harmless() {
+    local number='-?[0-9]+(\.[0-9]+)?(%|[kmgt]b?|b|us|ms|s|sec|min|m|h|d|w)?' switch='(on|off|yes|no|true|false|0|1)'
+    local path='(/[a-z0-9_.@*-]+)+/?' is=' ?= ?' name='(emailsquire|www-data|vmail|_rspamd|dovecot|postfix|root|nobody)'
+    local net='([0-9]{1,3}(\.[0-9]{1,3}){0,3}(/[0-9.]{1,15})?|[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}(/[0-9]{1,3})?)'
+    local address='([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}\]|\*|_default_)'
+    local unit='(mariadb|mysql|postfix|dovecot|rspamd|apache2|network|network-online|multi-user|timers|emailsquire-[a-z-]+)\.(service|target|timer)'
+    local file="(\"(\\$\\{apache_log_dir\\})?$path\"|(\\$\\{apache_log_dir\\})?$path)"
+    HARMLESS=(
+        '\[(global|www|emailsquire|unit|service|timer|install)\]'
+        # PHP-FPM and PHP
+        "pm$is(static|dynamic|ondemand)"
+        "pm\.(max_children|start_servers|min_spare_servers|max_spare_servers|max_spawn_rate|max_requests|process_idle_timeout)$is$number"
+        "(listen|pm\.status_listen)$is($path|($address:)?[0-9]{1,5})"
+        "listen\.allowed_clients$is$net(, ?$net)*"
+        "(mode|listen\.mode)${is}[0-7]{3,4}"
+        "(user|group|listen\.owner|listen\.group)$is$name"
+        "(daemonize|clear_env|catch_workers_output|decorate_workers_output|expose_php|zend\.exception_ignore_args|allow_url_(include|fopen)|display_errors|log_errors|session\.use_strict_mode|opcache\.(enable|enable_cli|validate_timestamps|save_comments))$is$switch"
+        "(listen\.backlog|request_(terminate_timeout|slowlog_timeout|slowlog_trace_depth)|rlimit_files|post_max_size|memory_limit|max_(execution_time|input_time|input_vars|file_uploads)|upload_max_filesize|opcache\.(memory_consumption|max_accelerated_files|revalidate_freq|interned_strings_buffer|jit_buffer_size)|port)$is$number"
+        "log_level$is(alert|error|warning|notice|debug)"
+        "(error_log|slowlog)$is$path"
+        "security\.limit_extensions$is\.(php|phar|phtml)( \.(php|phar|phtml))*"
+        # Dovecot
+        '(service (auth|doveadm|stats)|inet_listener http|unix_listener (emailsquire-auth|auth-userdb|auth-client)) ?\{' '\}'
+        "listen$is$net(, ?$net)*"
+        "doveadm_allowed_commands$is(\"quota get\"|kick|user|who|reload|fetch)( (\"quota get\"|kick|user|who|reload|fetch))*"
+        # Units
+        "type$is(simple|exec|oneshot|notify|forking)"
+        "restart$is(no|always|on-(success|failure|abnormal|abort|watchdog))"
+        "(after|before|wants|requires|bindsto|partof|wantedby)$is$unit( $unit)*"
+        "(nice|umask|restartsec|timeout(start|stop)?sec|on(boot|startup|active|unitactive|unitinactive)sec|randomizeddelaysec|accuracysec|memory(max|high|low|min|swapmax)|tasksmax|cpu(quota|weight)|ioweight|limit(nofile|nproc|core|as|memlock))$is($number( $number)*|infinity)"
+        "oncalendar$is(minutely|hourly|daily|weekly|monthly|[0-9*:/., -]+)"
+        "(persistent|remainafterexit|nonewprivileges|lockpersonality|memorydenywriteexecute|private[a-z]+|restrict(realtime|suidsgid|namespaces)|protect(clock|hostname|control[a-z]+|kernel[a-z]+))$is$switch"
+        "protect(system|home)$is($switch|strict|full|read-only|tmpfs)"
+        "restrictaddressfamilies$is(none|af_(unix|inet|inet6|netlink)( af_(unix|inet|inet6|netlink))*)"
+        "(readwritepaths|readonlypaths|inaccessiblepaths)$is$path( $path)*"
+        "conditionpathexists$is!?$path"
+        # Apache
+        "<virtualhost( $address(:([0-9]{1,5}|\*))?)+>"
+        '<location ("/(api/v1(/auth|/portal)?/?)?"|/(api/v1(/auth|/portal)?/?)?)>'
+        "<directory (\"/(opt/emailsquire$path)?\"|/(opt/emailsquire$path)?)>"
+        '</(virtualhost|location|locationmatch|directory|directorymatch|files|filesmatch|requireany|requireall|requirenone|if|ifmodule|limit)>'
+        '<require(any|all|none)>'
+        "require (not )?(all (granted|denied)|local|ip $net( $net)*)"
+        'order ?(allow, ?deny|deny, ?allow)' "(allow|deny) from (all|$net( $net)*)"
+        'authmerging (off|and|or)'
+        "(sslengine|proxyrequests|rewriteengine|sslhonorcipherorder|sslsessiontickets|sslcompression) $switch"
+        "(sslcertificatefile|sslcertificatekeyfile|sslcertificatechainfile|include|includeoptional|documentroot|errorlog) $file"
+        "customlog $file( \"?(combined|common|vhost_combined|combinedio)\"?)?"
+        'loglevel (emerg|alert|crit|error|warn|notice|info|debug)'
+        'options( [+-]?(none|all|followsymlinks|symlinksifownermatch|indexes|multiviews|execcgi|includes))+'
+        'allowoverride (none|all)' 'limitrequestbody [0-9]+'
+    )
+}
+is_harmless() {
+    local line="${1,,}" pattern
+    if ((${#HARMLESS[@]} == 0)); then list_harmless; fi
+    line="${line//$'\t'/ }"
+    while [[ "$line" == *'  '* ]]; do line="${line//  / }"; done
+    line="${line# }" line="${line% }"
+    if [[ -z "$line" ]]; then return 0; fi
+    for pattern in "${HARMLESS[@]}"; do
+        if [[ "$line" =~ ^($pattern)$ ]]; then return 0; fi
+    done
+    return 1
+}
+
+# quote_after QUOTE LINE ESCAPES SINGLE COMMENTS: prints the quote that is open at the end of LINE, if QUOTE is open before
+# it. The programs do not agree on the rest: whether a backslash takes away the meaning of a quote (ESCAPES), whether '
+# is one (SINGLE), and whether ; or # begins a comment after a value (COMMENTS).
+quote_after() {
+    local quote="$1" line="$2" i character before=' '
+    for ((i = 0; i < ${#line}; i++)); do
+        character="${line:i:1}"
+        if [[ "$character" == \\ && "$3" == yes ]]; then
+            i=$((i + 1))
+        elif [[ -n "$quote" ]]; then
+            if [[ "$character" == "$quote" ]]; then quote=''; fi
+        elif [[ "$character" == '"' || ( "$character" == "'" && "$4" == yes ) ]]; then
+            quote="$character"
+        elif [[ "$5" == yes && "$character" == [\;#] && "$before" == [[:space:]] ]]; then
+            break
+        fi
+        before="$character"
+    done
+    printf '%s' "$quote"
+}
+
+# continued_lines FILE: prints the number of each line that can belong to the value before it, because that one ends with a
+# backslash or a quote is open. Comments and empty lines do not end a value that goes on after a backslash. Where
+# programs read quotes in different ways, one that would see an open quote is enough.
+continued_lines() {
+    local line text number=0 more=no goes_on ways=() open=() way i
+    for i in yes\ {yes,no}\ {yes,no} no\ {yes,no}\ {yes,no}; do ways+=("$i") open+=(''); done
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        number=$((number + 1))
+        goes_on="$more"
+        for i in "${!open[@]}"; do if [[ -n "${open[i]}" ]]; then goes_on=yes; fi; done
+        if [[ "$goes_on" == yes ]]; then echo "$number"; fi
+        text="${line#"${line%%[![:space:]]*}"}"
+        if [[ "$line" =~ \\[[:space:]]*$ ]]; then more=yes; elif [[ -n "$text" && "$text" != [\;#]* ]]; then more=no; fi
+        if [[ "$line" != *[\"\']* ]]; then continue; fi
+        for i in "${!ways[@]}"; do
+            if [[ -z "${open[i]}" && "$text" == [\;#]* ]]; then continue; fi
+            read -ra way <<< "${ways[i]}"
+            open[i]="$(quote_after "${open[i]}" "$line" "${way[@]}")"
+        done
+    done < "$1"
+}
+
 # say_kept FILE NEW: FILE is the operator's and stays. Shows the difference to NEW, which setup would have put there,
-# without any secret. The release's own lines have none but the key for Dovecot's API. The operator can have written one
-# anywhere, for example as env[...] for PHP-FPM, as Environment= in a unit, or in a comment. So a line that only
-# their file has is shown only if it is one of these, whose values are never secret, and if it has no comment at its
-# end and no command that a log is piped to.
-SHOWN_LINES='^(\[[a-z]+\]'\
-'|(pm|pm\.[a-z_]+|listen|listen\.[a-z_]+|user|group|mode|port|daemonize|error_log|log_level|slowlog|clear_env|catch_workers_output'\
-'|request_(terminate|slowlog)_timeout|security\.limit_extensions|rlimit_(files|core)|doveadm_allowed_commands) *=.*'\
-'|(disable_functions|expose_php|zend\.exception_ignore_args|allow_url_include|session\.use_strict_mode|post_max_size|memory_limit'\
-'|max_execution_time|upload_max_filesize|date\.timezone|opcache\.[a-z_]+) *=.*'\
-'|(description|after|before|wants|requires|type|restart(sec)?|nice|on(calendar|bootsec|unitactivesec)|persistent|wantedby'\
-'|conditionpathexists|(memory|cpu|tasks)[a-z]+|limit[a-z]+|(protect|private|restrict|readwrite|readonly)[a-z]+|nonewprivileges) *=.*'\
-'|(service|inet_listener|unix_listener) [a-z-]+ *\{|\}'\
-'|</?(virtualhost|directory|location|files|filesmatch|requireany|requireall|requirenone|limit|ifmodule)( [^>]*)?>'\
-'|require (not )?(all|ip|host|local)( .*)?|(order|allow|deny) .*'\
-'|(authmerging|servername|serveralias|documentroot|sslengine|sslcertificatefile|sslcertificatekeyfile|include|includeoptional'\
-'|errorlog|customlog|loglevel|options|allowoverride|limitrequestbody|proxyrequests|rewriteengine|directoryindex|acceptpathinfo) .*)$'
+# without any secret. A line that only their file has is shown only if it is harmless in itself and does not belong to
+# a value that began before it. Those of the release have no secret but the key for Dovecot's API.
 say_kept() {
-    local difference
-    # diff exits 1 when there is a difference. A line after a backslash belongs to the one before it.
-    difference="$(diff -u --label "$1 (kept)" --label "$1 (of this release)" "$1" "$2" | shown="$SHOWN_LINES" awk '
-        NR <= 2 || /^@@/ { print; next }
-        {
-            text = tolower(substr($0, 2)); gsub(/^[ \t]+|[ \t]+$/, "", text); gsub(/[ \t]+/, " ", text)
-            own = /^-/
-            hidden = own ? (text != "" && (text !~ ENVIRON["shown"] || text ~ /[;#|]|\\$/ || more)) : /doveadm_api_key/
-            if (own) more = (text ~ /\\$/)
-        }
-        hidden { print substr($0, 1, 1) "(a line that is not shown here, because it could have a secret)"; next }
-        { print }' | plain_lines)" || true
-    say "$1 was changed on this server and is kept. The difference to the one of this release:" "$difference"
+    local difference line='' shown='' number=0 count=0 hidden='(a line that is not shown here, because it could have a secret)'
+    local -A continued=()
+    while IFS= read -r line; do continued[$line]=1; done < <(continued_lines "$1")
+    # diff exits 1 when there is a difference.
+    difference="$(diff -u --label "$1 (kept)" --label "$1 (of this release)" "$1" "$2")" || true
+    while IFS= read -r line; do
+        count=$((count + 1))
+        if ((count > 2)); then
+            case "$line" in
+                '@@ -'*) if [[ "$line" =~ ^@@\ -([0-9]+) ]]; then number="${BASH_REMATCH[1]}"; fi ;;
+                -*)
+                    if [[ -v "continued[$number]" ]] || ! is_harmless "${line:1}"; then line="-$hidden"; fi
+                    number=$((number + 1))
+                    ;;
+                ' '* | +*)
+                    if [[ "$line" == ' '* ]]; then number=$((number + 1)); fi
+                    if [[ "${line,,}" == *doveadm_api_key* ]]; then line="${line:0:1}$hidden"; fi
+                    ;;
+                \\*) ;;
+                # Such as "Binary files differ".
+                *) line="$hidden" ;;
+            esac
+        fi
+        shown+="$line"$'\n'
+    done <<< "$difference"
+    say "$1 was changed on this server and is kept. The difference to the one of this release:" "$(plain_lines <<< "${shown%$'\n'}")"
     KEPT+=("$1")
 }
 
@@ -508,7 +620,8 @@ ensure_maintenance_condition() {
     local file
     file="$(drop_in "$1")"
     if stops_for_maintenance "$1"; then return 0; fi
-    install -d -o root -g root -m 0755 "${file%/*}"
+    # The operator may have closed an existing one, because of a secret in there.
+    [[ -d "${file%/*}" ]] || install -d -o root -g root -m 0755 "${file%/*}"
     install_generated "$file" 0644 root:root < <(printf '%s\n' \
         "# Keeps $1 from starting during an upgrade or other maintenance of EmailSquire." \
         '[Unit]' "ConditionPathExists=!$MAINTENANCE")

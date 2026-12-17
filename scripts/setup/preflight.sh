@@ -25,6 +25,7 @@ PACKAGES=(
 
 # Results that the steps use.
 INSTALL_KIND=''       # new, resume or existing
+TAKES_OVER=no         # yes if there is an installation that was finished before: existing, or a run for it was stopped
 MISSING_PACKAGES=()
 REVOKE_UPDATE_FROM=() # accounts with the old table-wide UPDATE on helper_tasks
 DNS_DOUBT=no          # yes if the console's name leads somewhere else
@@ -83,22 +84,36 @@ detect_install() {
     else
         INSTALL_KIND=new
     fi
+    if [[ "$INSTALL_KIND" == existing || ( "$INSTALL_KIND" == resume && "$(state_get schema_created)" == 0 ) ]]; then TAKES_OVER=yes; fi
     refuse_another_release
 }
 
 # To change to another release is an upgrade, which first makes a copy of the app's tables. Not for a new installation
 # that never got to its end: there is nothing in its tables, and it may need a newer release to get there.
 refuse_another_release() {
-    local installed advice=''
-    if [[ ! -L "$CURRENT_LINK" || "$INSTALL_KIND" == new ]]; then return 0; fi
-    if [[ "$INSTALL_KIND" == resume && "$(state_get schema_created)" != 0 ]]; then return 0; fi
+    local installed advice='' place=/opt/emailsquire/releases/installed
+    if [[ -e "$CURRENT_LINK" && ! -L "$CURRENT_LINK" ]]; then
+        if [[ -e "$place" || -L "$place" ]]; then place+="-$(date +%Y%m%d%H%M%S)"; fi
+        refuse "$CURRENT_LINK is not a link to a release, so setup cannot tell which one is installed. If it is the release itself, give it a place of its own:
+    mv -T $CURRENT_LINK $place && ln -sT $place $CURRENT_LINK
+Then run the setup of that release, or upgrade to this one. $(how_to_upgrade)"
+    fi
+    if [[ ! -L "$CURRENT_LINK" || "$TAKES_OVER" == no ]]; then return 0; fi
     installed="$(realpath -m "$CURRENT_LINK")"
     if [[ "$installed" == "$RELEASE_DIR" ]]; then return 0; fi
     if [[ -x "$installed/scripts/emailsquire-setup" ]]; then
         advice="
 To check or repair the installed release instead, run its own setup: $(plain "$installed")/scripts/emailsquire-setup"
     fi
-    refuse "EmailSquire on this server runs from $(plain "$installed"), and this setup belongs to another release. To upgrade to this one, run: $(plain "$RELEASE_DIR")/scripts/emailsquire-setup --upgrade$advice"
+    refuse "EmailSquire on this server runs from $(plain "$installed"), and this setup belongs to another release. $(how_to_upgrade)$advice"
+}
+# check_release refuses every other place.
+how_to_upgrade() {
+    if [[ "$RELEASE_DIR" =~ ^/opt/emailsquire/releases/[A-Za-z0-9._-]+$ ]]; then
+        echo "To upgrade to this one, run: $RELEASE_DIR/scripts/emailsquire-setup --upgrade"
+    else
+        echo "To upgrade to this one, extract its archive as root into a new directory in /opt/emailsquire/releases/, such as /opt/emailsquire/releases/v1.2.3, and run there: scripts/emailsquire-setup --upgrade"
+    fi
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -825,14 +840,21 @@ OWNERS_SITE=''
 find_owners_site() {
     local address kind name file
     OWNERS_SITE=''
+    # It can name the release itself and not the link to it.
     if ! has_env || [[ -e "$SITE_LINK" || -L "$SITE_LINK" ]]; then return 0; fi
     while IFS=$'\t' read -r address kind name file; do
-        if [[ "$kind" != wild && "$name" == "$ADMIN_HOST" && "$address" != *:80 ]] \
-            && grep -qsiE "^[[:space:]]*DocumentRoot[[:space:]]+\"?$CURRENT_LINK/public/?\"?[[:space:]]*$" "$file"; then
+        if [[ "$kind" != wild && "$name" == "$ADMIN_HOST" && "$address" != *:80 ]] && shows_console "$file"; then
             OWNERS_SITE="$file"
             return 0
         fi
     done <<< "$SITES"
+}
+shows_console() {
+    local root
+    while IFS= read -r root; do
+        if [[ "$root" == "$CURRENT_LINK/public" || "$(realpath -m -- "$root")" == "$(realpath -m "$CURRENT_LINK")/public" ]]; then return 0; fi
+    done < <(sed -nE 's#^[[:space:]]*DocumentRoot[[:space:]]+"?(/[^"]*[^"/[:space:]])/?"?[[:space:]]*$#\1#Ip' "$1" 2> /dev/null)
+    return 1
 }
 # The file in which Apache finds the console's site.
 console_site() { printf '%s' "${OWNERS_SITE:-$SITE_LINK}"; }
@@ -1278,6 +1300,7 @@ $(excerpt "${out:-there was no answer}")"
     done
     if grep -qx virtual_users <<< "$tables"; then check_demo_mailbox; fi
     check_app_schema
+    check_migrations
     find_admin
     check_accounts
     if ((${#PROBLEMS[@]} == before)); then passed 'database, its tables and accounts'; fi
@@ -1348,6 +1371,27 @@ check_app_schema() {
     fi
     problem "The database $APP_SCHEMA already has EmailSquire's tables, but $ENV_FILE is missing. Only the APP_KEY in that file can read the two-factor secrets in those tables, and setup would make a new one.
 $copy"
+}
+
+# Setup may create tables, but only an upgrade changes those that have data in them, because it makes a copy first. What
+# the schema has and this release does not know can be a module's.
+check_migrations() {
+    local tables done_before='' file name missing=()
+    # step_database says what to do about tables that a run was stopped in.
+    if [[ "$TAKES_OVER" == no || "$(state_get migration)" == running ]]; then return 0; fi
+    query tables "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$APP_SCHEMA'" || return 0
+    [[ -n "$tables" ]] || return 0
+    if grep -qx migrations <<< "$tables"; then query done_before "SELECT migration FROM $APP_SCHEMA.migrations" || return 0; fi
+    for file in "$RELEASE_DIR"/database/migrations/*.php; do
+        # Without a match this is the pattern itself, which the schema does not have either.
+        name="${file##*/}"
+        if ! grep -qxF "${name%.php}" <<< "$done_before"; then missing+=("${name%.php}"); fi
+    done
+    if ((${#missing[@]} > 0)); then
+        problem "The tables in the database $APP_SCHEMA are older than this release. These changes are missing:
+$(excerpt "$(printf '%s\n' "${missing[@]}")")
+Only an upgrade makes them, because it first makes a copy of the database. $(how_to_upgrade)"
+    fi
 }
 
 check_accounts() {
@@ -1484,6 +1528,103 @@ SQL
 }
 
 # ---------------------------------------------------------------------------------------------------
+# The units of an installation that was there before
+
+FPM_SOCKET=/run/php/emailsquire/fpm.sock
+
+# show_unit PROPERTY UNIT
+show_unit() { limited systemctl show --property="$1" --value -- "$2"; }
+
+# If PHP-FPM for the console runs in a unit with another name, ours cannot start beside it, and the directory of the socket
+# would go away with the one that fails.
+check_fpm_socket() {
+    local sockets pids pid unit units='' file commands new=/etc/systemd/system/emailsquire-fpm.service
+    if ! sockets="$(limited ss -xlnpH 2> /dev/null)" || [[ -z "$sockets" ]]; then
+        unchecked "Who has PHP-FPM's socket for the console" 'ss -xlnp'
+        return
+    fi
+    sockets="$(awk -v socket="$FPM_SOCKET" '{ path = $5; sub(/^\/var\/run\//, "/run/", path) } path == socket' <<< "$sockets")"
+    [[ -n "$sockets" ]] || return 0
+    pids="$(grep -oE 'pid=[0-9]+' <<< "$sockets" | cut -d = -f 2 | sort -un)" || pids=''
+    for pid in $pids; do
+        unit="$(limited systemctl whoami "$pid" 2> /dev/null)" || unit="the process $pid"
+        if [[ "$unit" == emailsquire-fpm.service ]]; then return 0; fi
+        units+="${units:+$'\n'}$unit"
+    done
+    units="$(sort -u <<< "${units:-a process that ss does not name}")"
+    unit="$units"
+    file="$(show_unit FragmentPath "$unit")" || file=''
+    if [[ "$units" == *$'\n'* || ! "$unit" =~ ^[A-Za-z0-9_.-]+\.service$ || "$file" != "/etc/systemd/system/$unit" ]]; then
+        problem "PHP-FPM's socket for the console, $FPM_SOCKET, belongs to $(plain "${units//$'\n'/, }"). Setup starts PHP-FPM for the console as emailsquire-fpm.service, which needs that socket.
+Find the setting with grep -rl $FPM_SOCKET /etc/php /etc/systemd /etc/emailsquire, take it out of that service, and run setup again soon: meanwhile the console does not work."
+        return
+    fi
+    commands='systemctl daemon-reload'
+    if [[ -d "$file.d" && ! -e "$new.d" ]]; then commands="cp -a $file.d $new.d"$'\n'"$commands"; fi
+    if [[ ! -e "$new" ]]; then commands="cp -a $file $new"$'\n'"$commands"; fi
+    problem "PHP-FPM for the console runs as $unit. Setup knows it only as emailsquire-fpm.service, which could not start beside it, because both use $FPM_SOCKET.
+Give your unit that name. The console is away for a moment:
+$(plain_lines <<< "$commands" | sed 's/^/    /')
+    systemctl disable --now $unit
+    systemctl enable --now emailsquire-fpm.service"
+}
+
+# Who runs the server may have turned a unit off, so setup only names it. UNITS_OFF has the reason for each: disabled,
+# stopped, or new if its file was missing. UNITS_MISSING are those that setup installs and turns on. They are in the
+# state file until they are on, so that the next run does not take them for units that somebody turned off.
+#
+# The timer that deletes mail is never turned on here, and not started either: it may catch up on it at once.
+declare -A UNITS_OFF=()
+UNITS_MISSING=()
+PURGE_TIMER=emailsquire-maildir-purge.timer
+look_at_units() {
+    local unit state own
+    UNITS_OFF=() UNITS_MISSING=()
+    [[ "$TAKES_OVER" == yes ]] || return 0
+    own=" $(state_get units) "
+    for unit in "${SERVICES[@]}"; do
+        # It exits with 1 for most of these.
+        state="$(limited systemctl is-enabled -- "$unit" 2> /dev/null)" || true
+        case "$state" in
+            enabled | enabled-runtime)
+                if [[ "$unit" == "$PURGE_TIMER" && "$(show_unit ActiveState "$unit")" != active ]]; then UNITS_OFF[$unit]=stopped; fi
+                ;;
+            masked | masked-runtime) ;; # See find_units.
+            not-found)
+                if [[ "$unit" == "$PURGE_TIMER" ]]; then UNITS_OFF[$unit]=new; else UNITS_MISSING+=("$unit"); fi
+                ;;
+            '') unchecked "Whether $unit is enabled" "systemctl is-enabled $unit" ;;
+            *)
+                if [[ "$unit" == emailsquire-fpm.service ]]; then
+                    note "$unit is disabled. Setup enables it, because the console does not work without it."
+                elif [[ "$unit" != "$PURGE_TIMER" && "$own" == *" $unit "* ]]; then
+                    UNITS_MISSING+=("$unit")
+                else
+                    UNITS_OFF[$unit]=disabled
+                fi
+                ;;
+        esac
+    done
+}
+
+# about_unit_off UNIT: what is not done without it, and how to turn it on.
+about_unit_off() {
+    local start="systemctl enable --now $1" why="$1 is disabled, so setup leaves it off."
+    case "${UNITS_OFF[$1]}" in
+        stopped) start="systemctl start $1" why="$1 is enabled, but it was stopped, so setup does not start it. It starts with the server." ;;
+        new) why="$1 was missing. Setup installs it and leaves it off." ;;
+    esac
+    case "$1" in
+        emailsquire-queue.service) why+=' Without it, no mail of the console is sent, such as invitations and password links, and DNS is not checked.' ;;
+        emailsquire-dkim.timer) why+=' Without it, no DKIM key is created, activated or retired, whatever is done in the console.' ;;
+        emailsquire-maildir.timer) why+=" Without it, the mail of deleted mailboxes is not moved to $TRASH_DIR, and not brought back from there." ;;
+        "$PURGE_TIMER") why+=" Without it, the mail of deleted mailboxes stays in $TRASH_DIR. With it, what is there is deleted for good once it is older than 30 days (or what --retention-days in its service says), and that can begin at once. Look at what is in there first." ;;
+        emailsquire-schedule.timer) why+=' Without it, the mailbox sizes and DNS results in the console are not refreshed, and modules do nothing on time.' ;;
+    esac
+    printf '%s To turn it on: %s' "$why" "$start"
+}
+
+# ---------------------------------------------------------------------------------------------------
 
 preflight() {
     local i text
@@ -1496,6 +1637,8 @@ preflight() {
     check_env
     check_doveadm
     check_selector_map
+    check_fpm_socket
+    look_at_units
     check_web_ports
     check_apache_links
     check_site_name
@@ -1546,7 +1689,7 @@ planned_files() {
 }
 
 show_plan() {
-    local file account difference links='' create=() keep=() admin="${ADMIN_EMAIL:-not given}" start
+    local file account difference links='' create=() keep=() admin="${ADMIN_EMAIL:-not given}" start unit on=() off=()
     while IFS= read -r file; do
         if [[ ! -e "$file" && ! -L "$file" ]]; then
             create+=("$file")
@@ -1594,8 +1737,9 @@ show_plan() {
     if ((${#keep[@]} > 0)); then say '' 'These exist already. What you have changed in them is kept:' "${keep[@]/#/  }"; fi
 
     # diff exits 1 when there is a difference. Without the lines around it, because they are the owner's.
+    # awk ends the last line, which would count as a change if it has no end.
     difference="$(edited_dkim_conf | diff -U 0 --label "$DKIM_CONF" --label "$DKIM_CONF (after setup)" \
-        "$([[ -e "$DKIM_CONF" ]] && echo "$DKIM_CONF" || echo /dev/null)" - | plain_lines)" || true
+        <(if [[ -e "$DKIM_CONF" ]]; then awk '{ print }' "$DKIM_CONF"; fi) - | plain_lines)" || true
     if [[ "$MAP_IN_USE" != "$OUR_MAP" ]]; then
         say '' 'Change one file that does not belong to EmailSquire, so that rspamd reads the DKIM selectors where the console can update them.' \
             'The file as it is now is copied to /var/backups/emailsquire first.' "$difference"
@@ -1606,12 +1750,16 @@ show_plan() {
         if ((${#NEW_MODULES[@]} > 0)); then links+="${links:+ }Enable the Apache modules that it needs: ${NEW_MODULES[*]}"; fi
     fi
     if [[ -n "$links" ]]; then say '' "$links"; fi
+    for unit in "${SERVICES[@]}"; do
+        if [[ -v "UNITS_OFF[$unit]" ]]; then off+=("$(about_unit_off "$unit")"); else on+=("$unit"); fi
+    done
     start="Enable and start EmailSquire's own services"
     if [[ "$INSTALL_KIND" != new ]]; then
         start+='. Those that run already are restarted if something has changed that they read only then, or if setup has never started them'
     fi
     say '' 'Reload dovecot, rspamd, apache2 and fail2ban where something changes. They keep running meanwhile.' \
         "Check everything with EmailSquire's own doctor before Apache serves the console." \
-        "$start:" "${SERVICES[@]/#/  }"
+        "$start:" "${on[@]/#/  }"
+    if ((${#off[@]} > 0)); then say '' 'Leave these off:' "${off[@]/#/  - }"; fi
     if ((${#NOTES[@]} > 0)); then say '' 'Please note:' "${NOTES[@]/#/  - }"; fi
 }

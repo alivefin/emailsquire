@@ -423,7 +423,25 @@ nobody_gets_in() {
     assert_not_contains "$OUT" "$DONE"
     says 'could not see the console' "$ADMIN_HOST" 'status 403'
     assert_contains "$(< "$STATE_FILE")" state=tarball
+    says 'may refuse everybody' error.log
     changes_nothing run
+
+    echo '-- everybody is refused, and the only list of addresses is for something else'
+    cp -p "$file" "$STATE_DIR/closed"
+    sed -i -e 's/Require ip .*/Require all granted/' \
+        -e 's#^</VirtualHost>#<Location /server-status>\n    Require local\n</Location>\n&#' "$file"
+    echo '<Location />
+    Require all denied
+</Location>' > /etc/apache2/conf-enabled/zz-closed.conf
+    sed -i '/<Location \/>/,/<\/Location>/d' "$file"
+    reload_apache
+    assert_eq '403 403' "$(status_of /) $(status_of /api/v1/portal/me)"
+    run
+    assert_not_contains "$OUT" "$DONE"
+    says 'may refuse everybody' error.log
+    rm /etc/apache2/conf-enabled/zz-closed.conf
+    cp -p "$STATE_DIR/closed" "$file"
+    reload_apache
 
     echo '-- Apache may not read the release, which is a 403 as well'
     chmod 0700 "$RELEASE_DIR/public"
