@@ -93,6 +93,8 @@ service_changes() {
 # changes_nothing COMMAND...: no file, unit or database, and no service was restarted or reloaded.
 changes_nothing() {
     local before state end
+    # The first run of this helper, a minute after the installation, makes its lock file.
+    if [[ ! -e /var/lib/rspamd/dkim/.emailsquire-dkim.lock ]]; then systemctl start emailsquire-dkim.service 2> /dev/null || true; fi
     before="$(snapshot)"
     state="$(running_state)"
     end="$(journal_end)"
@@ -135,7 +137,8 @@ make_cert() {
 in_days() { date -u -d "$1" +%Y%m%d%H%M%SZ; }
 
 # certbot_does WHAT [CERT]: what the stand-in does from now on; it hands out $CERTS/CERT, or "good". It notes how
-# it was called, and whether it has the terminal and setup's lock.
+# it was called, and whether it has the terminal and setup's lock. Like the real one (4.0.0) for `certonly --apache`, it
+# notes Apache as the installer, which it reloads after each renewal.
 certbot_does() {
     printf 'what=" %s " cert=%s S=%s LIVE=%s\n' "$1" "$CERTS/${2:-good}" "$STATE_DIR" "$LIVE_DIR" > "$CERTBOT"
     cat >> "$CERTBOT" <<'TEXT'
@@ -146,6 +149,24 @@ if [[ "$what" == *" asks "* ]]; then read -rp "Do you agree to the terms? " answ
 if [[ "$what" == *" fails "* ]]; then echo "Some challenges have failed." >&2; exit 1; fi
 apache2ctl -t || exit 1
 mkdir -p $LIVE; cp $cert.crt $LIVE/fullchain.pem; cp $cert.key $LIVE/privkey.pem
+mkdir -p /etc/letsencrypt/renewal
+cat > /etc/letsencrypt/renewal/${LIVE##*/}.conf <<END
+# renew_before_expiry = 30 days
+version = 4.0.0
+archive_dir = /etc/letsencrypt/archive/${LIVE##*/}
+cert = $LIVE/cert.pem
+privkey = $LIVE/privkey.pem
+chain = $LIVE/chain.pem
+fullchain = $LIVE/fullchain.pem
+
+# Options used in the renewal process
+[renewalparams]
+account = 00000000000000000000000000000000
+authenticator = apache
+installer = apache
+server = https://acme-v02.api.letsencrypt.org/directory
+key_type = ecdsa
+END
 if [[ "$what" == *" stops-postfix "* ]]; then postfix stop; fi
 TEXT
 }

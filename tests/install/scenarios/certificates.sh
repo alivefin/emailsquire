@@ -27,7 +27,21 @@ apache_reads() { stat -c '%i %.Y' /run/apache2/apache2.pid; }
 # What somebody gets who opens the server by its address.
 by_address() { curl -q -sk --max-time 30 --noproxy '*' "$1://$OWN_ADDRESS/api/v1/me" -w ' %{http_code}'; }
 # The commands that setup has printed, as the owner would run them.
-commands() { grep -E '^ +(cd /etc/apache2 |a2dissite |systemctl |printf )' <<< "$OUT" | sed 's/^ *//'; }
+commands() { grep -E '^ +(cd /etc/apache2 |a2dissite |a2ensite |systemctl |printf |sed )' <<< "$OUT" | sed 's/^ *//'; }
+WEBMAIL_TLS="SSLEngine on
+SSLCertificateFile $CERT_DIR/mail.example.test.crt
+SSLCertificateKeyFile $CERT_DIR/mail.example.test.key"
+WEBMAIL_ALIAS='Alias /webmail /var/www/webmail
+<Directory /var/www/webmail>
+Require all granted
+</Directory>'
+# webmail_answers http|https: at its own name.
+webmail_answers() {
+    local port=80
+    if [[ "$1" == https ]]; then port=443; fi
+    [[ "$(curl -q -sk --max-time 30 --noproxy '*' --resolve "mail.example.test:$port:$OWN_ADDRESS" \
+        "$1://mail.example.test/webmail/" -w ' %{http_code}')" == *apache2handler*200 ]]
+}
 
 certificates() {
     local name
@@ -36,6 +50,10 @@ certificates() {
     # Nothing is wrong with it for `apache2ctl -t`, and then Apache ends.
     make_cert weak "$ADMIN_HOST" -days 60 -newkey rsa:1024
     make_cert soon "$ADMIN_HOST" -not_after "$(in_days '+20 hours')"
+    # One that is not self-signed, and its issuer with two certificates for the same key.
+    make_cert issuer ca.example.test -days 60
+    openssl x509 -in "$CERTS/issuer.crt" -signkey "$CERTS/issuer.key" -days 90 -out "$CERTS/issuer-new.crt" 2> /dev/null
+    make_cert issued "$ADMIN_HOST" -days 60 -CA "$CERTS/issuer.crt" -CAkey "$CERTS/issuer.key"
     cat "$CERTS"/*.crt > "$CA_FILE"
 }
 
@@ -97,13 +115,144 @@ default_site() {
     within_seconds 15 webmail_has_the_address
     changes_nothing completes run_setup "${CERTBOT_OPTIONS[@]}"
 }
+
+# webmail_would_be_lost SCHEME TEXT...: the webmail answers at its own name. Setup would take that away, so it refuses
+# and says each TEXT. After the commands that it prints, it installs the site and the webmail still answers.
+webmail_would_be_lost() {
+    local before
+    systemctl reload apache2
+    within_seconds 15 webmail_answers "$1"
+    before="$(snapshot)"
+    stops 3 run_setup "${CERTBOT_OPTIONS[@]}"
+    says 'The console would take the place' 'Nothing was changed.' "${@:2}"
+    assert_same_snapshot "$before" "$(snapshot)"
+    bash -ec "$(commands)"
+    within_seconds 15 webmail_answers "$1"
+    completes run_setup "${CERTBOT_OPTIONS[@]}"
+    webmail_answers "$1" || fail "the webmail does not answer at its own name any more ($1)"
+    assert_not_contains "$OUT" 'IP address'
+    assert_served good
+    changes_nothing completes run_setup "${CERTBOT_OPTIONS[@]}"
+}
+# The server as it would be without the console, and with no site on port 80.
+without_sites() {
+    a2dissite -q emailsquire.conf
+    rm -f /etc/apache2/sites-enabled/* /etc/apache2/sites-available/000-rest-* /etc/apache2/conf-enabled/webmail.conf
+}
+
+# Apache prefers a site on *:80 to everything else that answers on port 80. If there was none, the console's is the
+# only one, and gets the visitors of the webmail's own name too.
+other_layouts() {
+    local apache=/etc/apache2 saved="$STATE_DIR/sites-enabled"
+    cp -a "$apache/sites-enabled" "$saved"
+
+    echo '-- no site on port 80, where the webmail is an alias for all sites'
+    without_sites
+    echo "$WEBMAIL_ALIAS" > "$apache/conf-enabled/webmail.conf"
+    ln -s ../sites-available/000-webmail-le-ssl.conf "$apache/sites-enabled/000-webmail-le-ssl.conf"
+    webmail_would_be_lost http 'port 80' 'main configuration'
+
+    echo '-- and with the rules of mod_rewrite, which a site does not take over by itself'
+    without_sites
+    printf '%s\n' 'RewriteEngine on' 'RewriteRule ^/webmail/$ /var/www/webmail/index.php [L]' '<Directory /var/www/webmail>' \
+        'Require all granted' '</Directory>' > "$apache/conf-enabled/webmail.conf"
+    ln -s ../sites-available/000-webmail-le-ssl.conf "$apache/sites-enabled/000-webmail-le-ssl.conf"
+    webmail_would_be_lost http 'port 80' 'main configuration'
+
+    echo '-- a site for all ports'
+    without_sites
+    printf '%s\n' '<VirtualHost *>' 'ServerName mail.example.test' "$WEBMAIL_ALIAS" '</VirtualHost>' > "$apache/sites-available/webmail-all.conf"
+    a2ensite -q webmail-all
+    ln -s ../sites-available/000-webmail-le-ssl.conf "$apache/sites-enabled/000-webmail-le-ssl.conf"
+    webmail_would_be_lost http 'port 80' "$apache/sites-enabled/webmail-all.conf"
+    rm "$apache/sites-available/000-webmail-all.conf"
+
+    echo '-- no site on port 443, where the main configuration has the certificate'
+    without_sites
+    printf '%s\n' "$WEBMAIL_TLS" "$WEBMAIL_ALIAS" > "$apache/conf-enabled/webmail.conf"
+    printf '%s\n' '<VirtualHost *:80>' 'SSLEngine off' '</VirtualHost>' > "$apache/sites-enabled/000-plain.conf"
+    webmail_would_be_lost https 'port 443' 'main configuration'
+
+    echo '-- a site for all ports, with a certificate'
+    without_sites
+    printf '%s\n' '<VirtualHost _default_:*>' 'ServerName mail.example.test' "$WEBMAIL_TLS" "$WEBMAIL_ALIAS" '</VirtualHost>' \
+        > "$apache/sites-enabled/webmail-all.conf"
+    printf '%s\n' '<VirtualHost *:80>' '</VirtualHost>' > "$apache/sites-enabled/000-plain.conf"
+    webmail_would_be_lost https 'port 443' "$apache/sites-enabled/webmail-all.conf"
+
+    echo '-- Apache listens on port 443 without HTTPS, so there is nothing to lose'
+    without_sites
+    ln -s ../sites-available/000-webmail.conf "$apache/sites-enabled/000-webmail.conf"
+    systemctl reload apache2
+    sleep 1
+    completes run_setup "${CERTBOT_OPTIONS[@]}"
+
+    echo '-- one file has both sites, and its name comes after ours'
+    without_sites
+    printf '%s\n' '<VirtualHost *:80>' 'ServerName mail.example.test' "$WEBMAIL_ALIAS" '</VirtualHost>' '<VirtualHost *:443>' \
+        'ServerName mail.example.test' "$WEBMAIL_TLS" "$WEBMAIL_ALIAS" '</VirtualHost>' > "$apache/sites-enabled/webmail.conf"
+    systemctl reload apache2
+    run_setup "${CERTBOT_OPTIONS[@]}" --dry-run
+    assert_eq 0 "$RC"
+    says 'webmail.conf (port 80), webmail.conf (port 443)'
+    assert_eq 1 "$(commands | grep -c 'mv -n')"
+
+    echo '-- such a file includes it from elsewhere'
+    install -d "$apache/own"
+    mv "$apache/sites-enabled/webmail.conf" "$apache/own/mail.conf"
+    echo 'Include /etc/apache2/own/*.conf' > "$apache/sites-enabled/webmail.conf"
+    systemctl reload apache2
+    run_setup "${CERTBOT_OPTIONS[@]}" --dry-run
+    assert_eq 0 "$RC"
+    says 'mail.conf (port 80), mail.conf (port 443)'
+    assert_eq 1 "$(commands | grep -c 'mv -n')"
+    bash -ec "$(commands)"
+    completes run_setup "${CERTBOT_OPTIONS[@]}"
+    assert_not_contains "$OUT" 'IP address'
+    assert_not_contains "$(by_address https)" unauthenticated
+    within_seconds 15 webmail_answers http
+    within_seconds 15 webmail_answers https
+
+    echo '-- apache2.conf reads it after sites-enabled'
+    without_sites
+    cp "$apache/apache2.conf" "$STATE_DIR/apache2.conf"
+    echo 'Include own/mail.conf' >> "$apache/apache2.conf"
+    run_setup "${CERTBOT_OPTIONS[@]}" --dry-run
+    assert_eq 0 "$RC"
+    says 'mail.conf (port 80), mail.conf (port 443)' "If you want $apache/own/mail.conf to stay the first"
+    assert_not_contains "$OUT" 'mv -n'
+    cp "$STATE_DIR/apache2.conf" "$apache/apache2.conf"
+
+    echo '-- apache2.conf names sites-enabled with its whole path, which a copy of the configuration cannot follow'
+    mv "$apache/own/mail.conf" "$apache/sites-enabled/webmail.conf"
+    sed -i "s#^IncludeOptional sites-enabled/#IncludeOptional $apache/sites-enabled/#" "$apache/apache2.conf"
+    run_setup "${CERTBOT_OPTIONS[@]}" --dry-run
+    assert_eq 0 "$RC"
+    says 'webmail.conf (port 80), webmail.conf (port 443)' 'mv -n sites-enabled/webmail.conf'
+    cp "$STATE_DIR/apache2.conf" "$apache/apache2.conf"
+
+    without_sites
+    rm -r "$apache/own" "$apache/sites-enabled"
+    cp -a "$saved" "$apache/sites-enabled"
+    systemctl reload apache2
+    sleep 1
+    changes_nothing completes run_setup "${CERTBOT_OPTIONS[@]}"
+}
 webmail_has_the_address() {
     [[ "$(by_address https)" == *404 && "$(by_address http)" == *404 ]]
 }
 
 renewals() {
-    local calls reads
-    echo '-- nothing reloads Apache after a renewal'
+    local calls reads renewal="/etc/letsencrypt/renewal/$ADMIN_HOST.conf"
+    echo '-- certbot reloads Apache itself for a certificate that it got for our command'
+    completes run_setup "${CERTBOT_OPTIONS[@]}"
+    assert_not_contains "$OUT" 'goes on with the old one'
+
+    echo '-- but not for one that it got in another way'
+    sed -i 's/^installer = apache$/installer = None/' "$renewal"
+    completes run_setup "${CERTBOT_OPTIONS[@]}"
+    says 'goes on with the old one'
+    rm "$renewal"
     completes run_setup "${CERTBOT_OPTIONS[@]}"
     says 'goes on with the old one' 'refuse the console' "$(date -u -d "$(openssl x509 -in "$CERTS/good.crt" -noout -enddate | cut -d = -f 2)" +%F)" "$HOOK"
     bash -ec "$(commands)"
@@ -127,7 +276,7 @@ renewals() {
     echo '-- only the chain is another one'
     cat "$CERTS/second.crt" "$CERTS/good.crt" > "$LIVE_DIR/fullchain.pem"
     completes run_setup "${CERTBOT_OPTIONS[@]}"
-    assert_eq 2 "$(openssl s_client -connect "$OWN_ADDRESS:443" -servername "$ADMIN_HOST" -showcerts < /dev/null 2> /dev/null | grep -c 'BEGIN CERTIFICATE')"
+    assert_eq 2 "$(served_certificates)"
     changes_nothing completes run_setup "${CERTBOT_OPTIONS[@]}"
 
     echo '-- it expires soon, so setup gets another one'
@@ -145,6 +294,35 @@ renewals() {
     completes run_setup "${CERTBOT_OPTIONS[@]}"
     assert_served second
     changes_nothing completes run_setup "${CERTBOT_OPTIONS[@]}"
+}
+
+# Apache adds the issuer itself if it knows it, so visitors get more than the file has.
+chain_by_apache() {
+    local conf=/etc/apache2/conf-enabled/issuer.conf
+    echo "SSLCACertificateFile $CERTS/issuer.crt" > "$conf"
+    put_own issued
+    completes run_setup "${OWN_OPTIONS[@]}"
+    systemctl reload apache2
+    sleep 1
+    assert_eq 2 "$(served_certificates)"
+    changes_nothing completes run_setup "${CERTBOT_OPTIONS[@]}"
+
+    echo '-- another certificate of the issuer'
+    cat "$CERTS/issued.crt" "$CERTS/issuer.crt" > "$OWN.crt"
+    completes run_setup "${CERTBOT_OPTIONS[@]}"
+    cat "$CERTS/issued.crt" "$CERTS/issuer-new.crt" > "$OWN.crt"
+    local reads
+    reads="$(apache_reads)"
+    completes run_setup "${CERTBOT_OPTIONS[@]}"
+    [[ "$reads" != "$(apache_reads)" ]] || fail 'Apache still has the old chain'
+    changes_nothing completes run_setup "${CERTBOT_OPTIONS[@]}"
+
+    rm "$conf"
+    put_own second
+    completes run_setup "${CERTBOT_OPTIONS[@]}"
+}
+served_certificates() {
+    openssl s_client -connect "$OWN_ADDRESS:443" -servername "$ADMIN_HOST" -showcerts < /dev/null 2> /dev/null | grep -c 'BEGIN CERTIFICATE'
 }
 
 failed_reloads() {
@@ -373,7 +551,7 @@ installed() {
     delete_john
     certificates
     local step
-    for step in default_site renewals failed_reloads certbots_is_gone own_one_is_gone; do
+    for step in default_site other_layouts renewals chain_by_apache failed_reloads certbots_is_gone own_one_is_gone; do
         printf -- '--- %s\n' "$step"
         "$step"
     done

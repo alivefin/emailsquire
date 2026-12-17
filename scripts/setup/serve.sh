@@ -288,9 +288,11 @@ Or use a certificate that you have: --cert=FILE --key=FILE"
     check_renewal
 }
 
-# Apache reads a certificate only when it is started or reloaded.
+# Apache reads a certificate only when it is started or reloaded. certbot does that after a renewal if it has Apache as
+# the installer, which `certbot certonly --apache` also notes.
 check_renewal() {
     local dir=/etc/letsencrypt end
+    if grep -qsE '^[[:space:]]*installer[[:space:]]*=[[:space:]]*apache[[:space:]]*$' "$dir/renewal/$ADMIN_HOST.conf"; then return 0; fi
     if grep -qsE '^[^#]*hook.*apache' "$dir/cli.ini" "$dir/renewal/$ADMIN_HOST.conf" \
         || grep -rqsE '^[^#]*apache' "$dir/renewal-hooks/deploy" "$dir/renewal-hooks/post"; then return 0; fi
     end="$(limited openssl x509 -in "$LIVE_CERT" -noout -enddate)" && end="$(date -u -d "${end#notAfter=}" +%F)" || end='its last day'
@@ -565,12 +567,14 @@ certificates() {
         /-----END [A-Z0-9 ]*CERTIFICATE-----/ { if (on) print text; on = 0 }
         on { gsub(/[ \t\r]/, ""); text = text $0 }'
 }
-# serves_certificate FILE: visitors of the console get what is in FILE, with its chain.
+# serves_certificate FILE: visitors of the console get what is in FILE, with its chain. They may get more: if FILE has no
+# chain, Apache adds the issuers that it knows from SSLCACertificateFile.
 serves_certificate() {
-    local address="$CONSOLE_ADDRESS" served
+    local address="$CONSOLE_ADDRESS" served wanted
     if [[ "$address" == *:* ]]; then address="[$address]"; fi
     served="$(limited openssl s_client -connect "$address:443" -servername "$ADMIN_HOST" -showcerts < /dev/null 2> /dev/null | certificates)" || true
-    [[ -n "$served" && "$served" == "$(certificates < "$1")" ]]
+    wanted="$(certificates < "$1")"
+    [[ -n "$wanted" && "$served"$'\n' == "$wanted"$'\n'* ]]
 }
 certificate_was_reloaded() {
     # With its exit code, which can say that Apache has ended.

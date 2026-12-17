@@ -835,38 +835,172 @@ $(printf '    %s\n' "${bound[@]}" | sort -u)
 The console's site is for all addresses (*:80 and *:443), and Apache would never show it to visitors of that address. Change the address in that site's <VirtualHost> line to *, such as <VirtualHost *:443>, or install EmailSquire by hand."
     fi
     if ((${#PROBLEMS[@]} == before)); then passed "no other Apache site uses $ADMIN_HOST"; fi
-    check_default_site
+    # Until that site is for all addresses, what Apache serves on them says nothing about the result.
+    if ((${#bound[@]} == 0)); then check_default_site; fi
 }
 
-# Who opens the server by its IP address, or by a name that no site has, gets the first site that Apache reads. Ours
-# would be that one if the names of the others come later in the alphabet. DEFAULT_LOST are those that lose the role.
+# Sets SITES_WITH_OURS to site_names' list as it would be with our site, or fails. Apache says it for a private copy of
+# its configuration, where an empty site has the place of ours: the order in which it reads files is its own business.
+SITES_WITH_OURS=''
+list_sites_with_ours() {
+    local copy="$WORK_DIR/apache2" dump='' port
+    SITES_WITH_OURS=''
+    make_work_dir
+    # A link could lead back to the real directory, where nothing may be written now.
+    if copy_apache && [[ ! -L "$copy" && ! -L "$copy/sites-enabled" ]]; then
+        for port in 80 443; do
+            printf '<VirtualHost *:%s>\nServerName emailsquire-setup.invalid\n</VirtualHost>\n' "$port"
+        done > "$copy/sites-enabled/${SITE_LINK##*/}"
+        dump="$(limited env -i PATH="$PATH" APACHE_CONFDIR="$copy" apache2ctl -t -D DUMP_VHOSTS 2> /dev/null)" || dump=''
+    fi
+    remove_work_dir
+    # It is not there if the configuration names /etc/apache2/sites-enabled with its whole path.
+    [[ "$dump" == *emailsquire-setup.invalid* ]] || return 1
+    SITES_WITH_OURS="$(site_names <<< "$dump")"
+}
+
+# read_through FILE: prints the file in sites-enabled that makes Apache read FILE: itself, or one that includes it.
+# Prints nothing if there is none.
+read_through() {
+    local dump
+    dump="$(limited apache2ctl -t -D DUMP_INCLUDES 2> /dev/null)" || return 0
+    # Each file is below the one that includes it, and further to the right.
+    FILE="$1" DIRECTORY="${SITE_LINK%/*}/" awk '
+        !/^ *\([0-9*]+\) / { next }
+        {
+            match($0, /^ */); depth = RLENGTH
+            path = $0; sub(/^ *\([0-9*]+\) /, "", path)
+            if (through != "" && depth <= level) through = ""
+            if (through == "" && index(path, ENVIRON["DIRECTORY"]) == 1) { through = path; level = depth }
+            if (path == ENVIRON["FILE"] && !found) { found = 1; print through }
+        }' <<< "$dump"
+}
+
+# rename_command FILE: prints the command that gives a file in sites-enabled a name that comes before ours.
+rename_command() {
+    local name="${1##*/}" target
+    target="$(readlink "$1" || true)"
+    if [[ "$target" == "../sites-available/$name" || "$target" == "$APACHE_DIR/sites-available/$name" ]]; then
+        printf '    cd /etc/apache2 && a2dissite -q %q && mv -n sites-available/%q sites-available/000-%q && a2ensite -q 000-%q\n' \
+            "$name" "$name" "$name" "$name"
+    else
+        printf '    cd /etc/apache2 && mv -n sites-enabled/%q sites-enabled/000-%q\n' "$name" "$name"
+    fi
+}
+
+# Whether visitors get anything on PORT, although Apache has no site for it. With its module for HTTPS Apache listens
+# on 443, but no browser gets an answer there as long as nothing has a certificate.
+is_answered() {
+    local address out code=0
+    [[ "$1" == 443 ]] || return 0
+    address="$(awk '$4 ~ /:443$/ && /\(\("apache2"/ && !found { found = 1; sub(/:443$/, "", $4); print $4 }' <<< "$LISTENERS")"
+    case "$address" in
+        '') return 1 ;;
+        '*' | 0.0.0.0 | '[::]')
+            address="$(own_addresses)" || address=127.0.0.1
+            address="${address%%$'\n'*}"
+            if [[ "$address" == *:* ]]; then address="[$address]"; fi
+            ;;
+    esac
+    out="$(limited openssl s_client -connect "$address:443" < /dev/null 2> /dev/null)" || code=$?
+    case "$code" in
+        124 | 126 | 127 | 137) unchecked 'Whether Apache already answers on port 443' "openssl s_client -connect $address:443" ;;
+    esac
+    [[ "$out" == *'BEGIN CERTIFICATE'* ]]
+}
+
+# Says which sites lose visitors to ours.
+#
+# If Apache has a site for a port, only those who use an IP address or a name that no site has can end up elsewhere: they
+# get the first site that Apache reads. DEFAULT_LOST are those that lose that role. That is for the owner to decide.
+#
+# If it has none for a port, ours would be the only one and get everybody, also who uses the webmail's own name. So setup
+# does not go on.
 DEFAULT_LOST=()
 check_default_site() {
-    local port file name target commands=''
+    local port file through first commands='' advice='' by_hand='' known=no alone=()
     if [[ -e "$SITE_LINK" || -L "$SITE_LINK" ]]; then return 0; fi
+    if list_sites_with_ours; then known=yes; fi
     for port in 80 443; do
         file="$(awk -F '\t' -v address="*:$port" \
             '$1 == address && $2 == "name" && $3 != "emailsquire-setup.invalid" { print $4; exit }' <<< "$SITES")"
-        # Apache reads the files in the order of their bytes, and so does Bash compare them here. What is not in this
-        # directory comes before it.
-        [[ "$file" == "${SITE_LINK%/*}"/* && "$file" > "$SITE_LINK" ]] || continue
-        name="${file##*/}"
-        DEFAULT_LOST+=("$(plain "$name") (port $port)")
-        [[ "$commands" != *" $(printf '%q' "$name") "* ]] || continue
-        target="$(readlink "$file" || true)"
-        if [[ "$target" == "../sites-available/$name" || "$target" == "$APACHE_DIR/sites-available/$name" ]]; then
-            commands+="$(printf '    cd /etc/apache2 && a2dissite -q %q && mv -n sites-available/%q sites-available/000-%q && a2ensite -q 000-%q' \
-                "$name" "$name" "$name" "$name")"$'\n'
-        else
-            commands+="$(printf '    cd /etc/apache2 && mv -n sites-enabled/%q sites-enabled/000-%q' "$name" "$name")"$'\n'
+        if [[ -z "$file" ]]; then
+            if is_answered "$port"; then alone+=("$port"); fi
+            continue
         fi
+        through="$(read_through "$file")"
+        if [[ "$known" == yes ]]; then
+            first="$(awk -F '\t' -v address="*:$port" '$1 == address && $2 == "name" { print $3; exit }' <<< "$SITES_WITH_OURS")"
+            [[ "$first" == emailsquire-setup.invalid ]] || continue
+        else
+            # Apache reads that directory in the order of the bytes, and so does Bash compare them here.
+            [[ "$through" > "$SITE_LINK" ]] || continue
+        fi
+        DEFAULT_LOST+=("$(plain "${file##*/}") (port $port)")
+        if [[ -z "$through" ]]; then
+            by_hand=$'\n'"If you want $(plain "$file") to stay the first, move the line that makes Apache read it above the one for sites-enabled, in $APACHE_DIR/apache2.conf. Then reload Apache: systemctl reload apache2"
+            continue
+        fi
+        # One file can have the sites for both ports.
+        first="$(rename_command "$through")"
+        [[ $'\n'"$commands" == *$'\n'"$first"$'\n'* ]] || commands+="$first"$'\n'
     done
+    if ((${#alone[@]} > 0)); then refuse_to_be_alone "${alone[@]}"; fi
     if ((${#DEFAULT_LOST[@]} == 0)); then return 0; fi
-    note "Visitors who open this server by its IP address, or by a name that no site has, get the first site that Apache reads. That is now: $(joined "${DEFAULT_LOST[@]}").
-The console's site would come before it, because Apache goes by the names of the files, and ${SITE_CONF##*/} is earlier in the alphabet. So these visitors would see EmailSquire's console. Who uses a name that the other site has still gets that site.
+    if [[ -n "$commands" ]]; then
+        advice="
 If you want to keep that as it is, give the other site a name that comes first. That works before and after the installation:
-$(plain_lines <<< "${commands%$'\n'}")
-    systemctl reload apache2"
+$(plain_lines <<< "$commands    systemctl reload apache2")"
+    fi
+    note "Visitors who open this server by its IP address, or by a name that no site has, get the first site that Apache reads. That is now: $(joined "${DEFAULT_LOST[@]}").
+The console's site would come before it: Apache reads the files in sites-enabled in the order of their names, and ${SITE_CONF##*/} is earlier. So these visitors would see EmailSquire's console. Who uses a name that the other site has still gets that site.$advice$by_hand"
+}
+
+# refuse_to_be_alone PORT...: Apache answers on these ports without a site for them.
+refuse_to_be_alone() {
+    local port ports='' names_port='' sites='' commands='' address kind name file through
+    local files=() seen=$'\n'
+    for port in "$@"; do
+        ports+="${ports:+ and }port $port"
+        names_port+=" *:$port"
+    done
+    while IFS=$'\t' read -r address kind name file; do
+        [[ "$address" == '*:*' && "$kind" == name && "$name" != emailsquire-setup.invalid ]] || continue
+        sites+="    $(plain "$name") in $(plain "$file")"$'\n'
+        if [[ "$seen" == *$'\n'"$file"$'\n'* ]]; then continue; fi
+        seen+="$file"$'\n'
+        files+=("$file")
+        # In each <VirtualHost> line that has an address without a port.
+        commands+="    sed -i --follow-symlinks -E 's/^([[:space:]]*<VirtualHost[[:space:]]+([^>]*[[:space:]])?(\\*|_default_)(:\\*)?([[:space:]][^>]*)?)>/\\1$names_port>/I' $(printf '%q' "$file")"$'\n'
+    done <<< "$SITES"
+
+    if [[ -n "$sites" ]]; then
+        # With names that come first, they also keep the visitors who use no name.
+        seen=$'\n'
+        for file in "${files[@]}"; do
+            through="$(read_through "$file")"
+            if [[ "$through" > "$SITE_LINK" && "$seen" != *$'\n'"$through"$'\n'* ]]; then
+                seen+="$through"$'\n'
+                commands+="$(rename_command "$through")"$'\n'
+            fi
+        done
+        problem "On $ports Apache answers only with sites for all ports:
+${sites%$'\n'}
+The console would take the place of these sites there, whatever name visitors use, because Apache prefers a site that names the port. Whoever opens the webmail by its own name would get EmailSquire's console.
+Name the port in those sites too, and let Apache read them before the console's:
+$(plain_lines <<< "$commands    systemctl reload apache2")"
+        return
+    fi
+    for port in "$@"; do
+        name="000-rest-of-port-$port"
+        # Without that option a site does not take over the rules of mod_rewrite.
+        commands+="    printf '%s\\n' '<VirtualHost *:$port>' 'ServerName rest-of-port-$port.invalid' '<IfModule mod_rewrite.c>' 'RewriteOptions Inherit' '</IfModule>' '</VirtualHost>' > $APACHE_DIR/sites-available/$name.conf"$'\n'
+        commands+="    a2ensite -q $name"$'\n'
+    done
+    problem "On $ports Apache has no site: its main configuration answers there, such as the files in $APACHE_DIR/conf-enabled.
+The console would take the place of that, whatever name visitors use, because Apache prefers a site. Whoever opens the webmail by its own name would get EmailSquire's console.
+Give what answers there now a site of its own, which takes everything from the main configuration:
+$(plain_lines <<< "$commands    systemctl reload apache2")"
 }
 # joined TEXT...: one line with commas.
 joined() { local text; printf -v text ', %s' "$@"; printf '%s' "${text#, }"; }
