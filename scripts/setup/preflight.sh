@@ -1430,6 +1430,14 @@ check_certificate() {
     reason="$(wrong_certificate "$CERT_FILE" "$KEY_FILE")"
     if [[ -n "$reason" ]]; then
         if site_is_kept; then return 0; fi
+        if [[ "$UPGRADE" == yes ]]; then
+            # --upgrade takes neither option, and the upgrade does not need the certificate.
+            reason="The console cannot use its certificate, and an upgrade does not change that. $reason
+After the upgrade, pass others: $CURRENT_LINK/scripts/emailsquire-setup --cert=FILE --key=FILE. To get one with certbot from now on, pass both options empty: --cert= --key="
+            note "$reason"
+            TODO+=("$reason")
+            return 0
+        fi
         problem "The console cannot use its certificate. $reason
 Pass others with --cert=FILE --key=FILE. To get one with certbot from now on, pass both options empty: --cert= --key="
     else

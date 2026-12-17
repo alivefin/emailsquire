@@ -1070,8 +1070,20 @@ say_upgraded() {
         if is_complete "$(dump_file)"; then say "The database as it was before the upgrade is in $(dump_file)"; fi
         if [[ -n "$FROM" && "$FROM" != "$RELEASE_DIR" ]]; then say "The old release is still in $(plain "$FROM"). Nothing uses it any more."; fi
     fi
+    if [[ "$WAY" == on ]] && site_would_change; then
+        TODO+=("This release would change $SITE_CONF, which an upgrade leaves alone. To put the new one in place, run setup of this release without --upgrade: $RELEASE_DIR/$SETUP")
+    fi
     say_saved "$DUMP"
     if ((${#TODO[@]} > 0)); then say '' 'Please note:' "${TODO[@]/#/  - }"; fi
+}
+# Whether a run without --upgrade would replace the console's site: setup has written it, and nobody has changed it since.
+site_would_change() {
+    local state content
+    if has_foreign_link; then return 1; fi
+    state="$(file_state "$SITE_CONF")" || return 1
+    grep -qxF "$state" <<< "$(generated_hashes "$SITE_CONF")" || return 1
+    content="$(site_conf)" || return 1
+    [[ "$(printf '%s\n' "$content" | sha256sum | cut -d ' ' -f 1)" != "$state" ]]
 }
 
 upgrade() {
