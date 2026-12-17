@@ -51,6 +51,24 @@ refused_paste() {
     assert_eq "$before" "$(what_a_paste_changes)"
     says "${@:2}"
 }
+# saved_has ROW...: each is in a file that the last output names, in which the database was saved before the copy was put back.
+saved_has() {
+    local files row
+    mapfile -t files < <(grep -oE "$BACKUPS/upgrade-[A-Za-z0-9._-]+/saved-[0-9-]+\.sql" <<< "$OUT" | sort -u)
+    ((${#files[@]} > 0)) || fail 'no file with the database is named'
+    says 'written since'
+    assert_eq '600 root' "$(stat -c '%a %U' "${files[@]}" | sort -u)"
+    for row in "$@"; do grep -qF "'$row@example.org'" "${files[@]}" || fail "$row is in none of: ${files[*]}"; done
+}
+# with_the_worker_meanwhile ROW: the marker is moved away, the worker runs, the row is written, and the marker is moved back.
+with_the_worker_meanwhile() {
+    mv "$MAINTENANCE" "$STATE_DIR/marker"
+    sleep 1
+    systemctl start "$WORKER"
+    add_row "$1@example.org"
+    systemctl stop "$WORKER"
+    mv "$STATE_DIR/marker" "$MAINTENANCE"
+}
 all_run() { assert_eq "${#OUR_UNITS[@]}" "$(active_units)"; }
 run_has_ended() { flock /run/lock/emailsquire-setup.lock true; }
 
@@ -131,6 +149,34 @@ blocks_out_of_date() {
     runs_on "$OLD_DIR"
     all_run
     has_row one@example.org
+    has_row two@example.org
+}
+
+# The copy lacks what was written while somebody had moved the marker away, so the commands save the database first.
+pasted_after_a_row() {
+    echo '-- the database cannot be saved before the copy is put back'
+    local commands
+    fails_off
+    commands="$(commands_after "$BACK")"
+    with_the_worker_meanwhile moved
+    stub /usr/bin/mariadb-dump 'exit 5'
+    refused_paste "$commands" 'Nothing was changed' 'could not be saved'
+    unstub
+    stub /usr/bin/mariadb-dump "echo '-- half of it'"
+    refused_paste "$commands" 'Nothing was changed' 'could not be saved'
+    unstub
+    stub /usr/bin/df "printf 'Avail\n1000\n'"
+    refused_paste "$commands" 'Nothing was changed' 'room' "$BACKUPS"
+    unstub
+    is_off
+    has_row moved@example.org
+    assert_eq emailsquire.sql "$(ls "${DUMP%/*}")"
+    echo '-- and then it can'
+    paste_in "$commands"
+    assert_eq 0 "$RC"
+    saved_has moved one two
+    runs_on "$OLD_DIR"
+    all_run
     has_row two@example.org
 }
 
@@ -266,7 +312,7 @@ copy_out_of_date() {
     all_run
 }
 
-# The owner may put a marker back that somebody has removed, unless EmailSquire has run since.
+# EmailSquire has run since the copy was made. What setup notices it refuses, until the owner says that this may be lost.
 marker_put_back() {
     echo '-- EmailSquire has run without the marker while the database was half changed'
     RELEASE_DIR=$RELEASES/v99.1.0
@@ -286,11 +332,140 @@ marker_put_back() {
     follow 'may be lost'
     assert_eq 0 "$RC"
     goes_back 0
+    saved_has five six
     has_row five@example.org
+    all_run
+
+    echo '-- the same, and the marker itself is put back'
+    RELEASE_DIR=$RELEASES/v99.1.0
+    fails_off
+    with_the_worker_meanwhile a
+    goes_back 3
+    says "$WORKER" 'lacks what was written since'
+    has_row a@example.org
+    follow 'may be lost'
+    assert_eq 0 "$RC"
+    goes_back 0
+    saved_has a
+    all_run
+
+    echo '-- what has run is a background job'
+    RELEASE_DIR=$RELEASES/v99.1.0
+    fails_off
+    rm "${MAINTENANCE:?}"
+    sleep 1
+    systemctl start emailsquire-schedule.service
+    add_row c@example.org
+    touch "$MAINTENANCE"
+    goes_back 3
+    says emailsquire-schedule.service
+    follow 'may be lost'
+    goes_back 0
+    saved_has c
     all_run
 }
 
-# systemd forgets at a restart what has run before it.
+# systemd may have forgotten that a unit ran, if it is disabled. Then nothing but the saved database has the row.
+unit_is_forgotten() {
+    echo '-- what has run is a unit that is disabled'
+    RELEASE_DIR=$RELEASES/v99.1.0
+    systemctl disable "$WORKER"
+    fails_off
+    rm "${MAINTENANCE:?}"
+    sleep 1
+    systemctl start "$WORKER"
+    add_row b@example.org
+    systemctl stop "$WORKER"
+    touch "$MAINTENANCE"
+    goes_back 0
+    saved_has b
+    systemctl enable "$WORKER"
+    all_run
+}
+
+not_saved() {
+    echo '-- the database cannot be saved before the way back'
+    local before tables="SELECT TABLE_NAME, CREATE_TIME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'emailsquire'"
+    RELEASE_DIR=$RELEASES/v99.1.0
+    fails_off
+    before="$(mariadb -NBe "$tables")"
+    stub /usr/bin/mariadb-dump 'exit 5'
+    goes_back 1
+    unstub
+    says 'Saving the database' 'EmailSquire is off' "$RELEASE_DIR/scripts/emailsquire-setup --upgrade"
+    is_off
+    stub /usr/bin/df "printf 'Avail\n1000\n'"
+    goes_back 3
+    unstub
+    says room "$BACKUPS" 'EmailSquire is off'
+    is_off
+    assert_eq "$before" "$(mariadb -NBe "$tables")"
+    echo '-- a run was stopped after it had dropped the database, so there is nothing to save'
+    mariadb -e 'DROP DATABASE emailsquire'
+    goes_back 0
+    assert_not_contains "$OUT" 'Saving the database'
+    has_row one@example.org
+    all_run
+}
+
+# The old version has written to the database after it was put back, and then the copy is out of date again.
+way_back_killed_late() {
+    echo '-- the way back is killed after the database was put back, and the old version runs without the marker'
+    RELEASE_DIR=$RELEASES/v99.1.0
+    fails_off
+    RELEASE_DIR=$RELEASES/v99.0.0
+    killed_when_it_says 'Checking with doctor whether' --upgrade
+    run_has_ended
+    is_off
+    grep -qx migration=none "$STATE_FILE" || fail 'it came too early'
+    mv "$MAINTENANCE" "$STATE_DIR/marker"
+    sleep 1
+    systemctl start "${OUR_UNITS[@]}"
+    add_row late@example.org
+    mv "$STATE_DIR/marker" "$MAINTENANCE"
+    RELEASE_DIR=$RELEASES/v99.1.0
+    fails_off
+    assert_not_contains "$OUT" 'Keeping the copy'
+    goes_back 0
+    has_row late@example.org
+    all_run
+}
+
+# A failure before a migration starts the old version again, also if it did not run wholly before.
+fails_after_the_way_back() {
+    echo '-- an upgrade after a way back that ended with a service that did not start'
+    RELEASE_DIR=$RELEASES/v99.1.0
+    fails_off
+    does_not_start "$WORKER"
+    goes_back 1
+    starts_again "$WORKER"
+    RELEASE_DIR=$RELEASES/v99.1.0
+    probe ''
+    stub /usr/bin/mariadb-dump 'exit 5'
+    upgrade
+    unstub
+    assert_eq 1 "$RC"
+    says 'stopped before it changed the database' 'v99.0.0 is running again'
+    runs_on "$RELEASES/v99.0.0"
+    all_run
+}
+
+# What is printed ends up in a shell.
+name_with_a_quote() {
+    echo '-- a release with a quote in its name, while an upgrade is unfinished'
+    RELEASE_DIR=$RELEASES/v99.1.0
+    fails_off
+    cp -al "$RELEASE_DIR" "$RELEASES/v99'2"
+    RELEASE_DIR="$RELEASES/v99'2"
+    upgrade
+    assert_eq 3 "$RC"
+    assert_not_contains "$OUT" "v99'2/scripts/emailsquire-setup --upgrade"
+    says "$RELEASES/v99.1.0/scripts/emailsquire-setup --upgrade"
+    rm -r "${RELEASES:?}/v99'2"
+    goes_back 0
+}
+
+# systemd forgets at a restart what has run before it, so only the saved database has the row.
 half_changed_before_the_restart() {
     echo '-- EmailSquire has run without the marker, and then the server restarts'
     RELEASE_DIR=$RELEASES/v99.1.0
@@ -304,23 +479,20 @@ half_changed_before_the_restart() {
 half_changed_after_the_restart() {
     RELEASE_DIR=$RELEASES/v99.1.0
     is_off
-    changes_nothing upgrade
-    assert_eq 3 "$RC"
-    says 'was made by somebody else' 'has restarted' 'lacks what was written since'
-    has_row seven@example.org
-    follow 'put it back and run the upgrade again'
-    assert_eq 0 "$RC"
     goes_back 0
+    saved_has seven
     has_row three@example.org
     all_run
 }
 
 back_with_units_off() {
     echo '-- units are disabled before the way back, and one runs that no release knows'
-    local unit other=emailsquire-other.service
+    local unit other=emailsquire-other.service job=emailsquire-once.service
+    # This one counts as active when it has ended.
+    printf '[Unit]\nDescription=Of the owner\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n' > "$UNITS/$job"
     printf '[Unit]\nDescription=Of another release\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' > "$UNITS/$other"
     systemctl daemon-reload
-    systemctl enable --now "$other"
+    systemctl enable --now "$other" "$job"
     RELEASE_DIR=$RELEASES/v99.1.0
     fails_off
     assert_eq 'enabled inactive' "$(states_of "$other")"
@@ -335,8 +507,9 @@ back_with_units_off() {
     assert_eq 'enabled active' "$(states_of "$other")"
     says "$PURGE is disabled" "$WORKER is disabled"
     systemctl enable --now "$PURGE" "$WORKER"
-    systemctl disable --now "$other"
-    rm "${UNITS:?}/${other:?}"
+    assert_eq 'enabled active' "$(states_of "$job")"
+    systemctl disable --now "$other" "$job"
+    rm "${UNITS:?}/${other:?}" "${UNITS:?}/${job:?}"
     systemctl daemon-reload
 }
 
@@ -377,6 +550,17 @@ in_parts() {
     echo '-- the copy of the database is private, and what is written after it is not'
     library "timeout() { :; }; write_dump $STATE_DIR/private; umask"
     assert_eq '0022 600' "$OUT $(stat -c %a "$STATE_DIR/private")"
+    echo '-- the database that was saved goes with the copy, and not before'
+    local number all="$STATE_DIR/copies"
+    for number in 1 2 3 4 5 6; do
+        install -D /dev/null "$all/upgrade-v$number/emailsquire.sql"
+        touch -d "2026-01-0$number" "$all/upgrade-v$number/emailsquire.sql"
+        touch "$all/upgrade-v$number/saved-1.sql"
+    done
+    library "BACKUP_ROOT=$all; DUMP=$all/upgrade-v6; prune_dumps"
+    assert_eq 0 "$RC"
+    assert_eq '2 3 4 5 6' "$(cd "$all" && printf '%s\n' */saved-1.sql | tr -dc '2-9\n' | paste -s -d ' ')"
+    [[ ! -e "$all/upgrade-v1" ]] || fail 'the oldest one is still there'
 }
 
 after_v0_2_0() {
@@ -388,6 +572,7 @@ after_v0_2_0() {
     first="$(commands_after "$BACK")"
     pasted_twice
     blocks_out_of_date "$first"
+    pasted_after_a_row
     refused_while_off
     turned_off_meanwhile
     extract_release v99.1.0 "$FIRST_PROBE" "$SECOND_PROBE" > /dev/null
@@ -398,6 +583,11 @@ after_setup() {
     half_changed_after_the_restart
     copy_out_of_date
     marker_put_back
+    unit_is_forgotten
+    not_saved
+    way_back_killed_late
+    fails_after_the_way_back
+    name_with_a_quote
     back_with_units_off
     names_and_new_units
     in_parts
