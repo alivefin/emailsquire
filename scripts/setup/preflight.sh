@@ -469,7 +469,37 @@ check_doveadm() {
     else
         problem "DOVEADM_URL in $ENV_FILE is not an address on this server such as http://127.0.0.1:8080/doveadm/v1. emailsquire-setup supports only that; see section 9 of the install guide."
     fi
-    if [[ ! -v "BROKEN[dovecot]" ]]; then check_doveadm_key; fi
+    if [[ ! -v "BROKEN[dovecot]" ]]; then
+        check_doveadm_key
+        check_dovecot_log
+    fi
+}
+
+# Whether step_dovecot will write our file. Also "no" if that cannot be known here: the step looks again.
+will_write_dovecot_conf() {
+    local state content
+    state="$(file_state "$DOVECOT_CONF")" || return 1
+    if [[ "$state" == - ]]; then return 0; fi
+    # Not ours, or the owner has changed it.
+    grep -qxF "$state" <<< "$(generated_hashes "$DOVECOT_CONF")" || return 1
+    # A new .env gets a new key, which this file does not have.
+    has_env || return 0
+    [[ -n "$DOVEADM_PORT" ]] && read_doveadm_key || return 1
+    content="$(dovecot_conf)" || return 1
+    DOVEADM_KEY=''
+    [[ "$(printf '%s\n' "$content" | sha256sum | cut -d ' ' -f 1)" != "$state" ]]
+}
+
+# Setup proves with the journal that Dovecot has accepted a change. Better now than when half is installed.
+check_dovecot_log() {
+    local log
+    will_write_dovecot_conf || return 0
+    log="$(limited doveconf -h log_path 2> /dev/null)" || log=''
+    if [[ -z "$log" ]]; then
+        unchecked 'Where Dovecot logs (log_path)' 'doveconf -h log_path'
+    elif ! logs_to_journal "$log"; then
+        problem "Dovecot logs to $(plain "$log") (log_path). Setup has to write $DOVECOT_CONF, and only the journal would show whether Dovecot accepts it. $(dovecot_log_advice)"
+    fi
 }
 
 check_doveadm_port() {
