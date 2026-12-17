@@ -20,11 +20,13 @@
 #                      started afterwards, and no others but new ones. See turned_off_since.
 #   upgrade_run        a new number for each run, so that commands that an earlier one has printed can tell that they are old
 #   upgrade_id         the number of this stop, which the marker has as well, see below
+#   upgrade_off        when everything was off in this stop, in seconds. Nothing may have started since, see started_since.
 #
 # migration is "none" until this upgrade changes the tables, "running" while they may be incomplete, and "done" when they
 # fit the new version. And these two are added on the way:
 #
-#   upgrade_files=yes  files in /etc may be those of the new version
+#   upgrade_files      "yes" if files in /etc may be those of the new version, "back" if the old version has put its own
+#                      back and was in use after that
 #   upgrade_open=yes   the marker may be gone, so the new version may have written to the database. From here on the copy
 #                      must never be put back.
 #
@@ -32,6 +34,9 @@
 # version ever wrote only as long as that stop goes on. So it is used only while upgrade_id has a number and the marker has
 # the same one. Whatever removes the marker takes the number out of the state first, and a later run then begins a new stop
 # with a new copy, also if somebody else has made a marker meanwhile.
+#
+# Somebody may still start EmailSquire while it has to be off, and that is not always seen. So the database is saved to a
+# file of its own each time before the copy replaces it: saved-<time>.sql, beside the copy.
 
 # The timers start these. They move mail and keys, so they are waited for and never stopped.
 JOBS=(emailsquire-schedule.service emailsquire-maildir.service emailsquire-maildir-purge.service emailsquire-dkim.service)
@@ -49,7 +54,7 @@ SETUP=scripts/emailsquire-setup
 UPGRADE_PHASE=''
 WAY=on # back if this is the release that the upgrade came from
 WAS='' OLD_MIGRATION='' FROM='' FROM_VERSION='' TO='' DUMP='' RAN=()
-MIGRATION=none FILES='' OPEN='' ID='' RUN=''
+MIGRATION=none FILES='' OPEN='' ID='' OFF='' RUN=''
 declare -A RAN_AS=()
 # The release whose --upgrade is to be tried again, if it is not the one in upgrade_to.
 AGAIN=''
@@ -111,11 +116,11 @@ read_upgrade() {
         if [[ "$entry" =~ ^emailsquire-[A-Za-z0-9@_.-]+\.(service|timer):[a-z-]*$ ]]; then RAN+=("$unit") RAN_AS[$unit]="${entry#*:}"; fi
     done
     MIGRATION="$(state_get migration)" FILES="$(state_get upgrade_files)" OPEN="$(state_get upgrade_open)"
-    ID="$(state_get upgrade_id)" RUN="$(state_get upgrade_run)"
+    ID="$(state_get upgrade_id)" OFF="$(state_get upgrade_off)" RUN="$(state_get upgrade_run)"
     [[ "$ID" =~ ^[0-9a-f-]*$ ]] || ID=''
+    [[ "$OFF" =~ ^[0-9]*$ ]] || OFF=''
     [[ "$RUN" =~ ^[0-9a-f-]*$ ]] || RUN=''
 }
-# The time in front tells when a stop began, see started_since.
 new_number() { printf '%s-%08x' "$(date +%s)" "$SRANDOM"; }
 # The number in the marker, or nothing if setup has not made it.
 marker_id() { if [[ ! -L "$MAINTENANCE" ]]; then value_in "$MAINTENANCE" upgrade_id; fi; }
@@ -197,7 +202,7 @@ is_up_to_date() {
 look_at_unfinished() {
     local since=''
     read_upgrade
-    if [[ -z "$TO" || -z "$DUMP" || ! "$MIGRATION" =~ ^(none|running|done)$ || ( "$MIGRATION" != none && "$OPEN" != yes && -z "$ID" ) ]]; then
+    if [[ -z "$TO" || -z "$DUMP" || ! "$MIGRATION" =~ ^(none|running|done)$ || ( "$MIGRATION" != none && "$OPEN" != yes && ( -z "$ID" || -z "$OFF" ) ) ]]; then
         refuse "$STATE_FILE says that an upgrade has not finished, but not which one, so setup cannot continue it. Copies of the database are in $BACKUP_ROOT."
     fi
     NOTHING_CHANGED+=" $(what_runs)"
@@ -213,52 +218,47 @@ look_at_unfinished() {
         refuse "This release, $(version_of "$RELEASE_DIR"), is older than $(from_name), which the upgrade came from.
 $(unfinished_upgrade)"
     fi
-    if [[ "$WAY" == on ]]; then AGAIN="$RELEASE_DIR"; fi
+    if [[ "$WAY" == on && "$RELEASE_DIR" =~ $SAFE_PATH ]]; then AGAIN="$RELEASE_DIR"; fi
+    find_other_units || refuse "$NO_UNITS"
+    since="$(started_since)"
     if [[ "$OPEN" == yes || "$MIGRATION" == none ]]; then
         if [[ -e "$MAINTENANCE" && -z "$(marker_id)" ]]; then
             note "Somebody else has made $MAINTENANCE, which keeps EmailSquire off. The upgrade goes on nevertheless, and at its end that file is gone and EmailSquire runs."
         fi
-        if [[ -z "$OPEN$FILES" && "$(realpath -m "$CURRENT_LINK")" == "${FROM:-$(realpath -m "$CURRENT_LINK")}" ]]; then CAN_RETURN=yes; fi
-    elif ! marker_is_ours; then
-        since="$(started_since)"
-        if [[ -n "$since" ]]; then
-            refuse "An upgrade has begun to change the database, but $MAINTENANCE, which keeps EmailSquire off until it is finished, was removed, and $since was started after that. Setup did not do either. The copy of the database from before the upgrade lacks what was written since: $(dump_file)
+        # The copy lacks what that has written, so stop_emailsquire begins a new stop.
+        if [[ -n "$since" ]]; then ID=''; fi
+        if [[ "$OPEN" != yes && "$FILES" != yes && "$(realpath -m "$CURRENT_LINK")" == "${FROM:-$(realpath -m "$CURRENT_LINK")}" ]]; then CAN_RETURN=yes; fi
+    elif [[ -n "$since" ]]; then
+        refuse "An upgrade has begun to change the database, but $MAINTENANCE, which keeps EmailSquire off until it is finished, was removed, and $since was started after that. Setup did not do either. The copy of the database from before the upgrade lacks what was written since: $(dump_file)
 Setup does not decide whether that may be lost. If it may be lost, put the file back and run the upgrade again:
-    $(put_marker_back)"
-        elif [[ ! -e "$MAINTENANCE" ]] || restarted_since; then
-            if [[ -e "$MAINTENANCE" ]]; then
-                since='was made by somebody else. The server has restarted since the upgrade began, so setup cannot tell whether EmailSquire has run without that file'
-            else
-                since='is missing. Setup did not remove it'
-            fi
-            refuse "An upgrade has begun to change the database, and $MAINTENANCE, which keeps EmailSquire off until it is finished, $since. If EmailSquire has not run since, put it back and run the upgrade again:
+    $(put_marker_back)
+Before setup puts that copy back, it saves the database as it is now, in a file beside it."
+    elif [[ ! -e "$MAINTENANCE" ]]; then
+        refuse "An upgrade has begun to change the database, and $MAINTENANCE, which keeps EmailSquire off until it is finished, is missing. Setup did not remove it. If EmailSquire has not run since, put it back and run the upgrade again:
     $(put_marker_back)
 If it has run, the copy of the database from before the upgrade lacks what was written since: $(dump_file)"
-        fi
-        # Somebody has put it back, but not with that command. stop_emailsquire writes the number into it.
     fi
+    # If somebody else has made the marker, stop_emailsquire writes the number into it.
     if needs_copy && ! is_complete "$(dump_file)"; then
         refuse "The last run was stopped while it changed the tables of the database $APP_SCHEMA, so they may be incomplete, and $(dump_file), the copy from before the upgrade, is missing or not complete. Put it back there from your own backups, then run the upgrade again."
     fi
     NOTHING_CHANGED+=$'\n'"$(how_to_go_on)"
 }
-put_marker_back() { echo "echo upgrade_id=$ID > $MAINTENANCE"; }
-# Prints a service that was started after this stop began, if there is one. systemd forgets that at a restart of the server.
+# The second line says that what has run until now may be lost. Otherwise setup would refuse again.
+put_marker_back() { echo "(echo upgrade_id=$ID; echo upgrade_accepted=$(date +%s)) > $MAINTENANCE"; }
+# Prints a unit of EmailSquire that was started while everything had to be off, if systemd still knows of one.
 started_since() {
-    local unit started
-    for unit in "${SERVICES[@]}"; do
+    local unit started accepted=0
+    if [[ -z "$OFF" ]]; then return 0; fi
+    if marker_is_ours; then accepted="$(value_in "$MAINTENANCE" upgrade_accepted)"; fi
+    [[ "$accepted" =~ ^[0-9]+$ ]] || accepted=0
+    for unit in "${SERVICES[@]}" "${JOBS[@]}" "${OTHER_UNITS[@]}" "${OTHER_JOBS[@]}"; do
         started="$(limited systemctl show --timestamp=unix --property=InactiveExitTimestamp --value -- "$unit")" || started=''
-        if [[ "$started" =~ ^@([0-9]+)$ ]] && ((BASH_REMATCH[1] > ${ID%%-*})); then
+        if [[ "$started" =~ ^@([0-9]+)$ ]] && ((BASH_REMATCH[1] > OFF && BASH_REMATCH[1] > accepted)); then
             echo "$unit"
             return 0
         fi
     done
-}
-# Without an answer it counts as restarted.
-restarted_since() {
-    local started
-    started="$(limited systemctl show --timestamp=unix --property=UserspaceTimestamp --value)" || started=''
-    ! [[ "$started" =~ ^@([0-9]+)$ ]] || ((BASH_REMATCH[1] >= ${ID%%-*}))
 }
 # Whether the tables have to become again what they were before. Those of another new release count as incomplete: that
 # one may have had other changes.
@@ -277,13 +277,17 @@ check_upgrade() {
         refuse "The database $APP_SCHEMA does not have EmailSquire's tables, so there is nothing to upgrade. Restore it from a backup, then run the upgrade again."
     fi
     find_missing_migrations || refuse 'MariaDB did not answer a question about the database. Look at journalctl -u mariadb, then run the upgrade again.'
-    if [[ "$OPEN" != yes ]] && ! needs_copy && [[ "$WAY" == on ]]; then check_room; fi
+    if needs_copy; then
+        check_room
+    elif [[ "$OPEN" != yes && "$WAY" == on && "$MIGRATION" == none ]] && ! { marker_is_ours && is_complete "$(dump_file)"; }; then
+        check_room
+    fi
 }
 
-# The copy is text. It is hardly ever larger than the tables, but it can be if they have many quotes and line ends.
+# For the copy, or for the file in which the database is saved before the copy is put back. Both are text. That is hardly
+# ever larger than the tables, but it can be if they have many quotes and line ends.
 check_room() {
     local bytes free place="$BACKUP_ROOT"
-    if [[ "$MIGRATION" == 'done' ]] || { marker_is_ours && is_complete "$(dump_file)"; }; then return 0; fi
     db_count bytes "SELECT CAST(COALESCE(SUM(DATA_LENGTH), 0) AS UNSIGNED) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$APP_SCHEMA'"
     while [[ ! -d "$place" ]]; do place="${place%/*}"; done
     free="$(df --output=avail -B 1 "$place" | tail -n 1 | tr -d ' ')"
@@ -303,7 +307,7 @@ show_upgrade_plan() {
         say "Plan: finish the upgrade to $version. Only its services have to be started."
     elif [[ "$WAY" == back ]]; then
         say "Plan: go back to $version. The upgrade to $(version_of "$TO") has not finished."
-        if needs_copy; then say "  The database $APP_SCHEMA becomes again what it was before the upgrade, from $(dump_file)"; fi
+        if needs_copy; then say "  The database $APP_SCHEMA is saved as it is now, and becomes again what it was before the upgrade, from $(dump_file)"; fi
         if [[ "$FILES" == yes ]]; then say '  The files that setup wrote for the new version become those of this one again.'; fi
     else
         from=''
@@ -311,7 +315,7 @@ show_upgrade_plan() {
         say "Plan: upgrade EmailSquire ${from}to $version."
         say "  Installed release:  ${FROM:-none that could be found}" "  New release:        $RELEASE_DIR"
         if needs_copy; then
-            say "  The last run was stopped while it changed the database, so that becomes again what it was before: $(dump_file)"
+            say "  The last run was stopped while it changed the database, so that is saved as it is now, and becomes again what it was before: $(dump_file)"
         elif ((${#MISSING_MIGRATIONS[@]} > 0)); then
             say '  Changes of the database:' "${MISSING_MIGRATIONS[@]/#/    }"
         fi
@@ -438,7 +442,7 @@ unfinished_upgrade() {
 
 # The old version is in use again, and only its services were not all started. Nothing of the upgrade is left but the state.
 went_back() {
-    [[ "$MIGRATION" == none && "$FILES" == yes && -z "$OPEN$ID" && -n "$FROM" && "$FROM" != "$TO" && "$(realpath -m "$CURRENT_LINK")" == "$FROM" ]]
+    [[ "$MIGRATION" == none && "$FILES" == back && -z "$ID" ]]
 }
 
 # The commands that can follow, each on a line of its own with four spaces before it.
@@ -545,7 +549,14 @@ check_before_going_back() {
     if [[ "$MIGRATION" != none ]]; then
         lines+=("   grep -qsx upgrade_id=$ID $MAINTENANCE || no 'Nothing was changed: $MAINTENANCE, which keeps EmailSquire off, is missing or was made by somebody else. The copy of the database lacks what EmailSquire has written since. If it has not run, or if that may be lost, put the file back and begin again:' '    $(put_marker_back)'"
             "   systemctl is-active -q ${SERVICES[*]} && no 'Nothing was changed: some of EmailSquire runs. Stop it and begin again:' '    systemctl stop ${SERVICES[*]}'"
-            "   tail -n 1 $(dump_file) 2> /dev/null | grep -q '^-- Dump completed' || no 'Nothing was changed: the copy of the database, $(dump_file), is missing or not complete. Put it back from your own backups and begin again.'")
+            "   tail -n 1 $(dump_file) 2> /dev/null | grep -q '^-- Dump completed' || no 'Nothing was changed: the copy of the database, $(dump_file), is missing or not complete. Put it back from your own backups and begin again.'"
+            "   there=\$(mariadb -NBe \"SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '$APP_SCHEMA'\") || no 'Nothing was changed: MariaDB did not answer. Look at journalctl -u mariadb, then begin again.'"
+            "   if [ \"\$there\" != 0 ]; then"
+            "     saved=$DUMP/saved-\$(date +%Y%m%d-%H%M%S-%N).sql"
+            "     [ \$(df --output=avail -B 1 $DUMP | tail -n 1) -gt \$((2 * \$(stat -c %s $(dump_file)) + 16777216)) ] || no 'Nothing was changed: there may not be enough room in $BACKUP_ROOT to save the database as it is now. Make room there and begin again.'"
+            "     (umask 077 && ${DUMP_COMMAND[*]} $APP_SCHEMA > \$saved.new) && tail -n 1 \$saved.new | grep -q '^-- Dump completed' && sync \$saved.new && mv -T \$saved.new \$saved && sync $DUMP || { rm -f \$saved.new; no 'Nothing was changed: the database as it is now could not be saved, and without that it is not replaced. See what is said above, and begin again.'; }"
+            "     echo \"The database was saved as it is now. If anything was written since the copy was made, it is in here: \$saved\""
+            "   fi")
     fi
     if [[ -n "$own" ]]; then
         lines+=(" elif grep -qsx upgrade_id=$own $MAINTENANCE; then"
@@ -574,7 +585,7 @@ leave_upgrade() {
     [[ "$UPGRADE_PHASE" == off ]] || return 0
     UPGRADE_PHASE='done'
     trap '' INT TERM HUP
-    if [[ -n "$DUMP" ]]; then rm -f -- "$(dump_file).new"; fi
+    if [[ -n "$DUMP" ]]; then rm -f -- "$(dump_file).new" "$DUMP"/saved-*.new; fi
     if [[ "$(state_get state)" != upgrading ]]; then
         # A signal has come just before the first change or just after the last one.
         if [[ "$OPEN" == yes ]]; then
@@ -585,19 +596,21 @@ leave_upgrade() {
             text='The upgrade was stopped before it changed anything. '
         fi
         complain '' "$text$(what_runs)"
+        if [[ "$OPEN" == yes || "$WAY" == back ]]; then say_saved "$DUMP" >&2; fi
         return 0
     fi
     # The signal may have come between a line of the state and the variable for it.
     read_upgrade
     if [[ "$OPEN" == yes ]]; then
         text="The upgrade to $(version_of "$TO") is complete. "
-    elif [[ "$CAN_RETURN" == yes && "$MIGRATION" == none && -z "$FILES" ]]; then
+    elif [[ "$CAN_RETURN" == yes && "$MIGRATION" == none && "$FILES" != yes ]]; then
         start_old_version
         return 0
     elif went_back; then
         text="$(from_name) is in use again, with what it had before the upgrade. "
     fi
     complain '' "$text$(what_runs)" "$(how_to_go_on)"
+    say_saved "$DUMP" >&2
 }
 # Nothing that it uses was changed.
 start_old_version() {
@@ -705,7 +718,7 @@ begin_upgrade() {
         note_running
         state_set state upgrading migration none upgrade_was "$WAS" upgrade_migration "$OLD_MIGRATION" upgrade_from "$FROM" \
             upgrade_version "$FROM_VERSION" upgrade_to "$TO" upgrade_dump "$DUMP" upgrade_ran "$(units_that_ran)" \
-            upgrade_files '' upgrade_open '' upgrade_id '' upgrade_run "$RUN"
+            upgrade_files '' upgrade_open '' upgrade_id '' upgrade_off '' upgrade_run "$RUN"
     elif [[ "$WAY" == on && "$RELEASE_DIR" != "$TO" ]]; then
         # The tables of that one are not those of this one.
         if [[ "$MIGRATION" != none ]]; then MIGRATION=running; fi
@@ -735,12 +748,13 @@ units_that_ran() {
 # had them, or they belong to a module or to the owner. They could use the database as well. Those that have one job and end
 # are in OTHER_JOBS.
 OTHER_UNITS=() OTHER_JOBS=()
+NO_UNITS='systemd did not say which units of EmailSquire there are. Try: systemctl list-unit-files'
 find_other_units() {
     local listed unit names=('emailsquire-*.service' 'emailsquire-*.timer')
     OTHER_UNITS=() OTHER_JOBS=()
     # The second one also has those that are made from a template.
     listed="$(limited systemctl list-unit-files --plain --no-legend "${names[@]}" \
-        && limited systemctl list-units --plain --no-legend "${names[@]}")" || die 'systemd did not say which units of EmailSquire there are. Try: systemctl list-unit-files'
+        && limited systemctl list-units --plain --no-legend "${names[@]}")" || return 1
     while read -r unit; do
         if [[ -z "$unit" ]]; then continue; fi
         if [[ -e "$RELEASE_DIR/deploy/systemd/$unit" || " ${SERVICES[*]} ${JOBS[*]} " == *" $unit "* ]]; then continue; fi
@@ -791,6 +805,10 @@ stop_emailsquire() {
         # The worker finishes the mail that it is sending, for which systemd gives it 90 seconds.
         run "Stopping $unit" timeout --kill-after=5 120 systemctl stop "$unit"
     done
+    if [[ -z "$OFF" ]]; then
+        OFF="$(date +%s)"
+        state_set upgrade_off "$OFF"
+    fi
 }
 # A new stop, see the top of this file. A copy that is there now is older than what the old version has written since. And
 # what its owner has started since the last stop runs again afterwards as well.
@@ -798,7 +816,8 @@ begin_stop() {
     set_aside "$DUMP"
     note_running
     ID="$(new_number)"
-    state_set upgrade_id "$ID" upgrade_ran "$(units_that_ran)"
+    OFF=''
+    state_set upgrade_id "$ID" upgrade_off '' upgrade_ran "$(units_that_ran)"
     write_marker
 }
 write_marker() {
@@ -813,6 +832,8 @@ wait_for_jobs() {
         busy=()
         for unit in "${JOBS[@]}" "${OTHER_JOBS[@]}"; do
             state="$(show_unit ActiveState "$unit")" || state=unknown
+            # With RemainAfterExit=yes one that has ended is still called active.
+            if [[ "$state" == active && "$(show_unit SubState "$unit")" == exited ]]; then continue; fi
             if [[ "$state" != inactive && "$state" != failed ]]; then busy+=("$unit"); fi
         done
         if ((${#busy[@]} == 0)); then return 0; fi
@@ -843,6 +864,7 @@ set_aside() {
     done
     mv -T -- "$1" "$name"
     say "The copy of the database that was made earlier is now in $name"
+    say_saved "$name"
 }
 
 # dump_schema DIRECTORY: copies the app's database there, unless that was done since this stop began: begin_stop has set aside
@@ -865,18 +887,38 @@ dump_schema() {
     sync "$1" "$BACKUP_ROOT"
 }
 # With --databases the copy also makes the database itself, with its character set and collation.
-write_dump() {
-    (
-        umask 077
-        timeout --kill-after=10 "$DUMP_LIMIT" mariadb-dump --no-defaults --protocol=socket --socket=/run/mysqld/mysqld.sock --user=root \
-            --default-character-set=utf8mb4 --single-transaction --routines --triggers --events --databases "$APP_SCHEMA" > "$1"
-    )
+DUMP_COMMAND=(mariadb-dump --no-defaults --protocol=socket --socket=/run/mysqld/mysqld.sock --user=root
+    --default-character-set=utf8mb4 --single-transaction --routines --triggers --events --databases)
+write_dump() { (umask 077 && timeout --kill-after=10 "$DUMP_LIMIT" "${DUMP_COMMAND[@]}" "$APP_SCHEMA" > "$1"); }
+
+# save_schema DIRECTORY: saves the database as it is now in a new file there. If a stopped run has dropped it already, there
+# is nothing to save.
+save_schema() {
+    local file exists
+    db_count exists "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '$APP_SCHEMA'"
+    if [[ "$exists" == 0 ]]; then return 0; fi
+    rm -f -- "$1"/saved-*.new
+    file="$1/saved-$(date +%Y%m%d-%H%M%S-%N).sql"
+    run "Saving the database $APP_SCHEMA as it is now to $file, before it is replaced" write_dump "$file.new"
+    is_complete "$file.new" || die "The database could not be saved completely to $file, although mariadb-dump said nothing, so it was not touched. Is there room in $BACKUP_ROOT?"
+    sync "$file.new"
+    mv -T "$file.new" "$file"
+    sync "$1"
+}
+# say_saved DIRECTORY: names what save_schema or the printed commands have saved there.
+say_saved() {
+    local files=()
+    mapfile -t files < <(find "$1" -maxdepth 1 -type f -name 'saved-*.sql' 2> /dev/null | sort)
+    if ((${#files[@]} > 0)); then
+        say 'The database was saved as it was each time before the copy was put back. If anything was written since that copy was made, it is in here:' "${files[@]/#/    }"
+    fi
 }
 
 # restore_schema DIRECTORY: the app's database becomes what it was. What the accounts may do in its tables stays:
 # MariaDB keeps that by name. No other database is touched. No time limit, because half of it would be of no use.
 restore_schema() {
     if ! marker_is_ours || ! is_complete "$1/emailsquire.sql"; then die "$1/emailsquire.sql is missing, not complete or out of date, so the database was not touched."; fi
+    save_schema "$1"
     set_migration running
     run "Putting the database $APP_SCHEMA back from $1/emailsquire.sql" load_dump "$1/emailsquire.sql"
     set_migration none
@@ -926,7 +968,7 @@ start_new_version() {
         if [[ ! -v "RAN_AS[$unit]" ]]; then RAN+=("$unit"); fi
         RAN_AS[$unit]=enabled
     done
-    if [[ "$WAY" == on ]]; then let_it_run upgrade_open yes upgrade_ran "$(units_that_ran)"; OPEN=yes; else let_it_run; fi
+    if [[ "$WAY" == on ]]; then let_it_run upgrade_open yes upgrade_ran "$(units_that_ran)"; OPEN=yes; else let_it_run upgrade_files back; fi
     text="$(printf '%s\n' "${START[@]}" "${new[@]}" | awk '!seen[$0]++' | paste -s -d ' ' | sed 's/^ *//; s/ *$//')"
     say "Starting EmailSquire's services: ${text:-none ran before}"
     if ((${#enable[@]} > 0)) && ! enable_units "${enable[@]}" >> "$LOG_FILE" 2>&1; then
@@ -974,7 +1016,7 @@ prune_dumps() {
     while IFS= read -r file; do
         number=$((number + 1))
         if ((number <= KEPT_DUMPS)) || [[ "$file" == "$(dump_file)" ]]; then continue; fi
-        rm -f -- "$file"
+        rm -f -- "$file" "${file%/*}"/saved-*.sql "${file%/*}"/saved-*.new
         # Unless there is something else in it.
         rmdir -- "${file%/*}" 2> /dev/null || true
         say "Removed an old copy of the database: $file"
@@ -1011,6 +1053,7 @@ say_upgraded() {
         if is_complete "$(dump_file)"; then say "The database as it was before the upgrade is in $(dump_file)"; fi
         if [[ -n "$FROM" && "$FROM" != "$RELEASE_DIR" ]]; then say "The old release is still in $(plain "$FROM"). Nothing uses it any more."; fi
     fi
+    say_saved "$DUMP"
     if ((${#TODO[@]} > 0)); then say '' 'Please note:' "${TODO[@]/#/  - }"; fi
 }
 
@@ -1021,7 +1064,7 @@ upgrade() {
     if [[ "$OPEN" != yes ]]; then
         UPGRADE_PHASE=checking
         prepare_release
-        find_other_units
+        find_other_units || die "$NO_UNITS"
         # Before the state is written: a signal may end setup right after that.
         UPGRADE_PHASE=off
         begin_upgrade
