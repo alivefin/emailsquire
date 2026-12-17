@@ -130,11 +130,18 @@ refused_server() {
     rm -r /root/x
 
     # Two runs at once.
-    exec 8>> /run/lock/emailsquire-setup.lock
+    exec 8>> /run/emailsquire-setup.lock
     flock 8
     unchanged 3 setup --dry-run
     says 'already running'
     exec 8>&-
+    # Another account cannot keep setup from running: neither where the lock is nor where it was before.
+    runuser -u www-data -- flock -n /run/lock/emailsquire-setup.lock sleep 60 &
+    until pgrep -u www-data -x sleep > /dev/null; do sleep 0.1; done
+    ! runuser -u www-data -- flock -n /run/emailsquire-setup.lock true 2> /dev/null || fail 'www-data can take the lock'
+    unchanged 0 setup --dry-run
+    pkill -u www-data -x sleep
+    rm -f /run/lock/emailsquire-setup.lock
 }
 
 refused_sites() {

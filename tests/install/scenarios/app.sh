@@ -261,7 +261,7 @@ app_leaves_a_process() {
     kill -9 "$pid"
     wait "$pid" || code=$?
     assert_eq 137 "$code"
-    flock -n /run/lock/emailsquire-setup.lock true || fail 'the lock is still held'
+    flock -n /run/emailsquire-setup.lock true || fail 'the lock is still held'
     pkill -9 -u emailsquire
 }
 

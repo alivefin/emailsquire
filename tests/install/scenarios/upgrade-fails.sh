@@ -87,7 +87,7 @@ stopped_by_a_signal() {
     indent <<< "$OUT"
     says 'EmailSquire is off' 'Or go back to v0.2.0'
     is_off
-    flock /run/lock/emailsquire-setup.lock true
+    flock /run/emailsquire-setup.lock true
 }
 
 migration_fails() {
@@ -132,7 +132,7 @@ later_upgrade() {
     echo '-- killed when it has replaced files in /etc'
     killed_when_it_says 'Reloading fail2ban' --upgrade
     # What it had started there goes on for a moment, and no other run may begin meanwhile.
-    flock /run/lock/emailsquire-setup.lock true
+    flock /run/emailsquire-setup.lock true
     is_off
     ! cmp -s "$OLD_DIR/deploy/systemd/emailsquire-queue.service" "$UNITS/emailsquire-queue.service" || fail 'no file was replaced, so this shows nothing'
     stops 3 run_setup --yes
