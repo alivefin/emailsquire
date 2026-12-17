@@ -200,8 +200,16 @@ step_user() {
 # ---------------------------------------------------------------------------------------------------
 # The release
 
-# The directory of this release's caches. They hold the secrets of .env.
-cache_dir() { printf '/var/lib/emailsquire/cache/%s' "$(< "$RELEASE_DIR/VERSION")"; }
+# The directory of this release's caches. They hold the secrets of .env. Who has installed the release by hand may have
+# given it another name, which stays.
+cache_dir() {
+    local target
+    target="$(readlink "$RELEASE_DIR/bootstrap/cache")" || target=''
+    if [[ ! "$target" =~ ^/var/lib/emailsquire/cache/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        target="/var/lib/emailsquire/cache/$(< "$RELEASE_DIR/VERSION")"
+    fi
+    printf '%s' "$target"
+}
 
 # set_link TARGET LINK: in one step, also if LINK leads somewhere else now.
 set_link() {
@@ -342,20 +350,70 @@ step_database() {
     fi
     run "Creating the MariaDB accounts and their privileges, where they are missing" \
         artisan_root emailsquire:grants --database=migrator --apply
+    take_back_update
+}
+
+# Older releases let the helpers change every column of their tasks. The plan has shown this. REVOKE also takes the
+# privileges on single columns, which were just granted, so they are granted again in the same call: a helper may be
+# at work. If setup is stopped between the two, the next run grants them.
+take_back_update() {
+    local account table="$APP_SCHEMA.helper_tasks" where columns count
+    for account in "${REVOKE_UPDATE_FROM[@]}"; do
+        where="TABLE_SCHEMA = '$APP_SCHEMA' AND TABLE_NAME = 'helper_tasks' AND PRIVILEGE_TYPE = 'UPDATE' AND GRANTEE = '${account//\'/\'\'}'"
+        columns="$(limited "${DB_CLIENT[@]}" -e "SELECT GROUP_CONCAT(COLUMN_NAME SEPARATOR ', ') FROM information_schema.COLUMN_PRIVILEGES WHERE $where" 2> /dev/null)" || columns=''
+        [[ "$columns" =~ ^[a-z_]+(, [a-z_]+)*$ ]] \
+            || die "MariaDB did not say which columns of $table $account may change. Look at journalctl -u mariadb, then run setup again."
+        run "Taking back UPDATE on $table from $account, except for the columns that it needs" \
+            db -e "REVOKE UPDATE ON $table FROM $account; GRANT UPDATE ($columns) ON $table TO $account"
+        db_count count "SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE $where"
+        [[ "$count" == 0 ]] || die "$account can still change every column of $table. Look at SHOW GRANTS FOR $account, then run setup again."
+    done
 }
 
 # ---------------------------------------------------------------------------------------------------
 # Caches
 
 # Uses the release's own path and not /opt/emailsquire/current, so it also works before that link leads here.
+#
+# The caches are built in a directory of their own and then take the place of the old ones, one file at a time. The
+# console may be in use, and without these files it answers with errors. Also, every artisan command loads them first,
+# so one that was only half written would keep them all from starting.
 step_caches() {
-    local cache
-    # Every artisan command loads these files first, so one that was only half written would keep them all
-    # from starting.
-    run 'Emptying the caches of this release' as_app find "$(cache_dir)" -mindepth 1 -delete
+    local cache new
+    new="$(cache_dir).new"
+    # shellcheck disable=SC2016 # the variables of the inner shell
+    run 'Preparing a directory for new caches' as_app bash -c 'rm -rf -- "$1" && mkdir -p -- "$1/views"' - "$new"
     for cache in config route event view; do
-        run "Building the $cache cache" artisan_app "$cache:cache"
+        run "Building the $cache cache" build_cache "$cache" "$new"
     done
+    # shellcheck disable=SC2016 # the variables of the inner shell
+    run 'Putting the new caches in place' as_app bash -c '
+        set -euo pipefail
+        shopt -s nullglob
+        replace() {
+            local file
+            for file in "$1"/*.php; do
+                cp -T -- "$file" "$2/${file##*/}.new"
+                mv -fT -- "$2/${file##*/}.new" "$2/${file##*/}"
+            done
+            for file in "$2"/*.php "$2"/*.php.new; do
+                if [[ ! -e "$1/${file##*/}" ]]; then rm -rf -- "$file"; fi
+            done
+        }
+        replace "$1/views" "$3"
+        replace "$1" "$2"
+        rm -rf -- "$1"
+    ' - "$new" "$(cache_dir)" /var/lib/emailsquire/storage/framework/views
+}
+# build_cache NAME DIRECTORY
+build_cache() {
+    local config="$2/config.php" views=()
+    # Where the views go is part of the configuration. With a cached one, this command would first empty the directory
+    # that the console uses.
+    if [[ "$1" == view ]]; then config="$2/none.php" views=(VIEW_COMPILED_PATH="$2/views"); fi
+    as_app env COLUMNS=120 LINES=40 APP_CONFIG_CACHE="$config" APP_ROUTES_CACHE="$2/routes-v7.php" APP_EVENTS_CACHE="$2/events.php" \
+        APP_PACKAGES_CACHE="$2/packages.php" APP_SERVICES_CACHE="$2/services.php" "${views[@]}" \
+        /usr/bin/php "$RELEASE_DIR/artisan" "$1:cache"
 }
 
 # ---------------------------------------------------------------------------------------------------

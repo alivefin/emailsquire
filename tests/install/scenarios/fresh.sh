@@ -70,15 +70,6 @@ serves() {
     runuser -u www-data -- test ! -r "$ENV_FILE" || fail "Apache's user can read $ENV_FILE"
 }
 
-# post PATH BODY: as the browser does it. Prints the status.
-post() {
-    local jar="$STATE_DIR/cookies" csrf
-    console /api/v1/auth/csrf -o /dev/null -c "$jar" -b "$jar"
-    csrf="$(awk '$6 == "XSRF-TOKEN" { print $7 }' "$jar" | python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.stdin.read().strip()))')"
-    console "$1" -b "$jar" -c "$jar" -o "$STATE_DIR/answer" -w '%{http_code}' -H "X-XSRF-TOKEN: $csrf" -H "Origin: https://$ADMIN_HOST" \
-        -H 'Accept: application/json' -H 'Content-Type: application/json' --data "$2"
-}
-
 sets_password() {
     echo '-- the link sets the password'
     rm -f "$STATE_DIR/cookies"

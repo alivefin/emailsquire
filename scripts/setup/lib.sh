@@ -269,9 +269,10 @@ state_set() {
     save_own "$STATE_FILE" "$content"
 }
 
-# env_get KEY: prints a value of .env, read as the app reads it. Returns 1 if the key is not there and 2 or
-# more if the file cannot be read. The parser's own message is not shown: it quotes the file, which holds
-# secrets. Assign the value to a variable that is not exported.
+# env_get KEY: prints a value of .env, read as the app reads it: Laravel takes away one more pair of quotes after
+# Dotenv has read the value. Returns 1 if the key is not there and 2 or more if the file cannot be read. The parser's
+# own message is not shown: it quotes the file, which holds secrets. Assign the value to a variable that is not
+# exported.
 env_get() {
     # shellcheck disable=SC2016 # PHP's variables, not Bash's
     limited env -i PATH="$PATH" /usr/bin/php -d display_errors=0 -d log_errors=0 -r '
@@ -284,7 +285,7 @@ env_get() {
         }
         if ($values === null) { exit(2); }
         if (! isset($values[$argv[3]])) { exit(1); }
-        echo $values[$argv[3]];
+        echo preg_replace("/\A([\x27\"])(.*)\\1\z/", "\$2", $values[$argv[3]]);
     ' -- "$RELEASE_DIR" "$ENV_FILE" "$1" 2> /dev/null
 }
 
@@ -343,10 +344,31 @@ record_generated() {
     save_own "$GENERATED_FILE" "$content"
 }
 
+CURRENT_LINK=/opt/emailsquire/current
+
+# shipped_as FILE: prints where the release in use has the file that was installed as FILE. Only for those that are
+# installed as they are.
+shipped_as() {
+    case "$1" in
+        /etc/systemd/system/*/*) return 1 ;;
+        /etc/systemd/system/*) printf '%s/deploy/systemd/%s' "$CURRENT_LINK" "${1##*/}" ;;
+        /etc/fail2ban/*) printf '%s/deploy/fail2ban/%s' "$CURRENT_LINK" "${1#/etc/fail2ban/}" ;;
+        /etc/emailsquire/php-fpm.conf) printf '%s/deploy/php/php-fpm.conf' "$CURRENT_LINK" ;;
+        *) return 1 ;;
+    esac
+}
+
+# is_unmodified FILE HASH: nobody has changed FILE, which has this hash. Setup wrote it, or somebody has installed it by
+# hand from the release in use.
+is_unmodified() {
+    local shipped
+    if grep -qxF "$2" <<< "$(generated_hashes "$1")"; then return 0; fi
+    shipped="$(shipped_as "$1")" && [[ -f "$shipped" && "$(hash_of "$shipped")" == "$2" ]]
+}
+
 # stage DEST MODE OWNER:GROUP: writes stdin to DEST.emailsquire-new, with its mode and owner from the first byte
 # on, and looks at what DEST is now. Sets OLD_HASH and NEW_HASH (see file_state) and STAGED: "same" if DEST has
-# this content, "link" if it is a link or not a file, "changed" if setup did not write what is in it, or else
-# "replace".
+# this content, "link" if it is a link or not a file, "changed" if it is the operator's, or else "replace".
 STAGED='' OLD_HASH='' NEW_HASH=''
 stage() {
     local dest="$1" new="$1.emailsquire-new"
@@ -359,7 +381,7 @@ stage() {
         STAGED='link'
     elif [[ "$OLD_HASH" == "$NEW_HASH" ]]; then
         STAGED=same
-    elif [[ "$OLD_HASH" == - ]] || grep -qxF "$OLD_HASH" <<< "$(generated_hashes "$dest")"; then
+    elif [[ "$OLD_HASH" == - ]] || is_unmodified "$dest" "$OLD_HASH"; then
         STAGED=replace
     else
         STAGED=changed
@@ -398,11 +420,45 @@ record_both() {
 # The files that were kept although this release has others. The last message names them.
 KEPT=()
 
+# say_kept FILE NEW: FILE is the operator's and stays. Shows the difference to NEW, which setup would have put there,
+# without any secret. The release's own lines have none but the key for Dovecot's API. The operator can have written one
+# anywhere, for example as env[...] for PHP-FPM, as Environment= in a unit, or in a comment. So a line that only
+# their file has is shown only if it is one of these, whose values are never secret, and if it has no comment at its
+# end and no command that a log is piped to.
+SHOWN_LINES='^(\[[a-z]+\]'\
+'|(pm|pm\.[a-z_]+|listen|listen\.[a-z_]+|user|group|mode|port|daemonize|error_log|log_level|slowlog|clear_env|catch_workers_output'\
+'|request_(terminate|slowlog)_timeout|security\.limit_extensions|rlimit_(files|core)|doveadm_allowed_commands) *=.*'\
+'|(disable_functions|expose_php|zend\.exception_ignore_args|allow_url_include|session\.use_strict_mode|post_max_size|memory_limit'\
+'|max_execution_time|upload_max_filesize|date\.timezone|opcache\.[a-z_]+) *=.*'\
+'|(description|after|before|wants|requires|type|restart(sec)?|nice|on(calendar|bootsec|unitactivesec)|persistent|wantedby'\
+'|conditionpathexists|(memory|cpu|tasks)[a-z]+|limit[a-z]+|(protect|private|restrict|readwrite|readonly)[a-z]+|nonewprivileges) *=.*'\
+'|(service|inet_listener|unix_listener) [a-z-]+ *\{|\}'\
+'|</?(virtualhost|directory|location|files|filesmatch|requireany|requireall|requirenone|limit|ifmodule)( [^>]*)?>'\
+'|require (not )?(all|ip|host|local)( .*)?|(order|allow|deny) .*'\
+'|(authmerging|servername|serveralias|documentroot|sslengine|sslcertificatefile|sslcertificatekeyfile|include|includeoptional'\
+'|errorlog|customlog|loglevel|options|allowoverride|limitrequestbody|proxyrequests|rewriteengine|directoryindex|acceptpathinfo) .*)$'
+say_kept() {
+    local difference
+    # diff exits 1 when there is a difference. A line after a backslash belongs to the one before it.
+    difference="$(diff -u --label "$1 (kept)" --label "$1 (of this release)" "$1" "$2" | shown="$SHOWN_LINES" awk '
+        NR <= 2 || /^@@/ { print; next }
+        {
+            text = tolower(substr($0, 2)); gsub(/^[ \t]+|[ \t]+$/, "", text); gsub(/[ \t]+/, " ", text)
+            own = /^-/
+            hidden = own ? (text != "" && (text !~ ENVIRON["shown"] || text ~ /[;#|]|\\$/ || more)) : /doveadm_api_key/
+            if (own) more = (text ~ /\\$/)
+        }
+        hidden { print substr($0, 1, 1) "(a line that is not shown here, because it could have a secret)"; next }
+        { print }' | plain_lines)" || true
+    say "$1 was changed on this server and is kept. The difference to the one of this release:" "$difference"
+    KEPT+=("$1")
+}
+
 # install_generated DEST MODE OWNER:GROUP: writes stdin to DEST, for a file that no running service reads
-# yet. A DEST that the operator has changed is kept and the difference is shown, so never use it for a file
-# with a secret. Do not pipe render into it: half a file would be installed before render's failure counts.
+# yet. A DEST that the operator has changed is kept and the difference is shown. Do not pipe render into it: half a
+# file would be installed before render's failure counts.
 install_generated() {
-    local dest="$1" new="$1.emailsquire-new" difference
+    local dest="$1" new="$1.emailsquire-new"
     stage "$@"
     case "$STAGED" in
         link)
@@ -416,11 +472,8 @@ install_generated() {
             return 0
             ;;
         changed)
-            # diff exits 1 when there is a difference.
-            difference="$(diff -u --label "$dest (kept)" --label "$dest (of this release)" "$dest" "$new" | plain_lines)" || true
+            say_kept "$dest" "$new"
             rm -f "$new"
-            say "$dest was changed on this server and is kept. The difference to the one of this release:" "$difference"
-            KEPT+=("$dest")
             return 0
             ;;
     esac
@@ -430,6 +483,35 @@ install_generated() {
     mv -fT "$new" "$dest"
     sync "${dest%/*}"
     record_generated "$dest" "$NEW_HASH"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Maintenance
+
+# While this file is there, none of EmailSquire's units starts.
+MAINTENANCE=/var/lib/emailsquire/maintenance
+
+# drop_in UNIT: the file that gives UNIT the condition if the operator's own copy of it has none.
+drop_in() { printf '/etc/systemd/system/%s.d/emailsquire-maintenance.conf' "$1"; }
+
+# stops_for_maintenance UNIT: the unit has the condition, as systemd has read it and its drop-ins. An empty condition
+# takes back all those before it.
+stops_for_maintenance() {
+    limited systemctl cat -- "$1" 2> /dev/null | condition="!$MAINTENANCE" awk '
+        /^[ \t]*Condition[A-Za-z]*[ \t]*=[ \t]*$/ { found = 0 }
+        /^[ \t]*ConditionPathExists[ \t]*=/ { sub(/^[^=]*=[ \t]*/, ""); sub(/[ \t]+$/, ""); if ($0 == ENVIRON["condition"]) found = 1 }
+        END { exit !found }'
+}
+
+# ensure_maintenance_condition UNIT: adds the drop-in where it is needed. systemd has to be told afterwards.
+ensure_maintenance_condition() {
+    local file
+    file="$(drop_in "$1")"
+    if stops_for_maintenance "$1"; then return 0; fi
+    install -d -o root -g root -m 0755 "${file%/*}"
+    install_generated "$file" 0644 root:root < <(printf '%s\n' \
+        "# Keeps $1 from starting during an upgrade or other maintenance of EmailSquire." \
+        '[Unit]' "ConditionPathExists=!$MAINTENANCE")
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -874,8 +956,7 @@ replace_live() {
         if [[ "$own" == yes ]]; then keep_same "$1" "$2" "$3"; else rm -f "$new"; fi
         return 0
     elif [[ "$STAGED" == changed && "$own" == yes ]]; then
-        say "$file was changed on this server and is kept."
-        KEPT+=("$file")
+        say_kept "$file" "$new"
         if [[ -z "$links" ]]; then
             rm -f "$new"
             return 0
