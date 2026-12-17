@@ -1,0 +1,37 @@
+[Unit]
+Description=EmailSquire log for fail2ban
+; fail2ban does not start at all, with none of its jails, while the log of one of them is missing. The log can be
+; missing after an upgrade, a restore or a cleanup, so it is made each time before fail2ban starts.
+; Not ConditionPathExists=!/var/lib/emailsquire/maintenance, unlike the other units: fail2ban has to be able to
+; start during an upgrade as well, and this unit changes no data.
+Before=fail2ban.service
+
+[Service]
+Type=oneshot
+User=emailsquire
+Group=emailsquire
+ExecStartPre=/usr/bin/mkdir -p /var/lib/emailsquire/storage/logs
+; -a: an existing log keeps its content and its time of change.
+ExecStart=/usr/bin/touch -a /var/lib/emailsquire/storage/logs/laravel.log
+ReadWritePaths=/var/lib/emailsquire/storage
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+RestrictSUIDSGID=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+
+[Install]
+WantedBy=fail2ban.service

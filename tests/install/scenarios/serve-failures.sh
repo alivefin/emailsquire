@@ -463,6 +463,7 @@ owners_changes() {
     sed -i 's/^pm.max_children = .*/pm.max_children = 7/' /etc/emailsquire/php-fpm.conf
     systemctl disable -q --now emailsquire-dkim.timer
     ln -sf /dev/null /etc/systemd/system/emailsquire-dkim.timer
+    systemctl disable -q emailsquire-log.service
     systemctl daemon-reload
     sed -i 's/^enabled = .*/enabled = false/' /etc/fail2ban/jail.d/emailsquire.conf
     systemctl reload fail2ban
@@ -471,7 +472,9 @@ owners_changes() {
     assert_eq 7 "$(php-fpm8.4 -tt --fpm-config /etc/emailsquire/php-fpm.conf -c /etc/emailsquire/php.ini 2>&1 | sed -n 's/.*pm.max_children = //p')"
     # Once where it is kept and once at the end.
     ((2 <= $(grep -c /etc/emailsquire/php-fpm.conf <<< "$OUT"))) || fail 'the last message does not name the file'
+    assert_eq disabled "$(systemctl is-enabled emailsquire-log.service || true)"
     changes_nothing completes run_setup "${CERTBOT_OPTIONS[@]}"
+    systemctl enable -q emailsquire-log.service
 }
 
 # A newer release has a jail that does not start. The one that worked comes back.

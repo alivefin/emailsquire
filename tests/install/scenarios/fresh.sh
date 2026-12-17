@@ -101,6 +101,13 @@ fail2ban_watches() {
         sleep 0.5
     done
     assert_contains "$(fail2ban-client status)" sshd
+
+    echo '-- fail2ban starts again after the log was removed'
+    rm /var/lib/emailsquire/storage/logs/laravel.log
+    systemctl restart fail2ban
+    within_seconds 30 fail2ban-client status emailsquire
+    assert_contains "$(fail2ban-client status)" sshd
+    assert_eq emailsquire "$(stat -c %U /var/lib/emailsquire/storage/logs/laravel.log)"
 }
 
 assert_units_run() {

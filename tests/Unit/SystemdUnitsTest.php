@@ -8,15 +8,15 @@ function systemdUnits(string $extension): array
     return DeployFiles::units($extension);
 }
 
-it('ships the four service and timer pairs, the queue worker and the console PHP-FPM', function () {
+it('ships the four service and timer pairs, the queue worker, the console PHP-FPM and the guard of the log', function () {
     expect(array_keys(systemdUnits('service')))->toBe([
-        'emailsquire-dkim.service', 'emailsquire-fpm.service', 'emailsquire-maildir-purge.service', 'emailsquire-maildir.service', 'emailsquire-queue.service', 'emailsquire-schedule.service',
+        'emailsquire-dkim.service', 'emailsquire-fpm.service', 'emailsquire-log.service', 'emailsquire-maildir-purge.service', 'emailsquire-maildir.service', 'emailsquire-queue.service', 'emailsquire-schedule.service',
     ]);
 });
 
-it('gives every service a timer of the same name, except long-running Type=simple ones', function () {
+it('gives every service a timer of the same name, except long-running Type=simple ones and the one that fail2ban starts', function () {
     foreach (systemdUnits('service') as $service => $unit) {
-        if ($unit['Service']['Type'] === 'simple') {
+        if ($unit['Service']['Type'] === 'simple' || $service === 'emailsquire-log.service') {
             expect(DeployFiles::path('systemd/'.basename($service, '.service').'.timer'))->not->toBeFile();
 
             continue;
@@ -27,8 +27,8 @@ it('gives every service a timer of the same name, except long-running Type=simpl
 
 it('runs files that exist in the repo', function () {
     foreach (systemdUnits('service') as $name => $unit) {
-        if ($name === 'emailsquire-fpm.service') {
-            continue; // Runs the packaged /usr/sbin/php-fpm8.4, not a file of ours.
+        if ($name === 'emailsquire-fpm.service' || $name === 'emailsquire-log.service') {
+            continue; // Run the packaged /usr/sbin/php-fpm8.4 and coreutils, not files of ours.
         }
         expect($unit['Service']['ExecStart'])->toMatch('#^/usr/bin/php /opt/emailsquire/current/\S+#', $name);
         preg_match('#/opt/emailsquire/current/(\S+)#', $unit['Service']['ExecStart'], $match);
@@ -85,10 +85,31 @@ it('runs the console PHP-FPM as emailsquire, with the socket in its runtime dire
         ->and($unit['ExecStart'])->toBe('/usr/sbin/php-fpm8.4 --nodaemonize --fpm-config /etc/emailsquire/php-fpm.conf -c /etc/emailsquire/php.ini');
 });
 
-it('keeps every unit off while the maintenance marker exists', function () {
+it('keeps every unit off while the maintenance marker exists, except the guard of the log', function () {
     foreach ([...systemdUnits('service'), ...systemdUnits('timer')] as $name => $unit) {
+        if ($name === 'emailsquire-log.service') {
+            // fail2ban does not start at all, with none of its jails, while a jail's log is missing, and it may be
+            // restarted during an upgrade as well. This unit only makes the log and touches no data.
+            expect($unit['Unit'])->not->toHaveKey('ConditionPathExists');
+
+            continue;
+        }
         expect($unit['Unit']['ConditionPathExists'] ?? null)->toBe('!/var/lib/emailsquire/maintenance', $name);
     }
+});
+
+it('makes the app\'s log as emailsquire each time before fail2ban starts', function () {
+    $unit = systemdUnits('service')['emailsquire-log.service'];
+
+    expect($unit['Unit']['Before'])->toBe('fail2ban.service')
+        ->and($unit['Install']['WantedBy'])->toBe('fail2ban.service')
+        ->and($unit['Service'])->toMatchArray([
+            'Type' => 'oneshot', 'User' => 'emailsquire', 'Group' => 'emailsquire',
+            'ExecStartPre' => '/usr/bin/mkdir -p /var/lib/emailsquire/storage/logs',
+            'ExecStart' => '/usr/bin/touch -a /var/lib/emailsquire/storage/logs/laravel.log',
+            'ReadWritePaths' => '/var/lib/emailsquire/storage', 'RestrictAddressFamilies' => 'AF_UNIX',
+        ])
+        ->and($unit['Service'])->not->toHaveKey('RemainAfterExit');
 });
 
 it('runs the queue worker as a restarting emailsquire service that may reach SMTP on 127.0.0.1', function () {
@@ -109,7 +130,7 @@ it('hardens the helper units further: private umask, no setuid, clock, kernel lo
     expect($unit)->toMatchArray([
         'UMask' => '0077', 'RestrictSUIDSGID' => 'yes', 'ProtectClock' => 'yes', 'ProtectKernelLogs' => 'yes', 'ProtectHostname' => 'yes',
     ]);
-})->with(['emailsquire-dkim.service', 'emailsquire-maildir.service', 'emailsquire-maildir-purge.service']);
+})->with(['emailsquire-dkim.service', 'emailsquire-log.service', 'emailsquire-maildir.service', 'emailsquire-maildir-purge.service']);
 
 it('applies the hardening block and never denies write+execute memory', function () {
     foreach (systemdUnits('service') as $name => $parsed) {

@@ -18,6 +18,8 @@ LARAVEL_LOG=/var/lib/emailsquire/storage/logs/laravel.log
 # The units that setup enables and starts. The timers start the other ones.
 TIMERS=(emailsquire-dkim.timer emailsquire-maildir.timer emailsquire-maildir-purge.timer emailsquire-schedule.timer)
 SERVICES=(emailsquire-fpm.service emailsquire-queue.service "${TIMERS[@]}")
+# Makes the app's log before fail2ban starts. It is not stopped for maintenance: fail2ban has to be able to start then.
+LOG_UNIT=emailsquire-log.service
 PACKAGES=(
     php8.4-fpm php8.4-cli php8.4-mysql php8.4-intl php8.4-mbstring php8.4-xml php8.4-curl
     apache2 certbot python3-certbot-apache fail2ban ca-certificates
@@ -1871,12 +1873,20 @@ If only the last one fails, go back with: systemctl disable emailsquire-fpm.serv
 # PURGE_LINKS are those that would turn it on as soon as the files are back.
 declare -A UNITS_OFF=()
 UNITS_MISSING=()
+# yes if setup enables LOG_UNIT: it is new, or setup has installed it and was stopped before it was enabled. One that the
+# owner has disabled or masked stays so.
+ENABLE_LOG_UNIT=no
 PURGE_TIMER=emailsquire-maildir-purge.timer
 PURGE_MISSING=()
 PURGE_LINKS=()
 look_at_units() {
     local unit state own
-    UNITS_OFF=() UNITS_MISSING=() PURGE_MISSING=() PURGE_LINKS=()
+    UNITS_OFF=() UNITS_MISSING=() PURGE_MISSING=() PURGE_LINKS=() ENABLE_LOG_UNIT=no
+    own=" $(state_get units) "
+    state="$(limited systemctl is-enabled -- "$LOG_UNIT" 2> /dev/null)" || true
+    if [[ "$state" == not-found || ( "$state" == disabled && ( "$TAKES_OVER" == no || "$own" == *" $LOG_UNIT "* ) ) ]]; then
+        ENABLE_LOG_UNIT=yes
+    fi
     if [[ "$TAKES_OVER" == no ]]; then
         # Somebody has masked it on purpose, also in a new installation.
         for unit in "${SERVICES[@]}"; do
@@ -1891,7 +1901,6 @@ look_at_units() {
         check_fpm_unit "${UNITS_OFF[emailsquire-fpm.service]:-disabled}"
         return 0
     fi
-    own=" $(state_get units) "
     for unit in "${SERVICES[@]}"; do
         # It exits with 1 for most of these.
         state="$(limited systemctl is-enabled -- "$unit" 2> /dev/null)" || true
@@ -2141,6 +2150,7 @@ preflight() {
 # Whether setup will add the drop-in to a unit: it is the owner's, and it goes on during maintenance.
 needs_drop_in() {
     local file="/etc/systemd/system/$1" state
+    [[ "$1" != "$LOG_UNIT" ]] || return 1
     state="$(file_state "$file")" || return 1
     [[ -e "$file" && "$state" != "$(hash_of "$RELEASE_DIR/deploy/systemd/$1")" ]] || return 1
     if is_unmodified "$file" "$state" || [[ "$(show_unit LoadState "$1")" == masked ]]; then return 1; fi
