@@ -395,7 +395,7 @@ Compare $DOVECOT_CONF with $RELEASE_DIR/deploy/dovecot/99-emailsquire.conf.in. I
 check_dovecot() {
     local copy="$WORK_DIR/dovecot" target out key
     target="$copy/${DOVECOT_CONF#/etc/dovecot/}"
-    if ! { mkdir "$copy" && cp -a /etc/dovecot/. "$copy" && rm -f "$target" && cp "$1" "$target"; } 2>> "$LOG_FILE"; then
+    if ! { copy_config /etc/dovecot "$copy" conf.d && rm -f "$target" && cp "$1" "$target"; } 2>> "$LOG_FILE"; then
         echo "Dovecot's configuration could not be copied for a check. See the end of $LOG_FILE."
         return 1
     fi
@@ -480,7 +480,7 @@ check_rspamd() {
         echo 'rspamd does not answer on 127.0.0.1, port 11332, where Postfix of the ISPmail guide expects it.'
         return 1
     fi
-    if ! { mkdir "$copy" && cp -a /etc/rspamd/. "$copy" && rm -f "$target" && cp "$1" "$target"; } 2>> "$LOG_FILE"; then
+    if ! { copy_config /etc/rspamd "$copy" local.d && rm -f "$target" && cp "$1" "$target"; } 2>> "$LOG_FILE"; then
         echo "rspamd's configuration could not be copied for a check. See the end of $LOG_FILE."
         return 1
     fi
