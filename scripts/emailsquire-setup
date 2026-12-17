@@ -40,6 +40,8 @@ RELEASE_DIR="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
 . "$RELEASE_DIR/scripts/setup/preflight.sh"
 # shellcheck source=scripts/setup/steps.sh
 . "$RELEASE_DIR/scripts/setup/steps.sh"
+# shellcheck source=scripts/setup/serve.sh
+. "$RELEASE_DIR/scripts/setup/serve.sh"
 
 trap leave EXIT
 # A command that fails where no failure was expected. A subshell only ends; the shell around it reports.
@@ -59,6 +61,7 @@ Options:
   --admin-email=ADDRESS   email address of the first administrator
   --webmail-url=URL       https:// address of your webmail (optional)
   --cert=FILE --key=FILE  use this certificate and key instead of getting one with certbot
+  --cert= --key=          get one with certbot after all, if an earlier run was given files
   --doveadm-port=PORT     local port for Dovecot's API (default 8080)
   --upgrade               upgrade an installed EmailSquire to this release
   --help                  show this text
@@ -67,7 +70,7 @@ The answers are remembered in /etc/emailsquire/setup.conf for the next run. Once
 exists, its values are used instead.
 
 Exit codes: 0 done, 1 a step failed, 2 wrong usage, 3 refused or not confirmed, nothing was changed.
-A change to Dovecot or rspamd that an earlier run was stopped in is undone first, also if 3 follows.
+A change to Dovecot, rspamd or Apache that an earlier run was stopped in is undone first, also if 3 follows.
 TEXT
 }
 
@@ -122,6 +125,7 @@ require_debian
 detect_install
 read_settings
 preflight
+ask_for_admin
 show_plan
 
 if [[ "$DRY_RUN" == yes ]]; then
@@ -145,6 +149,7 @@ if [[ "$INSTALL_KIND" == existing ]]; then state_set schema_created 0; fi
 state_set state setup-started
 save_settings
 say ''
+disable_broken_site
 step_packages
 step_user
 step_links
@@ -153,8 +158,12 @@ step_database
 step_caches
 step_dovecot
 step_rspamd
-if [[ -n "$UNREAD_SERVICE" ]]; then
-    say "$UNREAD_SERVICE may still use its old configuration, because the file that was kept was not read again. Reload it: systemctl reload $UNREAD_SERVICE"
-fi
-die "This version of emailsquire-setup cannot finish the installation yet. The app, its settings and its database are in place, and Dovecot and rspamd are configured for it, but nothing serves the console and its background work has not started.
-Continue with step 7 of the quick install in the install guide, and leave out steps 9 and 10: $INSTALL_GUIDE"
+say_unread
+step_units
+step_certificate
+doctor_gate
+step_start
+step_apache
+record_installation
+step_first_admin
+say_finished

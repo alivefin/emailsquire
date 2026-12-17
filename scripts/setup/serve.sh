@@ -1,0 +1,573 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034,SC2153 # VALUES is used and the settings are set in lib.sh
+# The last steps of emailsquire-setup: EmailSquire's own services, its certificate, the check with doctor, the
+# Apache site and the first administrator. What steps.sh says about its steps is true of these as well. Nobody can
+# reach the console before step_apache, so whatever fails until then leaves the server's own services as they are.
+
+# What visitors get now, for a message about a failure.
+console_state() {
+    if [[ -e "$SITE_LINK" ]]; then
+        echo 'Setup has changed nothing in Apache, which goes on serving the console as before.'
+    elif [[ "$SITE_BROKEN" == yes ]]; then
+        echo "The console's site is disabled, because Apache would not have started again with it. Apache goes on with its other sites as before."
+    else
+        echo 'The console is not served yet. Apache goes on with its other sites as before.'
+    fi
+}
+
+# What setup could not do itself, for the last message.
+TODO=()
+
+# say_unread: repeated at the end, because it is easily missed here.
+say_unread() {
+    if [[ -n "$UNREAD_SERVICE" ]]; then
+        say "$UNREAD_SERVICE may still use its old configuration, because the file that was kept was not read again. Reload it: systemctl reload $UNREAD_SERVICE"
+    fi
+}
+
+# will_be FILE CONTENT: prints the hash of CONTENT if install_generated would put it in place of FILE, or that of
+# FILE if the owner's stays.
+will_be() {
+    local state new
+    state="$(file_state "$1")" || return 1
+    new="$(printf '%s\n' "$2" | sha256sum | cut -d ' ' -f 1)" || return 1
+    if [[ "$state" == - || "$state" == "$new" ]] || grep -qxF "$state" <<< "$(generated_hashes "$1")"; then
+        printf '%s' "$new"
+    else
+        printf '%s' "$state"
+    fi
+}
+# copy_effective FILE CONTENT COPY: writes what FILE will be after install_generated to COPY.
+copy_effective() {
+    local state new
+    state="$(will_be "$1" "$2")" || return 1
+    new="$(printf '%s\n' "$2" | sha256sum | cut -d ' ' -f 1)" || return 1
+    rm -f "$3"
+    if [[ "$state" == "$new" ]]; then printf '%s\n' "$2" > "$3"; else cat "$1" > "$3"; fi
+}
+
+# ---------------------------------------------------------------------------------------------------
+# The units, PHP-FPM and fail2ban
+#
+# All files are checked before the first one is put in place, so a release with a mistake leaves nothing behind.
+
+step_units() {
+    local file ini pool
+    check_units
+    # Debian's own settings first: the last one counts.
+    ini="$(cat /etc/php/8.4/fpm/php.ini "$RELEASE_DIR/deploy/php/php.ini.append")" || die "$PHP_INI could not be written."
+    pool="$(< "$RELEASE_DIR/deploy/php/php-fpm.conf")"
+    check_fpm "$ini" "$pool"
+
+    say "Installing EmailSquire's units and its settings for PHP"
+    install_generated "$PHP_INI" 0640 root:emailsquire < <(printf '%s\n' "$ini")
+    install_generated "$FPM_CONF" 0640 root:emailsquire < <(printf '%s\n' "$pool")
+    for file in "$RELEASE_DIR"/deploy/systemd/*; do
+        install_generated "/etc/systemd/system/${file##*/}" 0644 root:root < "$file"
+    done
+    reload_systemd
+    # The app would make it at the first message, but fail2ban does not start a jail without its log.
+    if ! as_app test -e "$LARAVEL_LOG"; then run "Creating $LARAVEL_LOG" as_app touch "$LARAVEL_LOG"; fi
+    step_fail2ban
+}
+
+# systemd-analyze finds a wrong key as well, but says so only in its output.
+check_units() {
+    local out code=0
+    out="$(limited systemd-analyze verify --man=no --recursive-errors=no "$RELEASE_DIR"/deploy/systemd/* 2>&1)" || code=$?
+    to_log "$out"
+    # It also speaks of other units that it reads on the way.
+    out="$(grep -F emailsquire <<< "$out")" || out=''
+    if ((code != 0)) || [[ -n "$out" ]]; then
+        die "systemd would not accept the units of this release, so they were not installed:
+$(excerpt "${out:-systemd-analyze verify failed with exit code $code.}")
+$(console_state) When the cause is fixed, run setup again."
+    fi
+}
+
+# check_fpm INI POOL: php-fpm reads what the two files will be, as the user that it runs as later.
+check_fpm() {
+    local out code=0
+    make_work_dir
+    chgrp emailsquire "$WORK_DIR"
+    chmod 0750 "$WORK_DIR"
+    if ! (umask 027 && copy_effective "$PHP_INI" "$1" "$WORK_DIR/php.ini" && copy_effective "$FPM_CONF" "$2" "$WORK_DIR/php-fpm.conf" \
+        && chgrp emailsquire "$WORK_DIR"/php*); then
+        die "The settings for PHP could not be copied for a check. $(console_state) Run setup again."
+    fi
+    out="$(as_app env PHP_INI_SCAN_DIR=/etc/php/8.4/fpm/conf.d timeout --kill-after=5 30 \
+        /usr/sbin/php-fpm8.4 -t --fpm-config "$WORK_DIR/php-fpm.conf" -c "$WORK_DIR/php.ini" 2>&1)" || code=$?
+    remove_work_dir
+    out="${out//"$WORK_DIR"//etc/emailsquire}"
+    to_log "$(plain_lines <<< "$out")"
+    # A mistake in php.ini is not a failure for php-fpm: it ignores the rest of the file.
+    if ((code != 0)) || grep -qE '^PHP:|syntax error' <<< "$out"; then
+        die "PHP-FPM would not accept $FPM_CONF or $PHP_INI, so nothing was changed there:
+$(excerpt "$out")
+$(console_state) When the cause is fixed, run setup again."
+    fi
+}
+
+# Only where it has not read the units as they are now.
+reload_systemd() {
+    local state
+    state="$(cd "$RELEASE_DIR/deploy/systemd" && limited systemctl show --property=LoadState,NeedDaemonReload -- *)" || state=not-found
+    if grep -qE 'not-found|NeedDaemonReload=yes' <<< "$state"; then run 'Telling systemd about the units' limited systemctl daemon-reload; fi
+}
+
+FAIL2BAN_FILES=(filter.d/emailsquire.conf jail.d/emailsquire.conf)
+
+# The state "fail2ban=changed" stays until a reload is proven, so that a run that was stopped is made up for.
+step_fail2ban() {
+    local name content out code=0 changed=no before='' jail jails='' fresh=()
+    for name in "${FAIL2BAN_FILES[@]}"; do
+        content="$(< "$RELEASE_DIR/deploy/fail2ban/$name")"
+        if [[ "$(will_be "/etc/fail2ban/$name" "$content")" != "$(file_state "/etc/fail2ban/$name")" ]]; then changed=yes; fi
+        if [[ ! -e "/etc/fail2ban/$name" ]]; then fresh+=("/etc/fail2ban/$name"); fi
+    done
+    if [[ "$changed" == no && "$(state_get fail2ban)" != changed ]]; then
+        # Says which ones are kept.
+        install_fail2ban_files
+        if ! limited fail2ban-client status emailsquire > /dev/null 2>&1; then todo_fail2ban; fi
+        return 0
+    fi
+
+    make_work_dir
+    cp -a /etc/fail2ban "$WORK_DIR/fail2ban"
+    for name in "${FAIL2BAN_FILES[@]}"; do
+        copy_effective "/etc/fail2ban/$name" "$(< "$RELEASE_DIR/deploy/fail2ban/$name")" "$WORK_DIR/fail2ban/$name"
+    done
+    out="$(limited fail2ban-client -c "$WORK_DIR/fail2ban" -t 2>&1)" || code=$?
+    jail="$(limited fail2ban-client -c "$WORK_DIR/fail2ban" -d 2> /dev/null | grep -cF "['add', 'emailsquire'")" || jail=0
+    remove_work_dir
+    if ((code != 0)); then
+        die "fail2ban would not accept its configuration with EmailSquire's jail, so nothing was changed there:
+$(excerpt "${out//"$WORK_DIR/fail2ban"//etc/fail2ban}")
+$(console_state) When the cause is fixed, run setup again."
+    fi
+
+    if is_running fail2ban; then jails="$(fail2ban_jails)"; fi
+    state_set fail2ban changed
+    install_fail2ban_files
+    if [[ -z "$jails" ]] && ! is_running fail2ban; then
+        TODO+=('fail2ban does not run, so nobody is kept from guessing passwords. Start it: systemctl enable --now fail2ban')
+        state_set fail2ban 'done'
+        return 0
+    fi
+    say 'Reloading fail2ban'
+    (limited systemctl reload fail2ban) >> "$LOG_FILE" 2>&1 || code=$?
+    if ((code == 0)) && within 15 has_jails "$jails" "$jail"; then
+        state_set fail2ban 'done'
+        if [[ "$jail" == 0 ]]; then todo_fail2ban; fi
+        return 0
+    fi
+    # Only those that were not there before: an older version was accepted once, and is in the backup.
+    if ((${#fresh[@]} > 0)); then rm -f "${fresh[@]}"; fi
+    (limited systemctl reload-or-restart fail2ban) >> "$LOG_FILE" 2>&1 || true
+    if ! within 15 has_jails "$jails" 0; then
+        before=' It does not have all the jails now that it had before: look at fail2ban-client status and systemctl status fail2ban.'
+    fi
+    die "fail2ban did not start EmailSquire's jail. The files that setup had added for it are removed again.$before
+Look at the end of /var/log/fail2ban.log. $(console_state) When the cause is fixed, run setup again."
+}
+
+install_fail2ban_files() {
+    local name
+    # The filter first: the jail needs it.
+    for name in "${FAIL2BAN_FILES[@]}"; do
+        install_generated "/etc/fail2ban/$name" 0644 root:root < "$RELEASE_DIR/deploy/fail2ban/$name"
+    done
+}
+
+todo_fail2ban() {
+    TODO+=("fail2ban does not watch EmailSquire's log, because the jail emailsquire is disabled or fail2ban does not run. Look at fail2ban-client status and /etc/fail2ban/jail.d/emailsquire.conf.")
+}
+
+# Prints the names of the jails that run, one on each line.
+fail2ban_jails() { limited fail2ban-client status 2> /dev/null | sed -n 's/.*Jail list:[[:space:]]*//p' | tr -d ' ' | tr , '\n'; }
+
+# has_jails JAILS OURS: all of these run, and ours as well if OURS is not 0.
+has_jails() {
+    local now jail
+    now="$(fail2ban_jails)" || return 1
+    for jail in $1; do grep -qxF "$jail" <<< "$now" || return 1; done
+    if [[ "$2" != 0 ]]; then limited fail2ban-client status emailsquire > /dev/null 2>&1 || return 1; fi
+}
+
+# ---------------------------------------------------------------------------------------------------
+# The certificate
+
+# Before all other steps: Apache cannot be started with that site, and installing packages or certbot may try it.
+# No record is needed for this. Without the site Apache's configuration is valid, and step_apache enables it again.
+disable_broken_site() {
+    if [[ "$SITE_BROKEN" == no ]]; then return 0; fi
+    say "Disabling the site $SITE_LINK, because Apache would not start again with it"
+    disable_site || die "$SITE_LINK could not be disabled. See the end of $LOG_FILE, then run setup again."
+}
+
+step_certificate() {
+    local reason existing command="certbot certonly --apache --cert-name $ADMIN_HOST -d $ADMIN_HOST" code=0
+    local -a arguments=(certonly --apache --cert-name "$ADMIN_HOST" -d "$ADMIN_HOST")
+    find_certificate
+    if site_is_kept; then return 0; fi
+    # The preflight has looked at that one.
+    if [[ -n "$CERT_FILE" ]]; then return 0; fi
+    reason="$(wrong_certificate "$LIVE_CERT" "$LIVE_KEY")"
+    if [[ -z "$reason" ]]; then
+        say "Using the certificate in ${LIVE_CERT%/*}"
+        return 0
+    fi
+
+    if [[ "$ASSUME_YES" == yes ]]; then
+        # Only their owner can agree to Let's Encrypt's terms.
+        if ! has_certbot_account; then
+            die "certbot has no account on this server yet, and with --yes setup does not agree to Let's Encrypt's terms for you. $(console_state)
+Run this command once in a terminal, where certbot asks for your agreement, then run setup again:
+    $command
+Or use a certificate that you have: --cert=FILE --key=FILE"
+        fi
+        # Not `run`: what certbot says is in its own log, and the advice below is more useful than the label.
+        say "Getting a certificate for $ADMIN_HOST with certbot"
+        (certbot "${arguments[@]}" --non-interactive < /dev/null 9>&-) 2>&1 | plain_lines | tee -a "$LOG_FILE" || code=$?
+    else
+        say "Getting a certificate for $ADMIN_HOST with certbot. It may ask you for an email address and your agreement."
+        # It has the terminal, and as much time as its questions take.
+        (certbot "${arguments[@]}" 9>&-) || code=$?
+    fi
+    reason="$(wrong_certificate "$LIVE_CERT" "$LIVE_KEY")"
+    if ((code != 0)) || [[ -n "$reason" ]]; then
+        die "certbot got no certificate for $ADMIN_HOST (exit code $code). $(console_state)
+What to look at:
+  - The DNS records of $ADMIN_HOST, A and AAAA, have to lead to this server.
+  - Let's Encrypt has to reach this server on port 80: look at the firewall and the router.
+  - certbot's own log says what Let's Encrypt answered: /var/log/letsencrypt/letsencrypt.log
+When the cause is fixed, run setup again. Let's Encrypt allows only a few failed attempts in an hour.
+Or use a certificate that you have: --cert=FILE --key=FILE"
+    fi
+    if ! grep -rqsE '^[^#]*apache' /etc/letsencrypt/cli.ini /etc/letsencrypt/renewal-hooks/deploy; then
+        TODO+=("certbot renews the certificate by itself, but setup found no hook in /etc/letsencrypt/cli.ini or /etc/letsencrypt/renewal-hooks/deploy that reloads Apache afterwards. Add one, or Apache may go on with the old certificate until it expires.")
+    fi
+}
+
+# One of Let's Encrypt's staging server does not count: no browser trusts its certificates.
+has_certbot_account() {
+    [[ -n "$(find /etc/letsencrypt/accounts -name regr.json -not -path '*staging*' 2> /dev/null)" ]]
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Doctor
+
+# Both print doctor's JSON. Its exit code is 1 if a check failed. The app user's is the one that counts, because
+# the console runs as that user. But it cannot read everything that is checked, so root looks as well.
+doctor_app() {
+    as_app env COLUMNS=120 LINES=40 timeout --kill-after=5 120 \
+        /usr/bin/php "$RELEASE_DIR/artisan" emailsquire:doctor --require-server --json
+}
+doctor_root() {
+    env -i PATH="$PATH" TERM="${TERM:-dumb}" timeout --kill-after=5 120 \
+        "$RELEASE_DIR/scripts/root-artisan" emailsquire:doctor --require-server --json < /dev/null
+}
+
+# judge_doctor USER CODE: reads the JSON from stdin and prints what is wrong and what doctor warns of, with "fail: "
+# or "warn: " before each line. Fails if this is not the complete answer of doctor. Not Artisan: it only uses the
+# list of the checks in the release.
+judge_doctor() {
+    # shellcheck disable=SC2016 # PHP's variables, not Bash's
+    limited env -i PATH="$PATH" /usr/bin/php -d display_errors=0 -d log_errors=0 -r '
+        require $argv[1]."/vendor/autoload.php";
+        [, , $user, $code] = $argv;
+        // The app user may not read what Postfix asks the database, so there only that check may fail.
+        $accepted = $user === "app" ? ["postfix.sender_login_maps"] : [];
+        $required = $user === "root" ? ["postfix.sender_login_maps", "fs.dkim_dir", "fs.dkim_selector_map"] : [];
+        $rows = json_decode(stream_get_contents(STDIN), true);
+        if (! is_array($rows) || ! array_is_list($rows)) { exit(2); }
+        $seen = [];
+        $failed = false;
+        foreach ($rows as $row) {
+            $id = $row["id"] ?? null;
+            $status = $row["status"] ?? null;
+            if (! is_string($id) || isset($seen[$id]) || ! in_array($status, ["ok", "warn", "fail", "skip"], true)
+                || ! is_string($row["title"] ?? null) || ! (is_string($row["detail"] ?? "")) || ! is_array($row["items"] ?? [])) { exit(2); }
+            $seen[$id] = $row;
+            $failed = $failed || $status === "fail";
+        }
+        if (count($seen) < count(App\Doctor\Doctor::CHECKS)) { exit(2); }
+        foreach (["postfix.sender_login_maps", "fs.dkim_dir", "fs.dkim_selector_map"] as $id) {
+            if (! isset($seen[$id])) { exit(2); }
+        }
+        // doctor itself says with its exit code whether a check failed.
+        if ((int) $code !== ($failed ? 1 : 0)) { exit(2); }
+        foreach ($seen as $id => $row) {
+            $kind = "warn";
+            if (in_array($id, $required, true)) {
+                if ($row["status"] === "ok") { continue; }
+                $kind = "fail";
+            } elseif ($user === "root" || in_array($id, $accepted, true)) {
+                continue;
+            } elseif ($row["status"] === "fail") {
+                $kind = "fail";
+            } elseif ($row["status"] !== "warn") {
+                continue;
+            }
+            $text = $row["title"].($kind === $row["status"] ? "" : " (".$row["status"].", but it has to be ok)").": ".($row["detail"] ?? "no details");
+            foreach ($row["items"] ?? [] as $item) { $text .= "\n  - ".(is_string($item) ? $item : "?"); }
+            foreach (explode("\n", $text) as $line) { echo $kind, ": ", $line, "\n"; }
+        }
+    ' -- "$RELEASE_DIR" "$1" "$2" 2> /dev/null
+}
+
+# Stops setup unless doctor finds the server as it has to be. Only a complete answer counts as one.
+WARNINGS=''
+doctor_gate() {
+    local who out code verdict failures=''
+    say 'Checking the installation with doctor, as the user emailsquire and as root'
+    for who in app root; do
+        code=0
+        out="$("doctor_$who" 2>> "$LOG_FILE")" || code=$?
+        to_log "doctor as $who, exit code $code:" "$(plain_lines <<< "$out")"
+        if ! verdict="$(printf '%s' "$out" | judge_doctor "$who" "$code")"; then
+            die "doctor gave no complete answer (exit code $code), so setup does not know whether the installation works. Its output is at the end of $LOG_FILE. $(console_state)
+When the cause is fixed, run setup again."
+        fi
+        verdict="$(plain_lines <<< "$verdict")"
+        failures+="$(sed -n 's/^fail: /    /p' <<< "$verdict")"
+        if [[ "$who" == app ]]; then WARNINGS="$(sed -n 's/^warn: /    /p' <<< "$verdict")"; else continue; fi
+        failures+="${failures:+$'\n'}"
+    done
+    if [[ -n "$WARNINGS" ]]; then say 'doctor warns of this, which does not stop setup:' "$WARNINGS"; fi
+    if [[ -n "$failures" ]]; then
+        die "doctor found something that has to be fixed first:
+${failures%$'\n'}
+$(console_state) The install guide explains each check: $INSTALL_GUIDE
+When the cause is fixed, run setup again: it continues here."
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------------
+# The services
+
+# Prints a hash of what the services read only when they start. PHP-FPM keeps the configuration cache in memory.
+running_version() {
+    {
+        printf '%s\n' "$RELEASE_DIR"
+        cat "$PHP_INI" "$FPM_CONF" "${SERVICES[@]/#//etc/systemd/system/}" 2> /dev/null || true
+        as_app cat "$(cache_dir)/config.php"
+    } | sha256sum | cut -d ' ' -f 1
+}
+
+# show_unit PROPERTY UNIT
+show_unit() { limited systemctl show --property="$1" --value -- "$2"; }
+
+# Sets WANTED to our units without those that the owner has masked.
+WANTED=()
+find_units() {
+    local unit
+    WANTED=()
+    for unit in "${SERVICES[@]}"; do
+        if [[ "$(show_unit LoadState "$unit")" != masked ]]; then
+            WANTED+=("$unit")
+        elif [[ "$unit" == emailsquire-fpm.service ]]; then
+            die "The unit $unit is masked, so the console cannot run. $(console_state) Unmask it, then run setup again: systemctl unmask $unit"
+        else
+            TODO+=("The unit $unit is masked, so setup did not start it, and what it does is not done. To change that: systemctl unmask $unit, then run setup again.")
+        fi
+    done
+}
+
+# Prints the units in WANTED that are not active, or that started again within two seconds.
+failing_units() {
+    local unit state
+    local -A before=()
+    for unit in "${WANTED[@]}"; do before[$unit]="$(show_unit ActiveState,MainPID "$unit")"; done
+    sleep 2
+    for unit in "${WANTED[@]}"; do
+        state="$(show_unit ActiveState,MainPID "$unit")"
+        if [[ "$state" != "${before[$unit]}" ]] || ! grep -qx active <<< "$state"; then echo "$unit"; fi
+    done
+}
+
+# Timers that were skipped during a maintenance do not start again by themselves, so each unit is started here.
+step_start() {
+    local unit version failing new=() start=() code=0 state
+    find_units
+    for unit in "${WANTED[@]}"; do
+        state="$(limited systemctl is-enabled "$unit" 2> /dev/null)" || true
+        if [[ "$state" != enabled ]]; then new+=("$unit"); fi
+        if [[ "$state" != enabled || "$(show_unit ActiveState "$unit")" != active ]]; then start+=("$unit"); fi
+    done
+    version="$(running_version)"
+    if ((${#start[@]} == 0)) && [[ "$(state_get running)" == "$version" ]]; then return 0; fi
+
+    if [[ "$(state_get running)" != "$version" ]]; then
+        say "Starting EmailSquire's services: ${WANTED[*]}"
+        (limited systemctl enable "${WANTED[@]}") >> "$LOG_FILE" 2>&1 || code=$?
+        # The worker finishes the mail that it is sending, for which systemd gives it 90 seconds.
+        if ((code == 0)); then (timeout --kill-after=5 120 systemctl restart "${WANTED[@]}") >> "$LOG_FILE" 2>&1 || code=$?; fi
+    else
+        say "Starting EmailSquire's services: ${start[*]}"
+        (limited systemctl enable --now "${start[@]}") >> "$LOG_FILE" 2>&1 || code=$?
+    fi
+    failing="$(failing_units)"
+    if ((code == 0)) && [[ -z "$failing" && -S /run/php/emailsquire/fpm.sock ]]; then
+        state_set running "$version"
+        return 0
+    fi
+    failing="${failing:-emailsquire-fpm.service}"
+    # What ran before this run stays.
+    if ((${#new[@]} > 0)); then (timeout --kill-after=5 120 systemctl disable --now "${new[@]}") >> "$LOG_FILE" 2>&1 || true; fi
+    die "These services did not start, or did not go on running: ${failing//$'\n'/ }
+$(if ((${#new[@]} > 0)); then echo "Setup has stopped and disabled again what it had enabled: ${new[*]}. "; fi)$(console_state)
+Look at journalctl -u $(head -n 1 <<< "$failing"). When the cause is fixed, run setup again."
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Apache
+
+# Prints this server's own addresses as visitors use them, without loopback and link-local ones: first those that the
+# console's name leads to, and IPv4 before IPv6. Another site may be bound to a loopback address.
+own_addresses() {
+    local own named
+    own="$(limited ip -o address 2> /dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }' | grep -vE '^(127\.|::1$|fe[89ab])' \
+        | awk '/:/ { six = six $0 "\n"; next } { print } END { printf "%s", six }')" || return 1
+    [[ -n "$own" ]] || return 1
+    named="$(limited getent ahosts "$ADMIN_HOST" | awk '{ print $1 }' | sort -u)" || named=''
+    { grep -xF -e "${named:-none}" <<< "$own" || true; printf '%s\n' "$own"; } | awk '!seen[$0]++'
+}
+
+# ask_console ADDRESS [CURL-OPTION...]: prints what the console answers there to somebody who has not signed in.
+ask_console() {
+    local address="$1"
+    if [[ "$address" == *:* ]]; then address="[$address]"; fi
+    curl -q --silent --noproxy '*' --connect-timeout 3 --max-time 10 --resolve "$ADMIN_HOST:443:$address" "${@:2}" \
+        --header 'Accept: application/json' --write-out '\n%{http_code}' "https://$ADMIN_HOST/api/v1/me" | head -c 10000
+}
+
+# EmailSquire's own 401 on one of the addresses. Every site has to be on all of them: the preflight refuses others.
+ADDRESSES=''
+CONSOLE_ADDRESS=''
+console_answers() {
+    local address answer
+    for address in $ADDRESSES; do
+        # Whether the certificate is trusted is another question: see say_finished.
+        answer="$(ask_console "$address" --insecure 2> /dev/null)" || true
+        if [[ "${answer##*$'\n'}" == 401 && "$answer" == *'"code":"unauthenticated"'* ]]; then
+            CONSOLE_ADDRESS="$address"
+            return 0
+        fi
+        if [[ "${answer##*$'\n'}" == 000 ]]; then
+            VERIFY_PROBLEM="There was no answer from https://$ADMIN_HOST on $address."
+        else
+            VERIFY_PROBLEM="https://$ADMIN_HOST on $address answered with the status $(plain "${answer##*$'\n'}"), and not as EmailSquire does."
+        fi
+    done
+    return 1
+}
+
+apache_is_ready() {
+    # With its exit code, which can say that Apache has ended.
+    was_reloaded apache2 || return "$?"
+    console_answers
+}
+
+# check_site NEW: Apache reads a copy of /etc/apache2 with the new file, its link and the modules that it needs.
+check_site() {
+    local copy="$WORK_DIR/apache2" out
+    if ! { copy_apache && rm -f "$copy/sites-available/${SITE_CONF##*/}" && cp "$1" "$copy/sites-available/${SITE_CONF##*/}" \
+        && ln -sfn "../sites-available/${SITE_CONF##*/}" "$copy/sites-enabled/${SITE_LINK##*/}" \
+        && enable_modules "$copy" "${NEW_MODULES[@]}"; } 2>> "$LOG_FILE"; then
+        echo "Apache's configuration could not be copied for a check. See the end of $LOG_FILE."
+        return 1
+    fi
+    if ! out="$(test_apache_copy)"; then
+        printf 'Apache would not accept it:\n%s\n' "$(excerpt "${out//"$copy"//etc/apache2}")"
+        return 1
+    fi
+}
+
+step_apache() {
+    local content
+    ADDRESSES="$(own_addresses)" || ADDRESSES=''
+    if [[ -z "$ADDRESSES" ]]; then
+        die "This server has no network address of its own besides loopback and link-local ones (ip address shows them), so setup could not check whether visitors reach the console. $(console_state) Run setup again when the network is up."
+    fi
+    if has_foreign_link; then
+        say "$SITE_LINK is not a link to $SITE_CONF, so it is left as it is."
+        KEPT+=("$SITE_LINK")
+    else
+        content="$(site_conf)" || die "$SITE_CONF could not be written."
+        replace_live "$SITE_CONF" 0644 root:root apache2 check_site apache_is_ready < <(printf '%s\n' "$content")
+    fi
+    # Not always what was just proven: the owner may have changed the file, or PHP-FPM was restarted.
+    if ! within 10 console_answers; then
+        die "Apache does not serve the console. $VERIFY_PROBLEM
+Compare $SITE_LINK with $RELEASE_DIR/deploy/apache/emailsquire.conf.in. If it is right, reload Apache: systemctl reload apache2. $(where_to_look apache2)
+When the cause is fixed, run setup again."
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------------
+# The end
+
+# Only now is this an installation. A run that was stopped before the last line continues as such.
+record_installation() {
+    state_set schema_created 0
+    state_set version "$(< "$RELEASE_DIR/VERSION")"
+    state_set state tarball
+}
+
+# Who has the link can become the administrator, so it goes to the terminal and nowhere else: without one none is
+# made. The app's program has no terminal itself, see as_user.
+LINK_SHOWN=no
+step_first_admin() {
+    local admins out code=0 command=/opt/emailsquire/current/scripts/root-artisan
+    db_count admins "$ADMIN_QUERY"
+    if [[ "$admins" != 0 ]]; then return 0; fi
+    command+=' emailsquire:create-admin'
+    if [[ -z "$ADMIN_EMAIL" ]]; then
+        TODO+=("There is no administrator yet, and nobody has said who the first one is. Run setup again in a terminal with --admin-email=ADDRESS, or run this command with the address at its end. It prints a secret link to set the password:
+    $command")
+        return 0
+    elif ! has_terminal; then
+        TODO+=("There is no administrator yet: setup had no terminal to show the secret link on. Run this command, which prints it:
+    $command $ADMIN_EMAIL")
+        return 0
+    fi
+    # Not exported, and only Bash itself ever gets it.
+    out="$(artisan_app emailsquire:create-admin "$ADMIN_EMAIL" 2>&1)" || code=$?
+    if ((code != 0)); then
+        printf '%s\n' "$out" | to_terminal || true
+        die "The first administrator $ADMIN_EMAIL could not be created. The reason is on the terminal. The console itself is installed and answers at https://$ADMIN_HOST.
+When the cause is fixed, run setup again, or run: $command $ADMIN_EMAIL"
+    fi
+    say '' "The first administrator is $ADMIN_EMAIL. The secret link to set the password is shown only on the terminal."
+    printf '%s\n' "$out" | to_terminal
+    LINK_SHOWN=yes
+}
+
+say_finished() {
+    local text code=0
+    if [[ -n "$CONSOLE_ADDRESS" ]]; then ask_console "$CONSOLE_ADDRESS" > /dev/null 2>&1 || code=$?; fi
+    # curl's code for a certificate that it does not trust.
+    if ((code == 60)); then
+        TODO+=("This server does not trust the certificate of https://$ADMIN_HOST, so browsers may warn of it as well. A self-signed one is always like that.")
+    fi
+    if [[ "$DNS_DOUBT" == yes ]]; then
+        TODO+=("From this server $ADMIN_HOST does not seem to lead here. Open https://$ADMIN_HOST from another computer to see whether it does.")
+    fi
+    if ((${#KEPT[@]} > 0)); then
+        text="$(printf '%s\n' "${KEPT[@]}" | sort -u)"
+        TODO+=("These files are yours or were changed, so setup kept them. Compare them with those in $RELEASE_DIR/deploy:
+    ${text//$'\n'/$'\n    '}")
+    fi
+    if [[ -n "$WARNINGS" ]]; then TODO+=("doctor warns of this:"$'\n'"$WARNINGS"); fi
+
+    say '' "EmailSquire is installed and answers at https://$ADMIN_HOST"
+    if [[ "$LINK_SHOWN" == yes ]]; then
+        say '' 'What to do next:' \
+            '  1. Open the link above in a browser and set your password. It works once; a new run of setup shows another one.' \
+            '  2. Set up the second factor that the console then asks for: an authenticator app or a passkey.' \
+            "  3. Copy $ENV_FILE to a safe place outside this server. Without its APP_KEY nobody can read the second factors in a backup of the database."
+    fi
+    if ((${#TODO[@]} > 0)); then say '' 'Please note:' "${TODO[@]/#/  - }"; fi
+    say_unread
+}
