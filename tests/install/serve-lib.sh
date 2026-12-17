@@ -207,6 +207,7 @@ library() {
 
 TRASH_DIR=/var/vmail/.emailsquire-trash
 PURGE=emailsquire-maildir-purge.timer
+PURGE_SERVICE=emailsquire-maildir-purge.service
 # Deleted for good as soon as the timer for it starts: it is older than 30 days.
 ARCHIVE=$TRASH_DIR/example.org/anna-20260101000000
 
@@ -223,6 +224,11 @@ archive_is_there() {
 purge_is_due() {
     install -d /var/lib/systemd/timers
     touch -d '3 days ago' "/var/lib/systemd/timers/stamp-$PURGE"
+}
+
+purge_is_not_due() {
+    install -d /var/lib/systemd/timers
+    touch "/var/lib/systemd/timers/stamp-$PURGE"
 }
 
 state_of() { systemctl is-enabled "$1" || true; }

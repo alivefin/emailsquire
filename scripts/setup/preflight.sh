@@ -111,43 +111,89 @@ has_units() {
     return 1
 }
 
-# Sets PURGE_TRASH to the directory in which the purge timer's service deletes old archives, and PURGE_DAYS to how old they
-# are then. A file of the operator's can name others than the helper does by itself. Each is empty if that cannot be told.
+# Sets PURGE_TRASHES to the directories in which the purge timer's service deletes old archives, and PURGE_DAYS to how old
+# they are then. A file of the operator's can name others than the helper does by itself. Both are empty if that cannot be
+# told, and PURGE_DAYS is also empty if it is not the same everywhere.
 PURGE_SERVICE=emailsquire-maildir-purge.service
-PURGE_TRASH=''
+PURGE_TRASHES=()
 PURGE_DAYS=''
-OLD_TRASH=no # yes if there was something in PURGE_TRASH before a new installation began
+OLD_TRASH=no # yes if there was something in PURGE_TRASHES before a new installation began
 look_at_purge() {
-    local file="/etc/systemd/system/$PURGE_SERVICE" command root=/var/vmail
-    PURGE_TRASH='' PURGE_DAYS=''
-    [[ -e "$file" ]] || file="$RELEASE_DIR/deploy/systemd/$PURGE_SERVICE"
-    # The last command counts. A line that ends with a backslash goes on in the next one.
-    command="$(cat "$file" "/etc/systemd/system/$PURGE_SERVICE.d"/*.conf 2> /dev/null | sed -e ':a' -e '/\\$/{N;s/\\\n/ /;ta' -e '}' \
-        | sed -nE 's/^[[:space:]]*ExecStart[[:space:]]*=//p' | tail -n 1)" || true
-    if [[ "$command" != */helpers/maildir.php\ purge* ]]; then return 0; fi
-    PURGE_DAYS=30
-    if [[ "$command" == *--retention-days* ]]; then
-        PURGE_DAYS=''
-        if [[ "$command" =~ .*\ --retention-days=([0-9]+)(\ |$) ]]; then PURGE_DAYS="${BASH_REMATCH[1]}"; fi
-    fi
-    if [[ "$command" == *--mail-root* ]]; then
-        root=''
-        if [[ "$command" =~ .*\ --mail-root=(/[A-Za-z0-9/._-]*)(\ |$) ]]; then root="${BASH_REMATCH[1]}"; fi
-    fi
-    if [[ "$command" == *--trash-dir* ]]; then
-        if [[ "$command" =~ .*\ --trash-dir=(/[A-Za-z0-9/._-]*)(\ |$) ]]; then PURGE_TRASH="${BASH_REMATCH[1]}"; fi
-    elif [[ -n "$root" ]]; then
-        PURGE_TRASH="${root%/}/.emailsquire-trash"
-    fi
+    local file="/etc/systemd/system/$PURGE_SERVICE" line name command word words root trash days
+    local key='^[[:space:]]*(Exec(Condition|StartPre|Start|StartPost|Stop|StopPost))[[:space:]]*=[[:space:]]*(.*)$'
+    # With a quote, a variable or a second command in the line, something else could be deleted than it seems.
+    local odd='[^A-Za-z0-9=/._@:+! -]'
+    local -A programs=()
+    PURGE_TRASHES=() PURGE_DAYS=''
+    # Setup puts this one there if there is none, or only a mask that somebody takes away.
+    [[ -s "$file" ]] || file="$RELEASE_DIR/deploy/systemd/$PURGE_SERVICE"
+    # systemd runs them all. An empty one takes back those before it, and a line that ends with a backslash goes on in the
+    # next one.
+    while IFS= read -r line; do
+        [[ "$line" =~ $key ]] || continue
+        name="${BASH_REMATCH[1]}" command="${BASH_REMATCH[3]//$'\t'/ }"
+        if [[ -z "$command" ]]; then programs[$name]=''; else programs[$name]+="$command"$'\n'; fi
+    done < <(awk '/^[ \t]*[#;]/ { next } sub(/\\$/, " ") { printf "%s", $0; next } { print }' \
+        "$file" "/etc/systemd/system/$PURGE_SERVICE.d"/*.conf 2> /dev/null || true)
+    [[ -n "${programs[ExecStart]:-}" ]] || return 0
+    while IFS= read -r command; do
+        [[ -n "$command" ]] || continue
+        root=/var/vmail trash='' days=30
+        if [[ "$command" =~ $odd || "$command " != */helpers/maildir.php\ purge\ * ]]; then root=''; fi
+        read -ra words <<< "$command"
+        for word in "${words[@]}"; do
+            case "$word" in
+                *..*) root='' ;;
+                --trash-dir=/*) trash="${word#*=}" ;;
+                --mail-root=/*) if [[ -n "$root" ]]; then root="${word#*=}"; fi ;;
+                --retention-days=*) days="${word#*=}" ;;
+                --trash-dir* | --mail-root* | --retention-days*) root='' ;;
+            esac
+        done
+        if [[ -z "$root" ]]; then
+            PURGE_TRASHES=() PURGE_DAYS=''
+            return 0
+        fi
+        if ((${#PURGE_TRASHES[@]} == 0)); then PURGE_DAYS="$days"; elif [[ "$PURGE_DAYS" != "$days" ]]; then PURGE_DAYS=''; fi
+        PURGE_TRASHES+=("$(realpath -ms -- "${trash:-$root/.emailsquire-trash}")")
+    done < <(printf '%s' "${programs[@]}")
 }
-# Only a clear answer counts: whatever is in there could be deleted.
+
+# Exits with 0 only if it has seen that nothing is in the directory, or that there is no such directory, and with 1 if
+# there is something. "Not there" can also mean that this user may not look, so it has to be missing in the list of the
+# nearest directory above it that can be read.
+# shellcheck disable=SC2016 # another shell expands it
+SEE_THAT_IT_IS_EMPTY='
+    directory="$1"
+    if [[ -d "$directory" ]]; then
+        found="$(find -H "$directory" -mindepth 1 -print -quit)" || exit 2
+        [[ -z "$found" ]]
+        exit
+    fi
+    if [[ -e "$directory" || -L "$directory" ]]; then exit 1; fi
+    while [[ -n "$directory" ]]; do
+        above="${directory%/*}"
+        if [[ -e "${above:-/}" || -L "$above" ]]; then
+            found="$(find -H "${above:-/}" -mindepth 1 -maxdepth 1 -name "${directory##*/}")" || exit 2
+            [[ -z "$found" ]] || exit 2
+            exit 0
+        fi
+        directory="$above"
+    done
+    exit 2'
+# Only a clear answer counts: whatever is in there could be deleted. On a network file system vmail may see more than root.
 trash_is_empty() {
-    local found
-    [[ -n "$PURGE_TRASH" ]] || return 1
-    if [[ ! -e "$PURGE_TRASH" && ! -L "$PURGE_TRASH" ]]; then return 0; fi
-    [[ -d "$PURGE_TRASH" ]] || return 1
-    found="$(limited find -H "$PURGE_TRASH" -mindepth 1 -print -quit 2> /dev/null)" || return 1
-    [[ -z "$found" ]]
+    local trash code
+    ((${#PURGE_TRASHES[@]} > 0)) || return 1
+    for trash in "${PURGE_TRASHES[@]}"; do
+        code=0
+        limited bash -c "$SEE_THAT_IT_IS_EMPTY" - "$trash" 2> /dev/null || code=$?
+        case "$code" in
+            0) ;;
+            1) return 1 ;;
+            *) as_user vmail timeout --kill-after=5 30 bash -c "$SEE_THAT_IT_IS_EMPTY" - "$trash" 2> /dev/null || return 1 ;;
+        esac
+    done
 }
 
 # To change to another release is an upgrade, which first makes a copy of the app's tables. Not for a new installation
@@ -544,16 +590,20 @@ closed_directory() {
     problem "$1 is closed to accounts that need it: $2. Setup does not change the mode of a directory that was there before. Open it:
 $(printf '    %s\n' "${@:3}")"
 }
-# check_apps_directory DIRECTORY [FIND-OPTION...]: the app has to be able to write in it and in those below it.
+# check_apps_directory DIRECTORY [FIND-OPTION...]: the app has to be able to write in it and in those below it. The
+# lost+found of a file system is root's and stays so.
 check_apps_directory() {
-    local closed
+    local closed repair=("chown -hR emailsquire:emailsquire $1" "chmod -R u+rwX $1")
     [[ -d "$1" ]] || return 0
     # find fails as well where it may not look, and has printed that directory then.
-    closed="$(as_app find -H "$1" "${@:2}" -type d ! '(' -readable -writable -executable ')' -print -quit 2> /dev/null)" || true
+    closed="$(as_app find -H "$1" "${@:2}" -name lost+found -prune -o -type d ! '(' -readable -writable -executable ')' -print -quit 2> /dev/null)" || true
     [[ -n "$closed" ]] || return 0
+    if [[ -n "$(find -H "$1" -name lost+found -print -quit)" ]]; then
+        repair=("find $1 -name lost+found -prune -o -exec chown -h emailsquire:emailsquire {} +"
+            "find $1 -name lost+found -prune -o ! -type l -exec chmod u+rwX {} +")
+    fi
     problem "The app's account emailsquire cannot read and write in $(plain "$closed"). Give everything in $1 back to it:
-    chown -hR emailsquire:emailsquire $1
-    chmod -R u+rwX $1"
+$(printf '    %s\n' "${repair[@]}")"
 }
 
 declare -A BROKEN=() # services whose configuration was not accepted, so that other checks need not repeat it
@@ -1208,7 +1258,9 @@ Give what answers there now a site of its own, which takes everything from the m
 $(plain_lines <<< "$commands    systemctl reload apache2")"
 }
 # joined TEXT...: one line with commas.
-joined() { local text; printf -v text ', %s' "$@"; printf '%s' "${text#, }"; }
+joined() { joined_with ', ' "$@"; }
+# joined_with SEPARATOR TEXT...
+joined_with() { local text; printf -v text "$1%s" "${@:2}"; printf '%s' "${text#"$1"}"; }
 
 # A server behind NAT does not have its public address, so this never stops setup.
 check_dns() {
@@ -1712,34 +1764,34 @@ If only the last one fails, go back with: systemctl disable emailsquire-fpm.serv
 }
 
 # Who runs the server may have turned a unit off, so setup only names it. UNITS_OFF has the reason for each: what
-# systemctl is-enabled says, stopped if it is enabled and does not run, new if its file was missing, or trash if a new
-# installation leaves it off because of OLD_TRASH. UNITS_MISSING
-# are those that setup installs and turns on. The state file names them and the new one until all is done, so that the
-# next run does not take them for units that somebody turned off.
+# systemctl is-enabled says, or one of these:
+#   stopped   it is enabled and does not run
+#   dangling  its file is a link that leads nowhere, which setup leaves as it is
+#   new       the timer that deletes mail, or its service, was missing
+#   trash     a new installation leaves that timer off because of OLD_TRASH
+#   blocked   that timer can do nothing, because of what is in the place of its service
+# UNITS_MISSING are those that setup installs and turns on. The state file names them and those in PURGE_MISSING until all
+# is done, so that the next run does not take them for units that somebody turned off.
 #
-# The timer that deletes mail is never turned on here, and not started either: it may catch up on it at once.
-# PURGE_LINKS are those that would turn it on as soon as its file is back.
+# The timer that deletes mail is never turned on here, and not started either: it may catch up on it at once. And if it
+# could not delete anything before, because a file of these two units was missing, it must not be able to afterwards.
+# PURGE_LINKS are those that would turn it on as soon as the files are back.
 declare -A UNITS_OFF=()
 UNITS_MISSING=()
 PURGE_TIMER=emailsquire-maildir-purge.timer
+PURGE_MISSING=()
 PURGE_LINKS=()
 look_at_units() {
     local unit state own
-    UNITS_OFF=() UNITS_MISSING=() PURGE_LINKS=()
+    UNITS_OFF=() UNITS_MISSING=() PURGE_MISSING=() PURGE_LINKS=()
     if [[ "$TAKES_OVER" == no ]]; then
         # Somebody has masked it on purpose, also in a new installation.
         for unit in "${SERVICES[@]}"; do
             state="$(limited systemctl is-enabled -- "$unit" 2> /dev/null)" || true
-            if [[ "$state" == masked* ]]; then
+            if [[ "$unit" == "$PURGE_TIMER" ]]; then
+                look_at_purge_timer "$state"
+            elif [[ "$state" == masked* ]]; then
                 UNITS_OFF[$unit]="$state"
-            elif [[ "$unit" == "$PURGE_TIMER" && "$OLD_TRASH" == yes ]]; then
-                # Setup does not turn it on, so if it is on after a run that was stopped, somebody else has done it.
-                case "$state $(show_unit ActiveState "$unit")" in
-                    'enabled active') ;;
-                    enabled\ *) UNITS_OFF[$unit]=stopped ;;
-                    'disabled active') UNITS_OFF[$unit]=disabled ;;
-                    *) UNITS_OFF[$unit]=trash ;;
-                esac
             fi
         done
         find_purge_links
@@ -1750,30 +1802,89 @@ look_at_units() {
     for unit in "${SERVICES[@]}"; do
         # It exits with 1 for most of these.
         state="$(limited systemctl is-enabled -- "$unit" 2> /dev/null)" || true
-        case "$state" in
-            enabled)
-                if [[ "$unit" == "$PURGE_TIMER" && "$(show_unit ActiveState "$unit")" != active ]]; then UNITS_OFF[$unit]=stopped; fi
-                ;;
-            not-found)
-                if [[ "$unit" == "$PURGE_TIMER" ]]; then UNITS_OFF[$unit]=new; else UNITS_MISSING+=("$unit"); fi
-                ;;
-            # It says so for a file that it cannot read, too.
-            '') unchecked "Whether $unit is enabled" "systemctl is-enabled $unit" ;;
-            *)
-                if [[ "$unit" == emailsquire-fpm.service ]]; then
-                    check_fpm_unit "$state"
-                elif [[ "$state" == disabled && "$own" == *" $unit "* ]]; then
-                    if [[ "$unit" == "$PURGE_TIMER" ]]; then UNITS_OFF[$unit]=new; else UNITS_MISSING+=("$unit"); fi
-                else
-                    UNITS_OFF[$unit]="$state"
-                fi
-                ;;
-        esac
+        # It also says nothing for a file that it cannot read.
+        if [[ -z "$state" ]]; then
+            unchecked "Whether $unit is enabled" "systemctl is-enabled $unit"
+        elif [[ "$unit" == "$PURGE_TIMER" ]]; then
+            look_at_purge_timer "$state"
+        elif [[ "$state" == enabled ]]; then
+            :
+        elif [[ "$state" == not-found ]]; then
+            if [[ "$unit" != emailsquire-fpm.service && "$(obstacle "$unit")" == dangling ]]; then
+                UNITS_OFF[$unit]=dangling
+            else
+                UNITS_MISSING+=("$unit")
+            fi
+        elif [[ "$unit" == emailsquire-fpm.service ]]; then
+            check_fpm_unit "$state"
+        elif [[ "$state" == disabled && "$own" == *" $unit "* ]]; then
+            UNITS_MISSING+=("$unit")
+        else
+            UNITS_OFF[$unit]="$state"
+        fi
     done
     find_purge_links
 }
-# Whether setup installs the timer and has to see to it that it is off.
-keeps_purge_off() { [[ "${UNITS_OFF[$PURGE_TIMER]:-}" == new || "${UNITS_OFF[$PURGE_TIMER]:-}" == trash ]]; }
+
+# obstacle UNIT: what is in the place of its file and keeps it from running, if anything is: masked or dangling. Setup
+# replaces neither. systemd takes an empty file for a mask as well.
+obstacle() {
+    local file="/etc/systemd/system/$1"
+    if [[ -e "$file" ]]; then
+        if [[ ! -s "$file" ]]; then echo masked; fi
+    elif [[ -L "$file" ]]; then
+        echo dangling
+    fi
+}
+# is_missing UNIT: setup will put its file in place, and without it the unit cannot start. A mask in /run does not count as a
+# file: one in /etc wins over it.
+is_missing() {
+    local file
+    if [[ -e "/etc/systemd/system/$1" || -L "/etc/systemd/system/$1" ]]; then return 1; fi
+    file="$(show_unit FragmentPath "$1")" || file=''
+    [[ "$(show_unit LoadState "$1")" != loaded || ! -e "$file" ]]
+}
+
+# look_at_purge_timer STATE: finds out whether the timer that deletes mail stays off, and why.
+look_at_purge_timer() {
+    local state="$1" own unit off='' put_back=no active
+    own=" $(state_get units) "
+    PURGE_MISSING=()
+    for unit in "$PURGE_TIMER" "$PURGE_SERVICE"; do
+        if is_missing "$unit"; then
+            PURGE_MISSING+=("$unit")
+        elif [[ "$state" != enabled && "$own" == *" $unit "* ]]; then
+            # A run that was stopped has put it back.
+            PURGE_MISSING+=("$unit")
+            put_back=yes
+        fi
+    done
+    active="$(show_unit ActiveState "$PURGE_TIMER")" || active=''
+    off="$(obstacle "$PURGE_TIMER")"
+    if [[ -n "$off" ]]; then
+        :
+    elif [[ "$TAKES_OVER" == no && "$OLD_TRASH" == yes ]] && { ((${#PURGE_MISSING[@]} > 0)) || [[ "$state" != enabled ]]; }; then
+        off=trash
+    elif ((${#PURGE_MISSING[@]} > 0)) && [[ "$TAKES_OVER" == yes || "$state" == masked* || "$put_back" == yes ]]; then
+        off=new
+    elif [[ -n "$(obstacle "$PURGE_SERVICE")" && ( "$state" == enabled || "$TAKES_OVER" == no ) ]]; then
+        off=blocked
+    elif [[ "$state" != enabled ]]; then
+        if [[ "$TAKES_OVER" == yes ]]; then off="$state"; fi
+    elif [[ "$active" != active && ( "$TAKES_OVER" == yes || "$OLD_TRASH" == yes ) ]]; then
+        # In a new installation that has found an old trash, somebody else has enabled it.
+        off=stopped
+    fi
+    if [[ -n "$off" ]]; then UNITS_OFF[$PURGE_TIMER]="$off"; fi
+}
+# Whether setup puts back what the timer needs to delete mail, and has to see to it that it does not.
+keeps_purge_off() {
+    case "${UNITS_OFF[$PURGE_TIMER]:-}" in
+        '') return 1 ;;
+        new | trash) return 0 ;;
+        *) [[ " ${PURGE_MISSING[*]} " == *" $PURGE_SERVICE "* ]] ;;
+    esac
+}
 find_purge_links() {
     if keeps_purge_off; then
         mapfile -t PURGE_LINKS < <(find /etc/systemd/system /run/systemd/system -mindepth 2 -maxdepth 2 -type l \
@@ -1810,20 +1921,51 @@ unmask_command() { if [[ "$2" == masked-runtime ]]; then echo "systemctl unmask 
 # target_of UNIT: which target starts it with the server.
 target_of() { if [[ "$1" == *.timer ]]; then echo timers.target; else echo multi-user.target; fi; }
 
+# turn_on_purge COMMAND: how to turn on the timer that deletes mail, which is COMMAND unless something is in the place of a
+# file. With that gone the file is missing, so setup puts it there and leaves the timer off.
+turn_on_purge() {
+    local unit first=()
+    for unit in "$PURGE_TIMER" "$PURGE_SERVICE"; do
+        case "$(obstacle "$unit")" in
+            masked) first+=("systemctl unmask $unit") ;;
+            dangling) first+=("rm /etc/systemd/system/$unit") ;;
+        esac
+    done
+    if ((${#first[@]} == 0)); then
+        echo "$1"
+    else
+        printf '%s, then run setup again, which puts the missing file in place and leaves the timer off, and then: systemctl enable --now %s' \
+            "$(joined_with ' && ' "${first[@]}")" "$PURGE_TIMER"
+    fi
+}
+
 # about_unit_off UNIT: what is not done without it, and how to turn it on.
 about_unit_off() {
-    local start="systemctl enable --now $1" why="$1 is disabled, so setup leaves it off." state="${UNITS_OFF[$1]}" id
+    local start="systemctl enable --now $1" why="$1 is disabled, so setup leaves it off." state="${UNITS_OFF[$1]}" id trashes
+    if ((${#PURGE_TRASHES[@]} > 0)); then trashes="$(joined_with ' and ' "${PURGE_TRASHES[@]}")"; else trashes="the directory that $PURGE_SERVICE names"; fi
     case "$state" in
         stopped) start="systemctl start $1" why="$1 is enabled, but it was stopped, so setup does not start it. It starts with the server." ;;
+        dangling)
+            why="$1 is a link to a file that is not there. Setup leaves it as it is."
+            start="rm /etc/systemd/system/$1, then run setup again."
+            ;;
         new)
-            why="$1 was missing. Setup installs it and leaves it off."
+            case "${PURGE_MISSING[*]}" in
+                "$1") why="$1 was missing. Setup installs it and leaves it off." ;;
+                "$PURGE_SERVICE") why="$PURGE_SERVICE was missing, so $1 could delete nothing. Setup installs the service and turns the timer off." ;;
+                *) why="$1 and $PURGE_SERVICE were missing. Setup installs them and leaves the timer off." ;;
+            esac
             ;;
         trash)
-            if [[ -n "$PURGE_TRASH" ]]; then
-                why="$1 stays off, because $PURGE_TRASH was not empty when this installation began: it probably has mail of an earlier one."
+            if ((${#PURGE_TRASHES[@]} > 0)); then
+                why="$1 stays off, because $(joined_with ' or ' "${PURGE_TRASHES[@]}") was not empty when this installation began, as far as setup could see: it probably has mail of an earlier one."
             else
                 why="$1 stays off, because setup cannot tell in which directory $PURGE_SERVICE deletes: there may be mail of an earlier installation in it."
             fi
+            ;;
+        blocked)
+            if [[ "$(obstacle "$PURGE_SERVICE")" == masked ]]; then why=masked; else why='a link to a file that is not there'; fi
+            why="$1 can delete nothing, because $PURGE_SERVICE is $why. Setup leaves both as they are."
             ;;
         masked | masked-runtime)
             why="The unit $1 is masked, so setup does not start it."
@@ -1856,9 +1998,10 @@ about_unit_off() {
         emailsquire-dkim.timer) why+=' Without it, no DKIM key is created, activated or retired, whatever is done in the console.' ;;
         emailsquire-maildir.timer) why+=" Without it, the mail of deleted mailboxes is not moved to $TRASH_DIR, and not brought back from there." ;;
         "$PURGE_TIMER")
-            why+=" Without it, the mail of deleted mailboxes stays in ${PURGE_TRASH:-the directory that $PURGE_SERVICE names}. With it, what is there is deleted for good once it is older than "
+            why+=" Without it, the mail of deleted mailboxes stays in $trashes. With it, what is there is deleted for good once it is older than "
             if [[ -n "$PURGE_DAYS" ]]; then why+="$PURGE_DAYS days"; else why+="$PURGE_SERVICE says"; fi
             why+=', and that can begin at once. Look at what is in there first.'
+            start="$(turn_on_purge "$start")"
             ;;
         emailsquire-schedule.timer) why+=' Without it, the mailbox sizes and DNS results in the console are not refreshed, and modules do nothing on time.' ;;
     esac
@@ -1906,7 +2049,7 @@ preflight() {
 needs_drop_in() {
     local file="/etc/systemd/system/$1" state
     state="$(file_state "$file")" || return 1
-    [[ "$state" != - && "$state" != "$(hash_of "$RELEASE_DIR/deploy/systemd/$1")" ]] || return 1
+    [[ -e "$file" && "$state" != "$(hash_of "$RELEASE_DIR/deploy/systemd/$1")" ]] || return 1
     if is_unmodified "$file" "$state" || [[ "$(show_unit LoadState "$1")" == masked ]]; then return 1; fi
     ! stops_for_maintenance "$1"
 }

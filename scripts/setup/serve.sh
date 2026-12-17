@@ -59,7 +59,7 @@ copy_effective() {
 # All files are checked before the first one is put in place, so a release with a mistake leaves nothing behind.
 
 step_units() {
-    local file ini pool
+    local file ini pool missing
     check_units
     # Debian's own settings first: the last one counts.
     ini="$(cat /etc/php/8.4/fpm/php.ini "$RELEASE_DIR/deploy/php/php.ini.append")" || die "$PHP_INI could not be written."
@@ -70,47 +70,88 @@ step_units() {
     install_generated "$PHP_INI" 0640 root:emailsquire < <(printf '%s\n' "$ini")
     install_generated "$FPM_CONF" 0640 root:emailsquire < <(printf '%s\n' "$pool")
     # Before the first one is there.
-    if [[ "${UNITS_OFF[$PURGE_TIMER]:-}" == new ]]; then
-        state_set units "${UNITS_MISSING[*]}${UNITS_MISSING[*]:+ }$PURGE_TIMER"
-    elif ((${#UNITS_MISSING[@]} > 0)); then
-        state_set units "${UNITS_MISSING[*]}"
-    fi
+    missing=("${UNITS_MISSING[@]}")
+    if keeps_purge_off; then missing+=("${PURGE_MISSING[@]}"); fi
+    if ((${#missing[@]} > 0)); then state_set units "${missing[*]}"; fi
     if keeps_purge_off; then forget_purge_timer; fi
     for file in "$RELEASE_DIR"/deploy/systemd/*; do
         install_generated "/etc/systemd/system/${file##*/}" 0644 root:root < "$file"
     done
-    reload_systemd
-    if keeps_purge_off; then prove_purge_timer_is_off; fi
+    if keeps_purge_off; then
+        run 'Telling systemd about the units' limited systemctl daemon-reload
+        prove_purge_is_off
+    else
+        reload_systemd
+    fi
     add_conditions
     # The app would make it at the first message, but fail2ban does not start a jail without its log.
     if ! as_app test -e "$LARAVEL_LOG"; then run "Creating $LARAVEL_LOG" as_app touch "$LARAVEL_LOG"; fi
     step_fail2ban
 }
 
-# If the timer's file is gone, systemd may still run the timer, and links may be left that turn it on when the file is
-# back. The links have to be off the disk before the file is on it, also if the power fails in between.
+# If the timer's file is gone, systemd may still run the timer, and links may be left that turn it on when the files are
+# back. The links have to be off the disk before that, also if the power fails in between.
 forget_purge_timer() {
-    local link
-    if [[ "$(show_unit ActiveState "$PURGE_TIMER")" != inactive ]]; then
-        run "Stopping $PURGE_TIMER" limited systemctl stop "$PURGE_TIMER"
-    fi
+    local link active
+    active="$(show_unit ActiveState "$PURGE_TIMER")" || active=''
+    if [[ "$active" != inactive && "$active" != failed ]]; then run "Stopping $PURGE_TIMER" limited systemctl stop "$PURGE_TIMER"; fi
+    forget_purge_failure
     for link in "${PURGE_LINKS[@]}"; do
         say "Removing the link $(plain "$link")"
         rm -f -- "$link"
         sync "${link%/*}"
     done
 }
-prove_purge_timer_is_off() {
-    local file="/etc/systemd/system/$PURGE_TIMER" state active
+# A timer whose file is removed while it runs is "failed" for systemd, and stays so when the file is back. It is an error to
+# reset a unit that systemd does not know, and the other one is reset nevertheless.
+forget_purge_failure() { limited systemctl reset-failed "$PURGE_TIMER" "$PURGE_SERVICE" > /dev/null 2>&1 || true; }
+
+# starters_of UNIT: prints the units that start it, as systemd has read them, also those that name it in a file of their
+# own. Not the purge timer itself.
+starters_of() {
+    local property
+    if [[ "$(show_unit LoadState "$1")" != loaded ]]; then return 0; fi
+    for property in WantedBy RequiredBy UpheldBy BoundBy TriggeredBy OnSuccessOf OnFailureOf; do show_unit "$property" "$1"; done \
+        | tr ' ' '\n' | { grep -vxF -e "$PURGE_TIMER" -e '' || true; } | sort -u
+}
+# named_in UNIT: prints the links to it and the files of other units that name it.
+named_in() {
+    find /etc/systemd/system /run/systemd /usr/local/lib/systemd/system /usr/lib/systemd/system \
+        ! -path "/etc/systemd/system/$PURGE_TIMER" ! -path "/etc/systemd/system/$PURGE_SERVICE" \
+        ! -path "/etc/systemd/system/$PURGE_TIMER.d/*" ! -path "/etc/systemd/system/$PURGE_SERVICE.d/*" \
+        '(' -type l '(' -name "$1" -o -lname "$1" -o -lname "*/$1" ')' -o -type f -exec grep -qF -e "$1" '{}' ';' ')' -print 2> /dev/null || true
+}
+prove_purge_is_off() {
+    local state active unit found starters='' files='' removed=() what advice
     state="$(limited systemctl is-enabled "$PURGE_TIMER" 2> /dev/null)" || true
     active="$(show_unit ActiveState "$PURGE_TIMER")" || active=''
-    if [[ "$state" == disabled && "$active" == inactive ]]; then return 0; fi
-    # Without it nothing can start the timer.
-    if [[ -f "$file" && ! -L "$file" ]]; then
-        rm -f "$file"
-        reload_systemd
+    what="systemd calls it '$(plain "${state:-unknown}")' and '$(plain "${active:-unknown}")'"
+    for unit in "$PURGE_TIMER" "$PURGE_SERVICE"; do
+        found="$(starters_of "$unit")" || found='something that systemctl show does not name'
+        if [[ -n "$found" ]]; then what+=", and $(plain "${found//$'\n'/, }") would start $unit"; fi
+        starters+="$found"
+        if [[ -n "$found" || ( "$state" == enabled* && "$unit" == "$PURGE_TIMER" ) ]]; then files+="$(named_in "$unit")"$'\n'; fi
+    done
+    if [[ -n "$state" && "$state" != enabled* && "$active" == inactive && -z "$starters" ]]; then return 0; fi
+
+    # Without them nothing can be deleted, as before.
+    (limited systemctl stop "$PURGE_TIMER") >> "$LOG_FILE" 2>&1 || true
+    for unit in "${PURGE_MISSING[@]:-$PURGE_TIMER}"; do
+        if [[ -f "/etc/systemd/system/$unit" && ! -L "/etc/systemd/system/$unit" ]]; then
+            rm -f "/etc/systemd/system/$unit"
+            removed+=("$unit")
+        fi
+    done
+    run 'Telling systemd about the units' limited systemctl daemon-reload
+    forget_purge_failure
+    files="$(grep . <<< "$files" | sort -u)" || files=''
+    if [[ -n "$files" ]]; then
+        advice="Take that out of these files, then run systemctl daemon-reload and setup again:"$'\n'"$(plain_lines <<< "$files" | sed 's/^/    /')"
+    else
+        advice="Run setup again. If this stays, find out what starts it: systemctl status $PURGE_TIMER; journalctl -u $PURGE_TIMER"
     fi
-    die "Setup has installed $PURGE_TIMER and wanted to leave it off, but systemd calls it '$(plain "${state:-unknown}")' and '$(plain "${active:-unknown}")'. It deletes old mail of deleted mailboxes, so setup has removed its file again. Find out what turns it on, then run setup again: systemctl list-dependencies --reverse $PURGE_TIMER
+    die "Setup wanted to leave $PURGE_TIMER off, but $what. It deletes old mail of deleted mailboxes, so setup has removed again what it had installed for it: $(joined "${removed[@]:-nothing}").
+$advice
 $(console_state)"
 }
 
@@ -119,7 +160,7 @@ add_conditions() {
     local unit units=()
     for unit in "$RELEASE_DIR"/deploy/systemd/*; do
         unit="${unit##*/}"
-        if [[ "$(show_unit LoadState "$unit")" != masked ]]; then units+=("$unit"); fi
+        if [[ -e "/etc/systemd/system/$unit" && "$(show_unit LoadState "$unit")" != masked ]]; then units+=("$unit"); fi
     done
     for unit in "${units[@]}"; do ensure_maintenance_condition "$unit"; done
     reload_systemd
@@ -167,10 +208,13 @@ $(console_state) When the cause is fixed, run setup again."
     fi
 }
 
-# Only where it has not read the units as they are now.
+# Only where it has not read the units as they are now. It never finds one whose link leads nowhere.
 reload_systemd() {
-    local state
-    state="$(cd "$RELEASE_DIR/deploy/systemd" && limited systemctl show --property=LoadState,NeedDaemonReload -- *)" || state=not-found
+    local state unit units=()
+    for unit in "$RELEASE_DIR"/deploy/systemd/*; do
+        if [[ -e "/etc/systemd/system/${unit##*/}" ]]; then units+=("${unit##*/}"); fi
+    done
+    state="$(limited systemctl show --property=LoadState,NeedDaemonReload -- "${units[@]}")" || state=not-found
     if grep -qE 'not-found|NeedDaemonReload=yes' <<< "$state"; then run 'Telling systemd about the units' limited systemctl daemon-reload; fi
 }
 

@@ -158,11 +158,193 @@ links_are_left() {
     [[ -z "$(find "$UNITS" -mindepth 2 -name "$PURGE")" ]] || fail 'a link is left'
 
     echo '-- a file that was removed while the timer ran'
-    touch "/var/lib/systemd/timers/stamp-$PURGE"
-    systemctl enable --now "$PURGE"
+    purge_runs
     rm "${UNITS:?}/${PURGE:?}"
     finishes
+    purge_stays_off
+
+    echo '-- the same, and systemd has noticed it'
+    purge_runs
+    rm "${UNITS:?}/${PURGE:?}"
+    systemctl daemon-reload
+    assert_eq 'not-found failed' "$(states_of "$PURGE")"
+    finishes
+    purge_stays_off
+    finishes
+    purge_stays_off
+}
+
+# The timer is on and has nothing to do before tomorrow.
+purge_runs() {
+    purge_is_not_due
+    systemctl enable --now "$PURGE"
+    assert_eq 'enabled active' "$(states_of "$PURGE")"
+}
+# Both files are there, and the timer does not start with the server either.
+purge_stays_off() {
     assert_eq 'disabled inactive' "$(states_of "$PURGE")"
+    [[ -f "$UNITS/$PURGE" && -f "$UNITS/$PURGE_SERVICE" ]] || fail 'a file is missing'
+    starts_again
+}
+# Starts whatever timers.target wants, as a restart of the server does.
+starts_again() {
+    purge_is_due
+    systemctl restart timers.target
+    archive_is_there
+}
+# said_about_purge TEXT...: in the plan and in the last message.
+said_about_purge() {
+    local text
+    for text in "$@" "systemctl enable --now $PURGE"; do
+        assert_contains "${OUT%%Creating the user*}" "$text"
+        assert_contains "${OUT##*"$DONE"}" "$text"
+    done
+}
+
+# Without its service the timer deletes nothing. With the service back it would, so it counts as a missing timer.
+purge_service_is_missing() {
+    local unit text="$PURGE_SERVICE was missing"
+    echo '-- the service of the purge timer is gone, and the timer runs'
+    purge_runs
+    rm "${UNITS:?}/${PURGE_SERVICE:?}"
+    finishes
+    said_about_purge "$text"
+    purge_stays_off
+
+    echo '-- the same, systemd has noticed it, and the timer is stopped'
+    purge_runs
+    rm "${UNITS:?}/${PURGE_SERVICE:?}"
+    systemctl daemon-reload
+    systemctl stop "$PURGE"
+    finishes
+    said_about_purge "$text"
+    purge_stays_off
+
+    echo '-- setup is killed before and after it has put the service back'
+    purge_runs
+    rm "${UNITS:?}/${PURGE_SERVICE:?}"
+    systemctl daemon-reload
+    killed_when_it_says "Installing EmailSquire's units" --yes
+    starts_again
+    killed_when_it_says 'Checking the installation with doctor' --yes
+    starts_again
+    finishes
+    said_about_purge "$text"
+    purge_stays_off
+
+    echo '-- both files are gone, and both units have failed'
+    purge_runs
+    break_unit "$PURGE_SERVICE"
+    if systemctl start "$PURGE_SERVICE"; then fail 'the service has not failed'; fi
+    rm "${UNITS:?}/${PURGE:?}" "${UNITS:?}/${PURGE_SERVICE:?}" "${UNITS:?}/$PURGE_SERVICE.d/broken.conf"
+    systemctl daemon-reload
+    assert_eq 'failed failed' "$(for unit in "$PURGE" "$PURGE_SERVICE"; do systemctl show --property=ActiveState --value "$unit"; done | paste -s -d ' ')"
+    finishes
+    said_about_purge "$PURGE and $PURGE_SERVICE were missing"
+    assert_eq inactive "$(systemctl is-active "$PURGE_SERVICE" || true)"
+    purge_stays_off
+
+    echo '-- one of them is masked until the next restart, which a file in /etc would undo'
+    for unit in "$PURGE_SERVICE" "$PURGE"; do
+        purge_runs
+        rm "${UNITS:?}/$unit"
+        systemctl mask --runtime "$unit"
+        finishes
+        said_about_purge "$unit was missing"
+        purge_stays_off
+        systemctl unmask --runtime "$unit"
+        starts_again
+    done
+}
+
+# Setup leaves a mask and a link as they are. What it prints has to lead to a timer that is on.
+purge_is_blocked() {
+    local unit how undo
+    for unit in "$PURGE_SERVICE" "$PURGE"; do
+        for how in masked 'a link to a file that is not there'; do
+            echo "-- $unit is $how"
+            purge_runs
+            rm "${UNITS:?}/$unit"
+            if [[ "$how" == masked ]]; then
+                systemctl mask "$unit"
+                undo="systemctl unmask $unit"
+            else
+                ln -s "/srv/gone/$unit" "$UNITS/$unit"
+                undo="rm $UNITS/$unit"
+            fi
+            systemctl daemon-reload
+            finishes
+            said_about_purge "$unit is $how" "$undo, then run setup again" 'older than 30 days'
+            [[ -L "$UNITS/$unit" ]] || fail 'the link was replaced'
+            starts_again
+            changes_nothing finishes
+            bash -euc "$undo"
+            finishes
+            said_about_purge "$unit was missing"
+            purge_stays_off
+        done
+    done
+    purge_is_not_due
+    bash -euc "$(turns_on "$PURGE")"
+    assert_eq 'enabled active' "$(states_of "$PURGE")"
+    finishes
+    assert_not_contains "$OUT" "To turn it on: systemctl enable --now $PURGE"
+
+    echo '-- the service is masked, and the timer is disabled'
+    systemctl disable --now "$PURGE"
+    rm "${UNITS:?}/${PURGE_SERVICE:?}"
+    systemctl mask "$PURGE_SERVICE"
+    finishes
+    said_about_purge "systemctl unmask $PURGE_SERVICE, then run setup again"
+    systemctl unmask "$PURGE_SERVICE"
+    finishes
+    purge_stays_off
+}
+
+# Something else than the usual link starts the purge. Setup must not call it off then.
+purge_is_pulled_in() {
+    echo '-- a drop-in of timers.target wants the timer'
+    local twice drop_in="$UNITS/timers.target.d/owner.conf"
+    rm "${UNITS:?}/${PURGE:?}"
+    install -d "${drop_in%/*}"
+    printf '[Unit]\nWants=%s\n' "$PURGE" > "$drop_in"
+    systemctl daemon-reload
+    for twice in 1 2; do
+        echo "-- run $twice"
+        stops 1 run
+        says timers.target "$drop_in"
+        assert_not_contains "${OUT##*Take that out}" emailsquire-maintenance.conf
+        [[ ! -e "$UNITS/$PURGE" ]] || fail 'the timer is there'
+        starts_again
+    done
+    rm -r "${drop_in%/*}"
+    systemctl daemon-reload
+    finishes
+    purge_stays_off
+
+    echo '-- another timer starts the service'
+    printf '[Timer]\nOnCalendar=yearly\nUnit=%s\n[Install]\nWantedBy=timers.target\n' "$PURGE_SERVICE" > "$UNITS/owner.timer"
+    systemctl daemon-reload
+    systemctl enable --now owner.timer
+    rm "${UNITS:?}/${PURGE_SERVICE:?}"
+    systemctl daemon-reload
+    stops 1 run
+    says "$UNITS/owner.timer"
+    [[ ! -e "$UNITS/$PURGE_SERVICE" ]] || fail 'the service is there'
+    systemctl disable --now owner.timer
+    rm "${UNITS:?}/owner.timer"
+    systemctl daemon-reload
+    finishes
+    purge_stays_off
+}
+
+# The last state before the server really restarts.
+restart_without_service() {
+    echo '-- the service of the purge timer is gone, and the server restarts after the run'
+    purge_runs
+    rm "${UNITS:?}/${PURGE_SERVICE:?}"
+    systemctl daemon-reload
+    finishes
     purge_is_due
     on_host restart
 }
@@ -447,6 +629,17 @@ modes_of_the_owner() {
     bash -euc "$(commands 'chown|chmod')"
     finishes
 
+    echo '-- the storage is a file system of its own'
+    local lost=/var/lib/emailsquire/storage/lost+found
+    install -d -o root -g root -m 0700 "$lost"
+    finishes
+    chown root:root /var/lib/emailsquire/storage/logs
+    refused /var/lib/emailsquire/storage/logs
+    bash -euc "$(commands 'chown|chmod|find')"
+    assert_eq 'root:root 700' "$(stat -c '%U:%G %a' "$lost")"
+    finishes
+    rmdir "$lost"
+
     echo '-- directories that are open to everybody'
     chmod 0777 /etc/rspamd/emailsquire "$TRASH_DIR"
     finishes
@@ -511,6 +704,10 @@ before_restart() {
     units_that_are_off
     killed_before_they_are_on
     links_are_left
+    purge_service_is_missing
+    purge_is_blocked
+    purge_is_pulled_in
+    restart_without_service
 }
 
 after_restart() {
