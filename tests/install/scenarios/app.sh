@@ -18,36 +18,6 @@ PRINTED=$STATE_DIR/printed
 # ---------------------------------------------------------------------------------------------------
 # Helpers
 
-# Collects the arguments and the environment of every process, every 50 ms, until stop_watching.
-start_watching() {
-    python3 - "$STATE_DIR/processes" &> "$STATE_DIR/watcher" <<'PY' &
-import os, signal, sys, time
-running = True
-def stop(*_):
-    global running
-    running = False
-signal.signal(signal.SIGTERM, stop)
-seen = set()
-while running:
-    start = time.monotonic()
-    for pid in filter(str.isdigit, os.listdir('/proc')):
-        for name in ('cmdline', 'environ'):
-            try:
-                with open(f'/proc/{pid}/{name}', 'rb') as file:
-                    seen.add(file.read().replace(b'\0', b' '))
-            except OSError:
-                pass
-    time.sleep(max(0, 0.05 - (time.monotonic() - start)))
-with open(sys.argv[1], 'wb') as file:
-    file.write(b'\n'.join(seen))
-PY
-    WATCHER=$!
-}
-stop_watching() {
-    kill "$WATCHER"
-    wait "$WATCHER"
-}
-
 # run_setup: setup, with the output kept for the check for secrets.
 run_setup() {
     # shellcheck disable=SC2119 # no more options than its own
@@ -172,7 +142,11 @@ half_done() {
 
 # With names in the caller's environment that setup uses as well, which must not be handed on or obeyed.
 completes() {
+    # Artisan would start stty with the secrets of .env in its environment, for a moment that the watcher misses.
+    stub /usr/bin/stty 'touch /tmp/stty-ran' 'exit 1'
     APP_KEY=x DB_PASSWORD=x DOVEADM_API_KEY=x VALUES=x DB_MIGRATOR_SOCKET=/nowhere run_setup
+    unstub
+    [[ ! -e /tmp/stty-ran ]] || fail 'stty was started'
     went_through "$OUT"
     assert_contains "$(< "$STATE_FILE")" migration=done
     assert_eq "$ENV_BEFORE" "$(sha256sum "$ENV_FILE")"
@@ -303,18 +277,10 @@ second_run() {
 }
 
 no_secrets() {
-    local name secret place
     # The places themselves have what they should have.
     assert_contains "$(tr -d '\0' < "$STATE_DIR/processes")" 'artisan migrate --database=migrator'
     grep -q 'emailsquire:grants\|privileges' "$LOG_FILE" || fail "$LOG_FILE has nothing about the run"
-    for name in APP_KEY DB_PASSWORD DOVEADM_API_KEY; do
-        secret="$(env_value "$name")"
-        secret="${secret#base64:}"
-        [[ ${#secret} -ge 44 ]] || fail "$name is too short"
-        for place in "$PRINTED" "$LOG_FILE" "$STATE_DIR/processes"; do
-            if grep -qaF -e "$secret" "$place"; then fail "$name is in $place"; fi
-        done
-    done
+    assert_no_secrets "$PRINTED" "$LOG_FILE" "$STATE_DIR/processes"
 }
 
 app() {

@@ -6,6 +6,7 @@
 
 DEST=/etc/install-test.conf
 GENERATED=/var/lib/emailsquire/generated
+BACKUPS=/var/backups/emailsquire
 
 # library COMMANDS: runs them in a shell that has the library. Sets OUT and RC.
 library() {
@@ -40,14 +41,26 @@ installing() {
     assert_eq 'root:mail 640' "$(stat -c '%U:%G %a' "$DEST")"
     assert_eq "$(sha256sum "$DEST")" "$(< "$GENERATED")"
 
-    # Ours and unmodified: a new version replaces it.
+    # Ours and unmodified: a new version replaces it, and the old one is kept where only root can read it.
+    [[ ! -e "$BACKUPS" ]] || fail 'there is a backup although nothing was replaced'
     install_text two
     assert_eq '0 two' "$RC $(< "$DEST")"
+    local copy
+    copy="$(find "$BACKUPS" -type f)"
+    assert_eq "one root:mail 640" "$(< "$copy") $(stat -c '%U:%G %a' "$copy")"
+    [[ "$copy" =~ ^$BACKUPS/setup-[0-9-]+$DEST$ ]] || fail "the backup is $copy"
+    assert_eq '' "$(find "$BACKUPS" -type d ! -perm 0700)"
     assert_eq "$(sha256sum "$DEST")" "$(< "$GENERATED")"
     local before
     before="$(stat -c '%i %Y' "$DEST" "$GENERATED")"
     install_text two
     assert_eq "$before" "$(stat -c '%i %Y' "$DEST" "$GENERATED")"
+    assert_eq "$copy" "$(find "$BACKUPS" -type f)"
+
+    # Two in the same second, also of the same file in one run: neither replaces the other.
+    library "date() { echo 20260101-000000; }; OLD_HASH=\$(hash_of $DEST); backup $DEST; BACKUP_DIR=''; backup $DEST; backup $DEST"
+    assert_eq 0 "$RC"
+    assert_eq 4 "$(find "$BACKUPS" -type f | wc -l)"
 
     # Stopped just before the file was replaced, and just after.
     library "record_generated $DEST $(sha256sum < "$DEST" | cut -d ' ' -f 1) $(echo three | sha256sum | cut -d ' ' -f 1)"

@@ -189,6 +189,52 @@ setup() {
 }
 
 # ---------------------------------------------------------------------------------------------------
+# Secrets
+
+# Collects the arguments and the environment of every process, every 50 ms, until stop_watching.
+start_watching() {
+    python3 - "$STATE_DIR/processes" &> "$STATE_DIR/watcher" <<'PY' &
+import os, signal, sys, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, stop)
+seen = set()
+while running:
+    start = time.monotonic()
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        for name in ('cmdline', 'environ'):
+            try:
+                with open(f'/proc/{pid}/{name}', 'rb') as file:
+                    seen.add(file.read().replace(b'\0', b' '))
+            except OSError:
+                pass
+    time.sleep(max(0, 0.05 - (time.monotonic() - start)))
+with open(sys.argv[1], 'wb') as file:
+    file.write(b'\n'.join(seen))
+PY
+    WATCHER=$!
+}
+stop_watching() {
+    kill "$WATCHER"
+    wait "$WATCHER"
+}
+
+# assert_no_secrets FILE...: no secret of .env is in these files, also not encoded as Dovecot's API takes it.
+assert_no_secrets() {
+    local name secret place
+    for name in APP_KEY DB_PASSWORD DOVEADM_API_KEY; do
+        secret="$(sed -n "s/^$name=//p" /etc/emailsquire/.env)"
+        secret="${secret#base64:}"
+        [[ ${#secret} -ge 44 ]] || fail "$name is too short"
+        for place in "$@"; do
+            if grep -qaF -e "$secret" -e "$(printf '%s' "$secret" | base64 -w 0)" "$place"; then fail "$name is in $place"; fi
+        done
+    done
+}
+
+# ---------------------------------------------------------------------------------------------------
 # What must keep working
 
 # A message to mary@example.org arrives with a valid DKIM signature of the key the image came with.
