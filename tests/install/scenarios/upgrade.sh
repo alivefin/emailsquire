@@ -107,7 +107,6 @@ job_in_progress() {
     printf '[Service]\nExecStart=\nExecStart=/bin/sleep 20\n' > "$JOB_DROP_IN"
     systemctl daemon-reload
     systemctl start --no-block emailsquire-maildir.service
-    within_seconds 5 systemctl show --property=ActiveState --value emailsquire-maildir.service
     within_seconds 5 sh -c '[ "$(systemctl show --property=ActiveState --value emailsquire-maildir.service)" = activating ]'
     id="$(systemctl show --property=InvocationID --value emailsquire-maildir.service)"
     add_row before-the-first@example.org

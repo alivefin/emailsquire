@@ -16,7 +16,10 @@
 #   upgrade_version    the version of that one, if it has one
 #   upgrade_to         the release that is being installed
 #   upgrade_dump       the directory of the copy of the database
-#   upgrade_ran        the units that ran before: these are started afterwards, and no others but new ones
+#   upgrade_ran        the units that ran before, each as UNIT:HOW, where HOW is what systemctl is-enabled said: these are
+#                      started afterwards, and no others but new ones. See turned_off_since.
+#   upgrade_run        a new number for each run, so that commands that an earlier one has printed can tell that they are old
+#   upgrade_id         the number of this stop, which the marker has as well, see below
 #
 # migration is "none" until this upgrade changes the tables, "running" while they may be incomplete, and "done" when they
 # fit the new version. And these two are added on the way:
@@ -25,8 +28,10 @@
 #   upgrade_open=yes   the marker may be gone, so the new version may have written to the database. From here on the copy
 #                      must never be put back.
 #
-# While the marker is there and state is upgrading, the copy in upgrade_dump was made by this upgrade and has everything
-# that the old version ever wrote.
+# A stop begins with the marker and ends when anything may run again. The copy in upgrade_dump has everything that the old
+# version ever wrote only as long as that stop goes on. So it is used only while upgrade_id has a number and the marker has
+# the same one. Whatever removes the marker takes the number out of the state first, and a later run then begins a new stop
+# with a new copy, also if somebody else has made a marker meanwhile.
 
 # The timers start these. They move mail and keys, so they are waited for and never stopped.
 JOBS=(emailsquire-schedule.service emailsquire-maildir.service emailsquire-maildir-purge.service emailsquire-dkim.service)
@@ -44,7 +49,12 @@ SETUP=scripts/emailsquire-setup
 UPGRADE_PHASE=''
 WAY=on # back if this is the release that the upgrade came from
 WAS='' OLD_MIGRATION='' FROM='' FROM_VERSION='' TO='' DUMP='' RAN=()
-MIGRATION=none FILES='' OPEN=''
+MIGRATION=none FILES='' OPEN='' ID='' RUN=''
+declare -A RAN_AS=()
+# The release whose --upgrade is to be tried again, if it is not the one in upgrade_to.
+AGAIN=''
+# What can be in the commands that setup prints, without quotes.
+SAFE_PATH='^/[A-Za-z0-9._/-]+$'
 # Whether this run may start the old version again if it fails before it changes the database.
 CAN_RETURN=no
 
@@ -85,21 +95,32 @@ from_name() { printf '%s' "${FROM_VERSION:-the old version}"; }
 # Reads what the state file says about an upgrade. What it names ends up in commands, also of root, so anything that setup
 # would not have written is left out.
 read_upgrade() {
-    local unit path='^/[A-Za-z0-9._/-]+$'
+    local entry entries unit
     WAS="$(state_get upgrade_was)" OLD_MIGRATION="$(state_get upgrade_migration)"
     FROM="$(state_get upgrade_from)" TO="$(state_get upgrade_to)" DUMP="$(state_get upgrade_dump)"
     FROM_VERSION="$(plain "$(state_get upgrade_version)")"
     [[ "$WAS" =~ ^[a-z-]*$ ]] || WAS=''
     [[ "$OLD_MIGRATION" =~ ^[a-z]*$ ]] || OLD_MIGRATION=''
-    [[ "$FROM" =~ $path ]] || FROM=''
-    [[ "$TO" =~ $path ]] || TO=''
+    [[ "$FROM" =~ $SAFE_PATH ]] || FROM=''
+    [[ "$TO" =~ $SAFE_PATH ]] || TO=''
     [[ "$DUMP" =~ ^"$BACKUP_ROOT"/upgrade-[A-Za-z0-9._-]+$ ]] || DUMP=''
-    RAN=()
-    for unit in $(state_get upgrade_ran); do
-        if [[ " ${SERVICES[*]} " == *" $unit "* ]]; then RAN+=("$unit"); fi
+    RAN=() RAN_AS=()
+    read -ra entries <<< "$(state_get upgrade_ran)"
+    for entry in "${entries[@]}"; do
+        unit="${entry%%:*}"
+        if [[ "$entry" =~ ^emailsquire-[A-Za-z0-9@_.-]+\.(service|timer):[a-z-]*$ ]]; then RAN+=("$unit") RAN_AS[$unit]="${entry#*:}"; fi
     done
     MIGRATION="$(state_get migration)" FILES="$(state_get upgrade_files)" OPEN="$(state_get upgrade_open)"
+    ID="$(state_get upgrade_id)" RUN="$(state_get upgrade_run)"
+    [[ "$ID" =~ ^[0-9a-f-]*$ ]] || ID=''
+    [[ "$RUN" =~ ^[0-9a-f-]*$ ]] || RUN=''
 }
+# The time in front tells when a stop began, see started_since.
+new_number() { printf '%s-%08x' "$(date +%s)" "$SRANDOM"; }
+# The number in the marker, or nothing if setup has not made it.
+marker_id() { if [[ ! -L "$MAINTENANCE" ]]; then value_in "$MAINTENANCE" upgrade_id; fi; }
+# The stop that the state tells of still goes on, and with it the copy is good.
+marker_is_ours() { [[ -n "$ID" && "$(marker_id)" == "$ID" ]]; }
 
 # end_state KEY VALUE...: ends the upgrade in the state file, in one step, because what is left of it would count for the
 # next one. After an installation by hand there was no such file, and if the old version goes on there is none again.
@@ -151,13 +172,16 @@ look_at_installed() {
     fi
     FROM="$(realpath -e "$CURRENT_LINK" 2> /dev/null)" || FROM=''
     if [[ ! -d "$FROM" ]]; then FROM=''; fi
+    if [[ -n "$FROM" && ! "$FROM" =~ $SAFE_PATH ]]; then
+        refuse "The installed release is in '$(plain "$FROM")'. Setup prints commands with that name when an upgrade fails, so it must not have other characters than letters, digits and . _ - /. Give the directory another name, let $CURRENT_LINK lead there, and run the upgrade again."
+    fi
     if [[ -n "$FROM" ]]; then FROM_VERSION="$(version_of "$FROM")"; else FROM_VERSION="$(plain "$(state_get version)")"; fi
     TO="$RELEASE_DIR" DUMP="$BACKUP_ROOT/upgrade-$(version_of "$RELEASE_DIR")" CAN_RETURN=yes
     if [[ -n "$FROM" && "$FROM" != "$TO" ]] && is_older_than "$FROM"; then
         refuse "This release, $(version_of "$TO"), is older than the installed one, $FROM_VERSION in $(plain "$FROM"). An older version cannot use the database of a newer one."
     fi
     if [[ "$FROM" == "$TO" && ! -e "$MAINTENANCE" ]] && is_up_to_date; then
-        say "EmailSquire on this server runs this release already, $FROM_VERSION, and its database is up to date. There is nothing to upgrade.
+        say "EmailSquire on this server has this release already, $FROM_VERSION, and its database is up to date. There is nothing to upgrade.
 To check or repair the installation, run $TO/$SETUP. To upgrade, extract a newer release and run --upgrade of that one."
         exit 0
     fi
@@ -171,32 +195,70 @@ is_up_to_date() {
 
 # The last run did not finish.
 look_at_unfinished() {
+    local since=''
     read_upgrade
-    if [[ -z "$TO" || -z "$DUMP" || ! "$MIGRATION" =~ ^(none|running|done)$ ]]; then
+    if [[ -z "$TO" || -z "$DUMP" || ! "$MIGRATION" =~ ^(none|running|done)$ || ( "$MIGRATION" != none && "$OPEN" != yes && -z "$ID" ) ]]; then
         refuse "$STATE_FILE says that an upgrade has not finished, but not which one, so setup cannot continue it. Copies of the database are in $BACKUP_ROOT."
     fi
-    if [[ "$OPEN" == yes ]]; then
-        if [[ "$RELEASE_DIR" != "$TO" ]]; then refuse "$(unfinished_upgrade)"; fi
-        return 0
-    fi
-    if [[ "$RELEASE_DIR" == "$FROM" && "$FROM" != "$TO" ]]; then
+    NOTHING_CHANGED+=" $(what_runs)"
+    if [[ -L "$MAINTENANCE" || ( -e "$MAINTENANCE" && ! -f "$MAINTENANCE" ) ]]; then
+        refuse "$MAINTENANCE is not a file that setup has made. Look at what it is, and remove it when nobody needs it."
+    elif [[ "$OPEN" == yes && "$RELEASE_DIR" != "$TO" ]]; then
+        refuse "$(unfinished_upgrade)"
+    elif [[ "$OPEN" == yes ]]; then
+        :
+    elif [[ "$RELEASE_DIR" == "$FROM" && "$FROM" != "$TO" ]]; then
         WAY=back
     elif [[ "$RELEASE_DIR" != "$TO" && -n "$FROM" ]] && is_older_than "$FROM"; then
         refuse "This release, $(version_of "$RELEASE_DIR"), is older than $(from_name), which the upgrade came from.
 $(unfinished_upgrade)"
     fi
-    if [[ "$MIGRATION" == none ]]; then
-        if [[ -z "$FILES" && "$(realpath -m "$CURRENT_LINK")" == "${FROM:-$(realpath -m "$CURRENT_LINK")}" ]]; then CAN_RETURN=yes; fi
-        return 0
-    fi
-    if [[ ! -f "$MAINTENANCE" || -L "$MAINTENANCE" ]]; then
-        refuse "An upgrade has begun to change the database, and $MAINTENANCE, which keeps EmailSquire off until it is finished, is missing. Setup did not remove it. If EmailSquire has not run since, put it back and run the upgrade again:
-    touch $MAINTENANCE
+    if [[ "$WAY" == on ]]; then AGAIN="$RELEASE_DIR"; fi
+    if [[ "$OPEN" == yes || "$MIGRATION" == none ]]; then
+        if [[ -e "$MAINTENANCE" && -z "$(marker_id)" ]]; then
+            note "Somebody else has made $MAINTENANCE, which keeps EmailSquire off. The upgrade goes on nevertheless, and at its end that file is gone and EmailSquire runs."
+        fi
+        if [[ -z "$OPEN$FILES" && "$(realpath -m "$CURRENT_LINK")" == "${FROM:-$(realpath -m "$CURRENT_LINK")}" ]]; then CAN_RETURN=yes; fi
+    elif ! marker_is_ours; then
+        since="$(started_since)"
+        if [[ -n "$since" ]]; then
+            refuse "An upgrade has begun to change the database, but $MAINTENANCE, which keeps EmailSquire off until it is finished, was removed, and $since was started after that. Setup did not do either. The copy of the database from before the upgrade lacks what was written since: $(dump_file)
+Setup does not decide whether that may be lost. If it may be lost, put the file back and run the upgrade again:
+    $(put_marker_back)"
+        elif [[ ! -e "$MAINTENANCE" ]] || restarted_since; then
+            if [[ -e "$MAINTENANCE" ]]; then
+                since='was made by somebody else. The server has restarted since the upgrade began, so setup cannot tell whether EmailSquire has run without that file'
+            else
+                since='is missing. Setup did not remove it'
+            fi
+            refuse "An upgrade has begun to change the database, and $MAINTENANCE, which keeps EmailSquire off until it is finished, $since. If EmailSquire has not run since, put it back and run the upgrade again:
+    $(put_marker_back)
 If it has run, the copy of the database from before the upgrade lacks what was written since: $(dump_file)"
+        fi
+        # Somebody has put it back, but not with that command. stop_emailsquire writes the number into it.
     fi
     if needs_copy && ! is_complete "$(dump_file)"; then
         refuse "The last run was stopped while it changed the tables of the database $APP_SCHEMA, so they may be incomplete, and $(dump_file), the copy from before the upgrade, is missing or not complete. Put it back there from your own backups, then run the upgrade again."
     fi
+    NOTHING_CHANGED+=$'\n'"$(how_to_go_on)"
+}
+put_marker_back() { echo "echo upgrade_id=$ID > $MAINTENANCE"; }
+# Prints a service that was started after this stop began, if there is one. systemd forgets that at a restart of the server.
+started_since() {
+    local unit started
+    for unit in "${SERVICES[@]}"; do
+        started="$(limited systemctl show --timestamp=unix --property=InactiveExitTimestamp --value -- "$unit")" || started=''
+        if [[ "$started" =~ ^@([0-9]+)$ ]] && ((BASH_REMATCH[1] > ${ID%%-*})); then
+            echo "$unit"
+            return 0
+        fi
+    done
+}
+# Without an answer it counts as restarted.
+restarted_since() {
+    local started
+    started="$(limited systemctl show --timestamp=unix --property=UserspaceTimestamp --value)" || started=''
+    ! [[ "$started" =~ ^@([0-9]+)$ ]] || ((BASH_REMATCH[1] >= ${ID%%-*}))
 }
 # Whether the tables have to become again what they were before. Those of another new release count as incomplete: that
 # one may have had other changes.
@@ -221,7 +283,7 @@ check_upgrade() {
 # The copy is text. It is hardly ever larger than the tables, but it can be if they have many quotes and line ends.
 check_room() {
     local bytes free place="$BACKUP_ROOT"
-    if [[ "$MIGRATION" == 'done' ]] || { [[ -e "$MAINTENANCE" ]] && is_complete "$(dump_file)"; }; then return 0; fi
+    if [[ "$MIGRATION" == 'done' ]] || { marker_is_ours && is_complete "$(dump_file)"; }; then return 0; fi
     db_count bytes "SELECT CAST(COALESCE(SUM(DATA_LENGTH), 0) AS UNSIGNED) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$APP_SCHEMA'"
     while [[ ! -d "$place" ]]; do place="${place%/*}"; done
     free="$(df --output=avail -B 1 "$place" | tail -n 1 | tr -d ' ')"
@@ -236,6 +298,7 @@ show_upgrade_plan() {
     local unit version name off=() from
     version="$(version_of "$RELEASE_DIR")"
     say ''
+    if [[ "$(state_get state)" == upgrading ]]; then say "$(what_runs)" ''; fi
     if [[ "$OPEN" == yes ]]; then
         say "Plan: finish the upgrade to $version. Only its services have to be started."
     elif [[ "$WAY" == back ]]; then
@@ -252,23 +315,118 @@ show_upgrade_plan() {
         elif ((${#MISSING_MIGRATIONS[@]} > 0)); then
             say '  Changes of the database:' "${MISSING_MIGRATIONS[@]/#/    }"
         fi
-        say '' 'Check the new release while the installed one goes on running.' \
-            'Then stop EmailSquire: its console, its queue and its timers. A background job that is at work is waited for. Mail goes on as before.' \
-            "Copy the database $APP_SCHEMA to $(dump_file), then change its tables. The tables of the mail server are not changed." \
+        say ''
+        if anything_runs; then
+            say 'Check the new release while the installed one goes on running.' \
+                'Then stop EmailSquire: its console, its queue and its timers. A background job that is at work is waited for. Mail goes on as before.'
+        else
+            say 'Check the new release. EmailSquire does not run now, and stays off until the upgrade is done. Mail goes on as before.'
+        fi
+        say "Copy the database $APP_SCHEMA to $(dump_file), then change its tables. The tables of the mail server are not changed." \
             'Update the files in /etc that setup wrote or that came with the installed release. What you have changed is kept, and the difference is shown.' \
             'Start the units that ran before, and those that are new.'
     fi
     for unit in "${SERVICES[@]}"; do
-        if [[ -v "UNITS_OFF[$unit]" && " ${RAN[*]} " != *" $unit "* ]]; then off+=("$(about_unit_off "$unit")"); fi
+        if [[ -v "UNITS_OFF[$unit]" && ! -v "RAN_AS[$unit]" ]]; then off+=("$(about_unit_off "$unit")"); fi
     done
+    choose_units
+    for unit in "${LEFT[@]}"; do off+=("$(about_left_off "$unit")"); done
+    if turns_on_fpm; then NOTES+=("$FPM_UNIT is not enabled. Setup enables it, because the console does not work without it."); fi
     if ((${#off[@]} > 0)); then say '' 'Leave these off:' "${off[@]/#/  - }"; fi
     if ((${#NOTES[@]} > 0)); then say '' 'Please note:' "${NOTES[@]/#/  - }"; fi
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Which units run, and which of them are started again
+
+FPM_UNIT=emailsquire-fpm.service
+anything_runs() { limited systemctl is-active --quiet "${SERVICES[@]}"; }
+# enablement UNIT: what systemctl is-enabled says, which exits with 1 for most of it.
+enablement() { limited systemctl is-enabled -- "$1" 2> /dev/null || true; }
+
+# turned_off_since UNIT: it ran before the upgrade, and its owner has disabled or masked it since. The timer that deletes mail
+# counts as turned off if anything about that has changed. PHP-FPM never does, as everywhere in setup: the console needs it.
+turned_off_since() {
+    local state
+    if [[ "$1" == "$FPM_UNIT" ]]; then return 1; fi
+    state="$(enablement "$1")"
+    if [[ "$1" == "$PURGE_TIMER" ]]; then
+        if keeps_purge_off || [[ -z "$state" || "$state" != "${RAN_AS[$1]}" ]]; then return 0; fi
+        # With its number: in an EXIT trap, a return without one gives what the command before the trap did.
+        return 1
+    fi
+    # One whose file was missing is disabled until setup enables it.
+    if [[ "$state" == "${RAN_AS[$1]}" || " $(state_get units) " == *" $1 "* ]]; then return 1; fi
+    [[ "$state" == disabled || "$state" == masked* ]]
+}
+# Sets START to the units that ran before and are to run again, and LEFT to those that have been turned off since.
+START=() LEFT=()
+choose_units() {
+    local unit
+    START=() LEFT=()
+    for unit in "${RAN[@]}"; do
+        if turned_off_since "$unit"; then LEFT+=("$unit"); else START+=("$unit"); fi
+    done
+}
+# about_left_off UNIT: for one in LEFT.
+about_left_off() {
+    local state
+    state="$(enablement "$1")"
+    if [[ " ${SERVICES[*]} " == *" $1 "* && "$state" != enabled ]]; then
+        if [[ "${UNITS_OFF[$1]:-stopped}" == stopped ]]; then UNITS_OFF[$1]="${state:-disabled}"; fi
+        about_unit_off "$1"
+    else
+        echo "$1 is ${state:-in a state that systemd does not tell}, and was ${RAN_AS[$1]:-something else} when the upgrade began, so setup leaves it off. To turn it on: systemctl enable --now $1"
+    fi
+}
+# Whether the new version enables PHP-FPM, as an installation does. The way back does it only if it was enabled before.
+turns_on_fpm() {
+    local state
+    state="$(enablement "$FPM_UNIT")"
+    if [[ "$state" == enabled ]]; then return 1; fi
+    if [[ -v "RAN_AS[$FPM_UNIT]" ]]; then
+        [[ "$WAY" == on || "${RAN_AS[$FPM_UNIT]}" == enabled ]]
+    else
+        [[ "$(state_get state)" != upgrading ]] && is_running "$FPM_UNIT"
+    fi
+}
+
+# Says whether EmailSquire runs now. It asks for the marker and the units, because how far a run came does not tell: somebody
+# may have removed the one or started the others.
+what_runs() {
+    local unit on=() off=() what='until the upgrade is finished or undone. Mail is not affected: Postfix, Dovecot, rspamd and the webmail go on as before.'
+    choose_units
+    for unit in "${SERVICES[@]}"; do
+        if is_running "$unit"; then
+            on+=("$unit")
+        elif [[ " ${START[*]} " == *" $unit "* ]]; then
+            off+=("$unit")
+        fi
+    done
+    if [[ -e "$MAINTENANCE" ]]; then
+        if ((${#on[@]} == 0)); then
+            echo "EmailSquire is off: its console, its queue and its background jobs. It stays off when the server restarts as well, $what"
+        else
+            echo "EmailSquire is off in part. These still run: $(joined "${on[@]}"). Nothing of it starts again, also when the server restarts, $what"
+        fi
+    elif ((${#on[@]} == 0)); then
+        echo 'EmailSquire does not run now, but nothing keeps it from starting, for example when the server restarts. Mail is not affected.'
+    elif ((${#off[@]} > 0)); then
+        echo "Not all of EmailSquire runs. These are off: $(joined "${off[@]}"). Mail is not affected."
+    else
+        echo 'EmailSquire is running.'
+    fi
 }
 
 # ---------------------------------------------------------------------------------------------------
 # What to do after a run that did not finish
 
 # For a run of another kind that finds it.
+refuse_unfinished() {
+    read_upgrade
+    NOTHING_CHANGED+=" $(what_runs)"
+    refuse "$(unfinished_upgrade)"
+}
 unfinished_upgrade() {
     read_upgrade
     if [[ -z "$TO" ]]; then
@@ -278,32 +436,57 @@ unfinished_upgrade() {
     printf '%s\n' "An upgrade of EmailSquire${FROM_VERSION:+ from $FROM_VERSION} to $(version_of "$TO") was started and has not finished ($STATE_FILE says so)." "$(how_to_go_on)"
 }
 
+# The old version is in use again, and only its services were not all started. Nothing of the upgrade is left but the state.
+went_back() {
+    [[ "$MIGRATION" == none && "$FILES" == yes && -z "$OPEN$ID" && -n "$FROM" && "$FROM" != "$TO" && "$(realpath -m "$CURRENT_LINK")" == "$FROM" ]]
+}
+
 # The commands that can follow, each on a line of its own with four spaces before it.
 how_to_go_on() {
-    if [[ -x "$TO/$SETUP" ]]; then
-        printf 'When the cause is fixed, try again:\n    %s\n' "$TO/$SETUP --upgrade"
+    local again="${AGAIN:-$TO}" copy
+    copy="$(dump_file)"
+    if went_back && [[ -x "$FROM/$SETUP" ]]; then
+        printf 'When the cause is fixed, finish the way back to %s:\n    %s\n' "$(from_name)" "$FROM/$SETUP --upgrade"
+        if [[ -x "$again/$SETUP" ]]; then printf 'Or try the upgrade again:\n    %s\n' "$again/$SETUP --upgrade"; fi
+        return 0
+    fi
+    if [[ "$OPEN" != yes && "$MIGRATION" != none ]] && ! is_complete "$copy"; then
+        echo "The copy of the database from before the upgrade, $copy, is missing or not complete. Without it there is no way back$(if needs_copy; then echo ', and the upgrade cannot go on either'; fi)."
+        echo "Put it back there from your own backups: its last line has to begin with '-- Dump completed'. Then run $again/$SETUP without --upgrade, which says how to go on."
+        printf 'If you do not have it any more, keep the database as it is now before you try anything else:\n    %s\n' \
+            "(umask 077 && mariadb-dump --databases $APP_SCHEMA > $BACKUP_ROOT/emailsquire-now.sql)"
+        if needs_copy; then return 0; fi
+    fi
+    if [[ -x "$again/$SETUP" ]]; then
+        printf 'When the cause is fixed, try again:\n    %s\n' "$again/$SETUP --upgrade"
     else
-        echo "$TO, the new release, is not there any more. Extract its archive there again, then run $TO/$SETUP --upgrade"
+        echo "$again, the new release, is not there any more. Extract its archive there again, then run $again/$SETUP --upgrade"
     fi
     if [[ "$OPEN" == yes ]]; then
         echo "There is no way back to $(from_name) any more: the new version may have written to the database."
     elif [[ -z "$FROM" || "$FROM" == "$TO" ]]; then
         echo 'There is no older release to go back to.'
-        if is_complete "$(dump_file)"; then echo "The database as it was before is in $(dump_file)"; fi
+        if [[ -n "$ID" ]] && is_complete "$copy"; then echo "The database as it was before is in $copy"; fi
+    elif [[ "$MIGRATION" != none ]] && ! is_complete "$copy"; then
+        :
     elif [[ "$FROM" =~ ^/opt/emailsquire/releases/[A-Za-z0-9._-]+$ && -x "$FROM/$SETUP" ]]; then
         printf 'Or go back to %s%s:\n    %s\n' "$(from_name)" "$(with_database)" "$FROM/$SETUP --upgrade"
     else
-        printf 'Or go back to %s%s. Run these commands as root, as they are. Each one runs only if those before it have worked:\n' "$(from_name)" "$(with_database)"
+        printf 'Or go back to %s%s. Run these commands as root, all of them together and as they are. Each one runs only if those before it have worked, and the first one stops if they do not fit any more:\n' "$(from_name)" "$(with_database)"
         go_back_by_hand
     fi
 }
 with_database() { if [[ "$MIGRATION" != none ]]; then printf ', with the database as it was before the upgrade'; fi; }
 
-# The old release has no emailsquire-setup that could do it. The line for the state file comes before the marker goes: without
-# it a later run would take what the old version writes from then on for the rest of this upgrade.
+# The old release has no emailsquire-setup that could do it. Somebody may use these commands again after they have stopped in
+# the middle, or much later, when they would replace a database that is in use. So the first one is a check, and the state is
+# taken away before the marker: without that line EmailSquire may have run, and the check refuses.
 go_back_by_hand() {
-    local commands=() command reload=no directory
+    local commands=() command reload=no directory start
+    start="$(start_command)"
     if [[ "$MIGRATION" != none ]]; then
+        # A run of setup that finds a half-restored database must not take it for one that is done.
+        if [[ "$MIGRATION" != running ]]; then commands+=("sed -i 's/^migration=.*/migration=running/' $STATE_FILE"); fi
         commands+=("mariadb -e 'DROP DATABASE IF EXISTS $APP_SCHEMA'" "mariadb < $(dump_file)")
     fi
     if [[ "$(realpath -m "$CURRENT_LINK")" != "$FROM" ]]; then commands+=("ln -sfnT $FROM $CURRENT_LINK"); fi
@@ -323,9 +506,55 @@ go_back_by_hand() {
         commands+=("sed -i -e '/^upgrade_/d' -e 's/^state=.*/state=$WAS/' -e 's/^migration=.*/migration=$OLD_MIGRATION/' $STATE_FILE")
     fi
     commands+=("rm -f $MAINTENANCE")
-    if ((${#RAN[@]} > 0)); then commands+=("systemctl start ${RAN[*]}"); fi
+    if [[ -n "$start" ]]; then commands+=("$start"); fi
+    check_before_going_back "$start"
     printf '    %s &&\n' "${commands[@]:0:${#commands[@]}-1}"
     printf '    %s\n' "${commands[-1]}"
+}
+# start_command: prints the command that starts what ran before. It asks systemd again when it is used, so it starts nothing
+# that has been disabled or masked by then. See turned_off_since.
+start_command() {
+    local unit state states=() text='systemctl start'
+    local -A with_state=()
+    choose_units
+    if ((${#START[@]} == 0)); then return 0; fi
+    for unit in "${START[@]}"; do
+        state="$(enablement "$unit")"
+        if [[ "$unit" != "$FPM_UNIT" && "$state" =~ ^(enabled|enabled-runtime|linked|linked-runtime|disabled|static|indirect)$ ]]; then
+            if [[ ! -v "with_state[$state]" ]]; then states+=("$state"); fi
+            with_state[$state]+=" $unit"
+        else
+            text+=" $unit"
+        fi
+    done
+    for state in "${states[@]}"; do
+        # No quotes, because the check has this command in some.
+        text+=" \$(systemctl list-unit-files --state=$state --no-legend${with_state[$state]} | sed s/\\ .\\*//)"
+    done
+    echo "$text"
+}
+# check_before_going_back START: prints the first of the commands. It lets the others run only if this upgrade is unfinished,
+# no run of setup has gone on with it since, and what is needed is there. Otherwise it says what to do.
+check_before_going_back() {
+    local start="$1" own again="${AGAIN:-$TO}/$SETUP" lines=()
+    own="$(marker_id)"
+    own="${own:-$ID}"
+    lines=("(no() { printf '%s\\n' \"\$@\" >&2; exit 1; }"
+        " if grep -qsx state=upgrading $STATE_FILE; then"
+        "   grep -qsx upgrade_run=$RUN $STATE_FILE || no 'Nothing was changed: the upgrade has gone on since these commands were printed, or it is another one. This prints those that fit now:' '    $again --dry-run'")
+    if [[ "$MIGRATION" != none ]]; then
+        lines+=("   grep -qsx upgrade_id=$ID $MAINTENANCE || no 'Nothing was changed: $MAINTENANCE, which keeps EmailSquire off, is missing or was made by somebody else. The copy of the database lacks what EmailSquire has written since. If it has not run, or if that may be lost, put the file back and begin again:' '    $(put_marker_back)'"
+            "   systemctl is-active -q ${SERVICES[*]} && no 'Nothing was changed: some of EmailSquire runs. Stop it and begin again:' '    systemctl stop ${SERVICES[*]}'"
+            "   tail -n 1 $(dump_file) 2> /dev/null | grep -q '^-- Dump completed' || no 'Nothing was changed: the copy of the database, $(dump_file), is missing or not complete. Put it back from your own backups and begin again.'")
+    fi
+    if [[ -n "$own" ]]; then
+        lines+=(" elif grep -qsx upgrade_id=$own $MAINTENANCE; then"
+            "   no 'An earlier run of these commands was stopped before its last commands. They finish it:' '    rm -f $MAINTENANCE${start:+ && $start}'")
+    fi
+    lines+=(" else"
+        "   no 'Nothing was changed: this upgrade is over. If something of EmailSquire should run and did not start:' '    ${start:-systemctl list-units --all emailsquire-\\*}'"
+        " fi; true) &&")
+    printf '    %s\n' "${lines[@]}"
 }
 # copy_back SOURCE TARGET: prints a command that copies those files of a release that setup has replaced.
 copy_back() {
@@ -341,35 +570,63 @@ copy_back() {
 # The last thing that a run does that has ended early, for whatever reason but a kill. First what has to be done, because
 # the terminal may be gone.
 leave_upgrade() {
-    local text
+    local text=''
     [[ "$UPGRADE_PHASE" == off ]] || return 0
     UPGRADE_PHASE='done'
     trap '' INT TERM HUP
     if [[ -n "$DUMP" ]]; then rm -f -- "$(dump_file).new"; fi
+    if [[ "$(state_get state)" != upgrading ]]; then
+        # A signal has come just before the first change or just after the last one.
+        if [[ "$OPEN" == yes ]]; then
+            text="The upgrade to $(version_of "$TO") is complete. "
+        elif [[ "$WAY" == back ]]; then
+            text="$(from_name) is in use again. "
+        else
+            text='The upgrade was stopped before it changed anything. '
+        fi
+        complain '' "$text$(what_runs)"
+        return 0
+    fi
+    # The signal may have come between a line of the state and the variable for it.
+    read_upgrade
     if [[ "$OPEN" == yes ]]; then
-        text="The upgrade to $(version_of "$TO") is complete, but not all of EmailSquire runs. Mail is not affected."
-    elif [[ "$CAN_RETURN" == yes && "$MIGRATION" == none ]]; then
+        text="The upgrade to $(version_of "$TO") is complete. "
+    elif [[ "$CAN_RETURN" == yes && "$MIGRATION" == none && -z "$FILES" ]]; then
         start_old_version
         return 0
-    else
-        text='EmailSquire is off: its console, its queue and its background jobs. It stays off when the server restarts as well, until one of the following is done. Mail is not affected: Postfix, Dovecot, rspamd and the webmail go on as before.'
+    elif went_back; then
+        text="$(from_name) is in use again, with what it had before the upgrade. "
     fi
-    complain '' "$text" "$(how_to_go_on)"
+    complain '' "$text$(what_runs)" "$(how_to_go_on)"
 }
 # Nothing that it uses was changed.
 start_old_version() {
-    local failing
+    local failing left=''
+    if ! let_it_run; then
+        complain '' "The upgrade was stopped before it changed the database, but $STATE_FILE could not be written, so $(from_name) was not started again. $(what_runs)" "$(how_to_go_on)"
+        return 0
+    fi
     rmdir -- "$DUMP" 2> /dev/null
-    rm -f "$MAINTENANCE"
-    sync "${MAINTENANCE%/*}"
-    failing="$(start_units "${RAN[@]}")"
+    choose_units
+    failing="$(start_units "${START[@]}")"
     end_state state "$WAS" migration "$OLD_MIGRATION"
-    if [[ -z "$failing" ]]; then
-        complain '' "The upgrade was stopped before it changed the database, and $(from_name) is running again as before."
+    if ((${#LEFT[@]} > 0)); then left=" These stay off, because they have been turned off since the upgrade began: $(joined "${LEFT[@]}")."; fi
+    if ((${#START[@]} == 0)); then
+        complain '' "The upgrade was stopped before it changed the database. $(from_name) is in use again. None of its services was started.$left"
+    elif [[ -z "$failing" ]]; then
+        complain '' "The upgrade was stopped before it changed the database, and $(from_name) is running again as before.$left"
     else
-        complain '' "The upgrade was stopped before it changed the database. $(from_name) is in use again, but these did not start: ${failing//$'\n'/ }
+        complain '' "The upgrade was stopped before it changed the database. $(from_name) is in use again, but these did not start: ${failing//$'\n'/ }$left
 Look at journalctl -u $(head -n 1 <<< "$failing")"
     fi
+}
+
+# let_it_run [KEY VALUE...]: takes the marker away, so that EmailSquire can run. First the state says that the copy of the
+# database is out of date from here on, see the top of this file, and these KEYs as well.
+let_it_run() {
+    state_set upgrade_id '' "$@" || return 1
+    ID=''
+    rm -f "$MAINTENANCE" && sync "${MAINTENANCE%/*}"
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -378,8 +635,9 @@ Look at journalctl -u $(head -n 1 <<< "$failing")"
 # The new release gets its links and is checked. The installed one does not notice.
 prepare_release() {
     link_release
-    NOTHING_CHANGED="Nothing else was changed than in $RELEASE_DIR itself and in its caches."
-    if [[ "$MIGRATION" == none && "$CAN_RETURN" == yes ]]; then NOTHING_CHANGED+=" $(from_name) goes on running."; fi
+    # What recover_pending and look_at_unfinished have added stays true.
+    NOTHING_CHANGED="${NOTHING_CHANGED/"othing was changed."/"othing else was changed than in $RELEASE_DIR itself and in its caches."}"
+    if [[ "$(state_get state)" != upgrading ]] && anything_runs; then NOTHING_CHANGED+=" $(from_name) goes on running."; fi
     check_files
     if changes_fail2ban; then check_fail2ban; fi
     if [[ "$WAY" == back ]]; then return 0; fi
@@ -441,27 +699,53 @@ judge_blocking() {
 
 # From here on a later run knows about this upgrade.
 begin_upgrade() {
-    local unit state
+    RUN="$(new_number)"
     if [[ "$(state_get state)" != upgrading ]]; then
-        RAN=()
-        for unit in "${SERVICES[@]}"; do
-            # See keeps_purge_off: without its files it could delete nothing.
-            if [[ "$unit" == "$PURGE_TIMER" ]] && keeps_purge_off; then continue; fi
-            state="$(show_unit ActiveState "$unit")" || state=''
-            case "$state" in active | activating | reloading | deactivating) RAN+=("$unit") ;; esac
-        done
+        RAN=() RAN_AS=()
+        note_running
         state_set state upgrading migration none upgrade_was "$WAS" upgrade_migration "$OLD_MIGRATION" upgrade_from "$FROM" \
-            upgrade_version "$FROM_VERSION" upgrade_to "$TO" upgrade_dump "$DUMP" upgrade_ran "${RAN[*]}" \
-            upgrade_files '' upgrade_open ''
+            upgrade_version "$FROM_VERSION" upgrade_to "$TO" upgrade_dump "$DUMP" upgrade_ran "$(units_that_ran)" \
+            upgrade_files '' upgrade_open '' upgrade_id '' upgrade_run "$RUN"
     elif [[ "$WAY" == on && "$RELEASE_DIR" != "$TO" ]]; then
-        if [[ "$MIGRATION" == none ]]; then
-            state_set upgrade_to "$RELEASE_DIR"
-        else
-            state_set upgrade_to "$RELEASE_DIR" migration running
-            MIGRATION=running
-        fi
+        # The tables of that one are not those of this one.
+        if [[ "$MIGRATION" != none ]]; then MIGRATION=running; fi
+        state_set upgrade_to "$RELEASE_DIR" migration "$MIGRATION" upgrade_run "$RUN"
         TO="$RELEASE_DIR"
+    else
+        state_set upgrade_run "$RUN"
     fi
+}
+# Adds to RAN what runs now, with how it is enabled. A unit that is there already keeps what was noted.
+note_running() {
+    local unit state
+    for unit in "${SERVICES[@]}" "${OTHER_UNITS[@]}"; do
+        # See keeps_purge_off: without its files it could delete nothing.
+        if [[ -v "RAN_AS[$unit]" ]] || { [[ "$unit" == "$PURGE_TIMER" ]] && keeps_purge_off; }; then continue; fi
+        state="$(show_unit ActiveState "$unit")" || state=''
+        case "$state" in active | activating | reloading | deactivating) RAN+=("$unit") RAN_AS[$unit]="$(enablement "$unit")" ;; esac
+    done
+}
+units_that_ran() {
+    local unit text=''
+    for unit in "${RAN[@]}"; do text+="${text:+ }$unit:${RAN_AS[$unit]}"; done
+    printf '%s' "$text"
+}
+
+# Sets OTHER_UNITS and OTHER_JOBS to the services and timers of EmailSquire that this release does not have: another release
+# had them, or they belong to a module or to the owner. They could use the database as well. Those that have one job and end
+# are in OTHER_JOBS.
+OTHER_UNITS=() OTHER_JOBS=()
+find_other_units() {
+    local listed unit names=('emailsquire-*.service' 'emailsquire-*.timer')
+    OTHER_UNITS=() OTHER_JOBS=()
+    # The second one also has those that are made from a template.
+    listed="$(limited systemctl list-unit-files --plain --no-legend "${names[@]}" \
+        && limited systemctl list-units --plain --no-legend "${names[@]}")" || die 'systemd did not say which units of EmailSquire there are. Try: systemctl list-unit-files'
+    while read -r unit; do
+        if [[ -z "$unit" ]]; then continue; fi
+        if [[ -e "$RELEASE_DIR/deploy/systemd/$unit" || " ${SERVICES[*]} ${JOBS[*]} " == *" $unit "* ]]; then continue; fi
+        if [[ "$unit" == *.service && "$(show_unit Type "$unit" 2> /dev/null || true)" == oneshot ]]; then OTHER_JOBS+=("$unit"); else OTHER_UNITS+=("$unit"); fi
+    done < <(awk '$2 !~ /^(masked|alias|not-found)/ && $1 ~ /^emailsquire-[A-Za-z0-9@_.-]+$/ && !seen[$1]++ { print $1 }' <<< "$listed")
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -469,32 +753,57 @@ begin_upgrade() {
 
 # The marker keeps units from starting, and does nothing to those that run.
 stop_emailsquire() {
-    local unit timers=() state
-    say 'Stopping EmailSquire. Mail goes on as before.'
+    local unit units=() timers=() services=() state
+    if anything_runs; then say 'Stopping EmailSquire. Mail goes on as before.'; else say 'Keeping EmailSquire off. Mail goes on as before.'; fi
     # Those of older releases and those that the owner has written do not know the marker yet.
     add_conditions
+    for unit in "${OTHER_UNITS[@]}" "${OTHER_JOBS[@]}"; do
+        units+=("$unit")
+        ensure_maintenance_condition "$unit"
+    done
+    if ((${#units[@]} > 0)); then run 'Telling systemd about the units' limited systemctl daemon-reload; fi
     for unit in "$RELEASE_DIR"/deploy/systemd/*; do
         unit="${unit##*/}"
-        [[ -e "/etc/systemd/system/$unit" && "$(show_unit LoadState "$unit")" != masked ]] || continue
+        if [[ -e "/etc/systemd/system/$unit" && "$(show_unit LoadState "$unit")" != masked ]]; then units+=("$unit"); fi
+    done
+    for unit in "${units[@]}"; do
         if ! stops_for_maintenance "$unit"; then
             die "The unit $unit would also start during the upgrade, because something takes back ConditionPathExists=!$MAINTENANCE. Look at: systemctl cat $unit"
         fi
     done
-    if [[ ! -e "$MAINTENANCE" ]]; then
-        # A copy that is there now is older than what the old version has written since.
-        set_aside "$DUMP"
-        echo 'EmailSquire is being upgraded. Only emailsquire-setup --upgrade may remove this file.' > "$MAINTENANCE"
-        sync "$MAINTENANCE" "${MAINTENANCE%/*}"
+    if marker_is_ours; then
+        :
+    elif [[ "$MIGRATION" == none ]]; then
+        begin_stop
+    else
+        # See look_at_unfinished.
+        write_marker
     fi
-    for unit in "${TIMERS[@]}"; do if is_running "$unit"; then timers+=("$unit"); fi; done
+    for unit in "${TIMERS[@]}" "${OTHER_UNITS[@]}"; do
+        if [[ "$unit" == *.timer ]] && is_running "$unit"; then timers+=("$unit"); fi
+    done
     if ((${#timers[@]} > 0)); then run 'Stopping the timers' limited systemctl stop "${timers[@]}"; fi
     wait_for_jobs
-    for unit in emailsquire-fpm.service emailsquire-queue.service; do
+    for unit in "${SERVICES[@]}" "${OTHER_UNITS[@]}"; do if [[ "$unit" == *.service && "$unit" != *@.service ]]; then services+=("$unit"); fi; done
+    for unit in "${services[@]}"; do
         state="$(show_unit ActiveState "$unit")" || state=''
         if [[ "$state" == inactive || "$state" == failed ]]; then continue; fi
         # The worker finishes the mail that it is sending, for which systemd gives it 90 seconds.
         run "Stopping $unit" timeout --kill-after=5 120 systemctl stop "$unit"
     done
+}
+# A new stop, see the top of this file. A copy that is there now is older than what the old version has written since. And
+# what its owner has started since the last stop runs again afterwards as well.
+begin_stop() {
+    set_aside "$DUMP"
+    note_running
+    ID="$(new_number)"
+    state_set upgrade_id "$ID" upgrade_ran "$(units_that_ran)"
+    write_marker
+}
+write_marker() {
+    save_own "$MAINTENANCE" "EmailSquire is being upgraded. Only emailsquire-setup --upgrade may remove this file.
+upgrade_id=$ID"
 }
 
 # They move mail or keys, so none is ever stopped in the middle. With the marker and without the timers no other one begins.
@@ -502,7 +811,7 @@ wait_for_jobs() {
     local deadline=$((SECONDS + JOBS_LIMIT)) unit state busy said=''
     while true; do
         busy=()
-        for unit in "${JOBS[@]}"; do
+        for unit in "${JOBS[@]}" "${OTHER_JOBS[@]}"; do
             state="$(show_unit ActiveState "$unit")" || state=unknown
             if [[ "$state" != inactive && "$state" != failed ]]; then busy+=("$unit"); fi
         done
@@ -533,11 +842,11 @@ set_aside() {
         name="$made-$number"
     done
     mv -T -- "$1" "$name"
-    say "The copy of the database from an earlier upgrade is now in $name"
+    say "The copy of the database that was made earlier is now in $name"
 }
 
-# dump_schema DIRECTORY: copies the app's database there, unless this upgrade has done so already. The file has its
-# name only when it is complete.
+# dump_schema DIRECTORY: copies the app's database there, unless that was done since this stop began: begin_stop has set aside
+# any other copy. The file has its name only when it is complete.
 dump_schema() {
     local file="$1/emailsquire.sql"
     if is_complete "$file"; then
@@ -557,15 +866,17 @@ dump_schema() {
 }
 # With --databases the copy also makes the database itself, with its character set and collation.
 write_dump() {
-    umask 077
-    timeout --kill-after=10 "$DUMP_LIMIT" mariadb-dump --no-defaults --protocol=socket --socket=/run/mysqld/mysqld.sock --user=root \
-        --default-character-set=utf8mb4 --single-transaction --routines --triggers --events --databases "$APP_SCHEMA" > "$1"
+    (
+        umask 077
+        timeout --kill-after=10 "$DUMP_LIMIT" mariadb-dump --no-defaults --protocol=socket --socket=/run/mysqld/mysqld.sock --user=root \
+            --default-character-set=utf8mb4 --single-transaction --routines --triggers --events --databases "$APP_SCHEMA" > "$1"
+    )
 }
 
 # restore_schema DIRECTORY: the app's database becomes what it was. What the accounts may do in its tables stays:
 # MariaDB keeps that by name. No other database is touched. No time limit, because half of it would be of no use.
 restore_schema() {
-    is_complete "$1/emailsquire.sql" || die "$1/emailsquire.sql is missing or not complete, so the database was not touched."
+    if ! marker_is_ours || ! is_complete "$1/emailsquire.sql"; then die "$1/emailsquire.sql is missing, not complete or out of date, so the database was not touched."; fi
     set_migration running
     run "Putting the database $APP_SCHEMA back from $1/emailsquire.sql" load_dump "$1/emailsquire.sql"
     set_migration none
@@ -595,37 +906,56 @@ start_units() {
 }
 
 start_new_version() {
-    local unit units=("${RAN[@]}") new=() own failing
+    local unit units=() new=() other=() enable=() own failing='' problem='' text
     if [[ "$WAY" == on ]]; then
-        # Before the marker goes, see the top of this file.
-        state_set upgrade_open yes
-        OPEN=yes
         # step_units has written them down. One that a stopped run has enabled already is not missing any more.
         own=" $(state_get units) "
         for unit in "${SERVICES[@]}"; do
-            if [[ "$own" != *" $unit "* || " ${RAN[*]} " == *" $unit "* || -v "UNITS_OFF[$unit]" ]]; then continue; fi
+            if [[ "$own" != *" $unit "* || -v "UNITS_OFF[$unit]" ]]; then continue; fi
             if [[ "$unit" != "$PURGE_TIMER" ]] || ! keeps_purge_off; then new+=("$unit"); fi
         done
     fi
-    if [[ -e "$MAINTENANCE" ]]; then
-        rm -f "$MAINTENANCE"
-        sync "${MAINTENANCE%/*}"
+    choose_units
+    for unit in "${START[@]}"; do
+        if [[ " ${SERVICES[*]} " == *" $unit "* ]]; then units+=("$unit"); else other+=("$unit"); fi
+    done
+    enable=("${new[@]}")
+    if turns_on_fpm; then enable+=("$FPM_UNIT"); fi
+    # The new ones belong to what has to run from now on.
+    for unit in "${new[@]}"; do
+        if [[ ! -v "RAN_AS[$unit]" ]]; then RAN+=("$unit"); fi
+        RAN_AS[$unit]=enabled
+    done
+    if [[ "$WAY" == on ]]; then let_it_run upgrade_open yes upgrade_ran "$(units_that_ran)"; OPEN=yes; else let_it_run; fi
+    text="$(printf '%s\n' "${START[@]}" "${new[@]}" | awk '!seen[$0]++' | paste -s -d ' ' | sed 's/^ *//; s/ *$//')"
+    say "Starting EmailSquire's services: ${text:-none ran before}"
+    if ((${#enable[@]} > 0)) && ! enable_units "${enable[@]}" >> "$LOG_FILE" 2>&1; then
+        # What ran before does not wait for that.
+        problem="systemd could not enable ${enable[*]}. See the end of $LOG_FILE."
+    else
+        for unit in "${new[@]}"; do if [[ " ${units[*]} " != *" $unit "* ]]; then units+=("$unit"); fi; done
+        # If their owner disables one before the next run, it is not missing any more.
+        units_are_on
     fi
-    units+=("${new[@]}")
-    say "Starting EmailSquire's services: ${units[*]:-none ran before}"
-    if ((${#new[@]} > 0)); then enable_units "${new[@]}" >> "$LOG_FILE" 2>&1 || die "systemd could not enable ${new[*]}. See the end of $LOG_FILE."; fi
     failing="$(start_units "${units[@]}")"
     if [[ -n "$failing" ]]; then
-        die "These services did not start, or did not go on running: ${failing//$'\n'/ }
+        problem+="${problem:+$'\n'}These services did not start, or did not go on running: ${failing//$'\n'/ }
 Look at journalctl -u $(head -n 1 <<< "$failing")."
     fi
+    # Those are not EmailSquire's own, and the new version may have no use for them.
+    failing="$(start_units "${other[@]}")"
+    if [[ -n "$failing" ]]; then TODO+=("These units ran before the upgrade and did not start again. They do not belong to this release: ${failing//$'\n'/ }"); fi
+    if [[ -n "$problem" ]]; then die "$problem"; fi
     for unit in "${SERVICES[@]}"; do
-        if [[ -v "UNITS_OFF[$unit]" && " ${units[*]} " != *" $unit "* ]]; then
+        if [[ " ${units[*]} ${LEFT[*]} " == *" $unit "* ]]; then
+            :
+        elif [[ -v "UNITS_OFF[$unit]" ]]; then
             TODO+=("$(about_unit_off "$unit")")
-        elif [[ " ${units[*]} " != *" $unit "* ]]; then
+        else
             TODO+=("$unit did not run before the upgrade, so it was not started. To start it: systemctl start $unit")
         fi
     done
+    for unit in "${LEFT[@]}"; do TODO+=("$(about_left_off "$unit")"); done
 }
 
 record_upgrade() {
@@ -667,9 +997,17 @@ say_upgraded() {
     fi
     todo_kept
     if [[ "$WAY" == back ]]; then
-        say '' "EmailSquire runs the release $version again, as before the upgrade."
+        if is_running "$FPM_UNIT"; then
+            say '' "EmailSquire runs the release $version again, as before the upgrade."
+        else
+            say '' "EmailSquire is at the release $version again, as before the upgrade. Its console is off, as it was then."
+        fi
     else
-        say '' "EmailSquire now runs the release $version: https://$ADMIN_HOST"
+        if is_running "$FPM_UNIT"; then
+            say '' "EmailSquire now runs the release $version: https://$ADMIN_HOST"
+        else
+            say '' "EmailSquire is now at the release $version. Its console is off, as it was before the upgrade."
+        fi
         if is_complete "$(dump_file)"; then say "The database as it was before the upgrade is in $(dump_file)"; fi
         if [[ -n "$FROM" && "$FROM" != "$RELEASE_DIR" ]]; then say "The old release is still in $(plain "$FROM"). Nothing uses it any more."; fi
     fi
@@ -683,6 +1021,7 @@ upgrade() {
     if [[ "$OPEN" != yes ]]; then
         UPGRADE_PHASE=checking
         prepare_release
+        find_other_units
         # Before the state is written: a signal may end setup right after that.
         UPGRADE_PHASE=off
         begin_upgrade

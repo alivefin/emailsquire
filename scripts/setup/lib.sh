@@ -260,14 +260,15 @@ value_in() {
 state_get() { value_in "$STATE_FILE" "$1"; }
 
 # save_own FILE CONTENT: replaces a file of setup's own in one step, so that a power cut leaves the old or
-# the new one.
+# the new one. It fails by itself where no file can be written, because leave runs without errexit: half a file must not
+# take the place of the old one.
 save_own() {
     local dir="${1%/*}"
-    [[ -d "$dir" ]] || install -d -o root -g root -m 0755 "$dir"
-    printf '%s\n' "$2" > "$1.new"
-    chmod 0644 "$1.new"
-    sync "$1.new"
-    mv -fT "$1.new" "$1"
+    [[ -d "$dir" ]] || install -d -o root -g root -m 0755 "$dir" || return 1
+    if ! { printf '%s\n' "$2" > "$1.new" && chmod 0644 "$1.new" && sync "$1.new" && mv -fT "$1.new" "$1"; }; then
+        rm -f "$1.new"
+        return 1
+    fi
     sync "$dir"
 }
 
@@ -275,7 +276,7 @@ save_own() {
 # that changes no value leaves the same file.
 state_set() {
     local content
-    content="$(changed_state "$@")"
+    content="$(changed_state "$@")" || return 1
     save_own "$STATE_FILE" "$content"
 }
 # The same, but only prints what would be in the file.

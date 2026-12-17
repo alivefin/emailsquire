@@ -69,10 +69,14 @@ follow() {
     local commands
     commands="$(commands_after "$1")"
     [[ -n "$commands" ]] || fail "no commands after '$1'"
+    paste_in "$commands"
+}
+# paste_in COMMANDS: the same for commands that were copied earlier.
+paste_in() {
     echo "-- following the advice:"
-    indent <<< "$commands"
+    indent <<< "$1"
     RC=0
-    OUT="$(cd /root && env -i PATH="$PATH" HOME=/root TERM=dumb bash -c "$commands" < /dev/null 2>&1)" || RC=$?
+    OUT="$(cd /root && env -i PATH="$PATH" HOME=/root TERM=dumb bash -c "$1" < /dev/null 2>&1)" || RC=$?
     indent <<< "$OUT"
     printf '%s\n' "$OUT" >> "$PRINTED"
 }

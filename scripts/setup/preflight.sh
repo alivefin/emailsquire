@@ -64,7 +64,7 @@ detect_install() {
     state="$(state_get state)"
     case "$state" in
         '' | setup-started | tarball) ;;
-        upgrading) [[ "$UPGRADE" == yes ]] || refuse "$(unfinished_upgrade)" ;;
+        upgrading) [[ "$UPGRADE" == yes ]] || refuse_unfinished ;;
         package | adopting)
             refuse "EmailSquire on this server belongs to its Debian package ($STATE_FILE says so). Use apt to change or upgrade it."
             ;;
@@ -1924,7 +1924,7 @@ check_fpm_unit() {
             problem "$unit is only another name for $(plain "${id:-another unit}"), which systemd cannot enable under this name. Setup has a unit of its own for it. Disable yours and remove the link /etc/systemd/system/$unit, then run setup again soon: meanwhile the console does not work."
             ;;
         disabled) if [[ "$TAKES_OVER" == yes && "$UPGRADE" == no ]]; then note "$unit is disabled. Setup enables it, because the console does not work without it."; fi ;;
-        *) note "$unit does not start with the server ($(plain "$1")). Setup makes it do so, because the console does not work without it." ;;
+        *) if [[ "$UPGRADE" == no ]]; then note "$unit does not start with the server ($(plain "$1")). Setup makes it do so, because the console does not work without it."; fi ;;
     esac
 }
 # unmask_command UNIT STATE
