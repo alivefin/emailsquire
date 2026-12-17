@@ -11,14 +11,8 @@
 
 RELEASE_DIR=/opt/emailsquire/releases/by-hand
 CURRENT=/opt/emailsquire/current
-TRASH_DIR=/var/vmail/.emailsquire-trash
-PURGE=emailsquire-maildir-purge.timer
 UNITS=/etc/systemd/system
-# Deleted for good as soon as the timer for it starts: it is older than 30 days.
-ARCHIVE=$TRASH_DIR/example.org/anna-20260101000000
 
-state_of() { systemctl is-enabled "$1" || true; }
-states_of() { printf '%s %s' "$(state_of "$1")" "$(systemctl is-active "$1" || true)"; }
 run() { run_setup --yes "$@"; }
 finishes() {
     run
@@ -38,24 +32,6 @@ refused() {
     done
     assert_same_snapshot "$before" "$(snapshot)"
 }
-# The helper that deletes needs a moment.
-archive_is_there() {
-    sleep 2
-    [[ -e "$ARCHIVE/cur/mail" ]] || fail "the archived mail is gone:"$'\n'"$(journalctl -q -o cat -u emailsquire-maildir-purge)"
-}
-# killed_when TEXT: setup is killed as soon as it has printed TEXT.
-killed_when() {
-    local pid code=0
-    setsid "$RELEASE_DIR/scripts/emailsquire-setup" --yes < /dev/null &> "$STATE_DIR/killed-run" &
-    pid=$!
-    until grep -q "$1" "$STATE_DIR/killed-run"; do
-        kill -0 "$pid" || fail "$(< "$STATE_DIR/killed-run")"
-        sleep 0.02
-    done
-    kill -9 -- "-$pid"
-    wait "$pid" 2> /dev/null || code=$?
-    assert_eq 137 "$code"
-}
 # commands PATTERN: the commands in OUT that begin with PATTERN, without what surrounds them.
 commands() { sed -nE "s/^[ |]*(($1) .*)/\\1/p" <<< "$OUT"; }
 # turns_on UNIT: prints what setup says about turning it on.
@@ -71,17 +47,10 @@ repair_unit() {
     systemctl reset-failed "$1" || true
 }
 
-# As if the timer had last run three days ago, so that it catches up as soon as it starts.
-purge_is_due() {
-    install -d /var/lib/systemd/timers
-    touch -d '3 days ago' "/var/lib/systemd/timers/stamp-$PURGE"
-}
-
 installed_by_hand() {
     delete_john
     hand_install
-    # shellcheck disable=SC2016 # the inner shell expands it
-    (cd / && runuser -u vmail -- bash -euc 'umask 077; mkdir -p "$1/cur"; echo precious > "$1/cur/mail"' - "$ARCHIVE")
+    make_archive
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -155,7 +124,7 @@ killed_before_they_are_on() {
     systemctl disable --now emailsquire-schedule.timer emailsquire-maildir.timer
     rm "${UNITS:?}/emailsquire-schedule.timer" "${UNITS:?}/emailsquire-maildir.timer"
     systemctl daemon-reload
-    killed_when 'Checking the installation with doctor'
+    killed_when_it_says 'Checking the installation with doctor' --yes
     assert_eq 'disabled inactive' "$(states_of emailsquire-schedule.timer)"
     finishes
     for unit in emailsquire-schedule.timer emailsquire-maildir.timer; do
@@ -183,7 +152,7 @@ links_are_left() {
     purge_is_due
     run --dry-run
     says "$UNITS/timers.target.wants/$PURGE" "$UNITS/multi-user.target.requires/$PURGE"
-    killed_when "Installing EmailSquire's units"
+    killed_when_it_says "Installing EmailSquire's units" --yes
     finishes
     assert_eq 'disabled inactive' "$(states_of "$PURGE")"
     [[ -z "$(find "$UNITS" -mindepth 2 -name "$PURGE")" ]] || fail 'a link is left'
@@ -230,7 +199,7 @@ tables_are_gone() {
 
     echo '-- the tables are gone, and setup is killed after it has made the database'
     mariadb -e 'DROP DATABASE emailsquire'
-    killed_when 'Creating the tables in emailsquire'
+    killed_when_it_says 'Creating the tables in emailsquire' --yes
     finishes
     as_it_was
 

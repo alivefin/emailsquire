@@ -11,6 +11,8 @@ PASSWORD="A long one for mary, $(date +%s%N)"
 installs() {
     RELEASE_DIR="$(extract_release)"
     delete_john
+    # An empty trash does not keep the timer off that deletes old mail from it.
+    install -d -o vmail -g vmail -m 0700 "$TRASH_DIR"
     # The app asks haveibeenpwned.com about a new password. The tests must not.
     echo '127.0.0.1 api.pwnedpasswords.com' >> /etc/hosts
     local others

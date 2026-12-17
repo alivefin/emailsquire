@@ -91,14 +91,63 @@ detect_install() {
     elif [[ "$(state_get takes_over)" == yes ]] || has_env || has_units; then
         TAKES_OVER=yes
     fi
+    # So is this, and for the same reason: mail that is there already is not from this installation.
+    look_at_purge
+    if [[ "$TAKES_OVER" == no ]]; then
+        if [[ "$state" == setup-started && "$(state_get old_trash)" =~ ^(yes|no)$ ]]; then
+            OLD_TRASH="${BASH_REMATCH[1]}"
+        elif ! trash_is_empty; then
+            OLD_TRASH=yes
+        fi
+    fi
     refuse_another_release
 }
 has_units() {
     local unit
-    for unit in "${SERVICES[@]}"; do
-        if [[ -e "/etc/systemd/system/$unit" || -L "/etc/systemd/system/$unit" ]]; then return 0; fi
+    for unit in "$RELEASE_DIR"/deploy/systemd/*; do
+        unit="/etc/systemd/system/${unit##*/}"
+        if [[ -e "$unit" || -L "$unit" ]]; then return 0; fi
     done
     return 1
+}
+
+# Sets PURGE_TRASH to the directory in which the purge timer's service deletes old archives, and PURGE_DAYS to how old they
+# are then. A file of the operator's can name others than the helper does by itself. Each is empty if that cannot be told.
+PURGE_SERVICE=emailsquire-maildir-purge.service
+PURGE_TRASH=''
+PURGE_DAYS=''
+OLD_TRASH=no # yes if there was something in PURGE_TRASH before a new installation began
+look_at_purge() {
+    local file="/etc/systemd/system/$PURGE_SERVICE" command root=/var/vmail
+    PURGE_TRASH='' PURGE_DAYS=''
+    [[ -e "$file" ]] || file="$RELEASE_DIR/deploy/systemd/$PURGE_SERVICE"
+    # The last command counts. A line that ends with a backslash goes on in the next one.
+    command="$(cat "$file" "/etc/systemd/system/$PURGE_SERVICE.d"/*.conf 2> /dev/null | sed -e ':a' -e '/\\$/{N;s/\\\n/ /;ta' -e '}' \
+        | sed -nE 's/^[[:space:]]*ExecStart[[:space:]]*=//p' | tail -n 1)" || true
+    if [[ "$command" != */helpers/maildir.php\ purge* ]]; then return 0; fi
+    PURGE_DAYS=30
+    if [[ "$command" == *--retention-days* ]]; then
+        PURGE_DAYS=''
+        if [[ "$command" =~ .*\ --retention-days=([0-9]+)(\ |$) ]]; then PURGE_DAYS="${BASH_REMATCH[1]}"; fi
+    fi
+    if [[ "$command" == *--mail-root* ]]; then
+        root=''
+        if [[ "$command" =~ .*\ --mail-root=(/[A-Za-z0-9/._-]*)(\ |$) ]]; then root="${BASH_REMATCH[1]}"; fi
+    fi
+    if [[ "$command" == *--trash-dir* ]]; then
+        if [[ "$command" =~ .*\ --trash-dir=(/[A-Za-z0-9/._-]*)(\ |$) ]]; then PURGE_TRASH="${BASH_REMATCH[1]}"; fi
+    elif [[ -n "$root" ]]; then
+        PURGE_TRASH="${root%/}/.emailsquire-trash"
+    fi
+}
+# Only a clear answer counts: whatever is in there could be deleted.
+trash_is_empty() {
+    local found
+    [[ -n "$PURGE_TRASH" ]] || return 1
+    if [[ ! -e "$PURGE_TRASH" && ! -L "$PURGE_TRASH" ]]; then return 0; fi
+    [[ -d "$PURGE_TRASH" ]] || return 1
+    found="$(limited find -H "$PURGE_TRASH" -mindepth 1 -print -quit 2> /dev/null)" || return 1
+    [[ -z "$found" ]]
 }
 
 # To change to another release is an upgrade, which first makes a copy of the app's tables. Not for a new installation
@@ -1663,7 +1712,8 @@ If only the last one fails, go back with: systemctl disable emailsquire-fpm.serv
 }
 
 # Who runs the server may have turned a unit off, so setup only names it. UNITS_OFF has the reason for each: what
-# systemctl is-enabled says, stopped if it is enabled and does not run, or new if its file was missing. UNITS_MISSING
+# systemctl is-enabled says, stopped if it is enabled and does not run, new if its file was missing, or trash if a new
+# installation leaves it off because of OLD_TRASH. UNITS_MISSING
 # are those that setup installs and turns on. The state file names them and the new one until all is done, so that the
 # next run does not take them for units that somebody turned off.
 #
@@ -1680,8 +1730,19 @@ look_at_units() {
         # Somebody has masked it on purpose, also in a new installation.
         for unit in "${SERVICES[@]}"; do
             state="$(limited systemctl is-enabled -- "$unit" 2> /dev/null)" || true
-            if [[ "$state" == masked* ]]; then UNITS_OFF[$unit]="$state"; fi
+            if [[ "$state" == masked* ]]; then
+                UNITS_OFF[$unit]="$state"
+            elif [[ "$unit" == "$PURGE_TIMER" && "$OLD_TRASH" == yes ]]; then
+                # Setup does not turn it on, so if it is on after a run that was stopped, somebody else has done it.
+                case "$state $(show_unit ActiveState "$unit")" in
+                    'enabled active') ;;
+                    enabled\ *) UNITS_OFF[$unit]=stopped ;;
+                    'disabled active') UNITS_OFF[$unit]=disabled ;;
+                    *) UNITS_OFF[$unit]=trash ;;
+                esac
+            fi
         done
+        find_purge_links
         check_fpm_unit "${UNITS_OFF[emailsquire-fpm.service]:-disabled}"
         return 0
     fi
@@ -1709,7 +1770,12 @@ look_at_units() {
                 ;;
         esac
     done
-    if [[ "${UNITS_OFF[$PURGE_TIMER]:-}" == new ]]; then
+    find_purge_links
+}
+# Whether setup installs the timer and has to see to it that it is off.
+keeps_purge_off() { [[ "${UNITS_OFF[$PURGE_TIMER]:-}" == new || "${UNITS_OFF[$PURGE_TIMER]:-}" == trash ]]; }
+find_purge_links() {
+    if keeps_purge_off; then
         mapfile -t PURGE_LINKS < <(find /etc/systemd/system /run/systemd/system -mindepth 2 -maxdepth 2 -type l \
             '(' -name "$PURGE_TIMER" -o -lname "$PURGE_TIMER" -o -lname "*/$PURGE_TIMER" ')' \
             '(' -path '*.wants/*' -o -path '*.requires/*' -o -path '*.upholds/*' ')' 2> /dev/null)
@@ -1751,8 +1817,12 @@ about_unit_off() {
         stopped) start="systemctl start $1" why="$1 is enabled, but it was stopped, so setup does not start it. It starts with the server." ;;
         new)
             why="$1 was missing. Setup installs it and leaves it off."
-            if ((${#PURGE_LINKS[@]} > 0)); then
-                why+=" Links to it were left, which would turn it on with the next start of the server. Setup removes them: $(plain "$(joined "${PURGE_LINKS[@]}")")."
+            ;;
+        trash)
+            if [[ -n "$PURGE_TRASH" ]]; then
+                why="$1 stays off, because $PURGE_TRASH was not empty when this installation began: it probably has mail of an earlier one."
+            else
+                why="$1 stays off, because setup cannot tell in which directory $PURGE_SERVICE deletes: there may be mail of an earlier installation in it."
             fi
             ;;
         masked | masked-runtime)
@@ -1778,11 +1848,18 @@ about_unit_off() {
             ;;
     esac
     if [[ "$state" != stopped && "$(show_unit ActiveState "$1")" == active ]]; then why+=' It runs now.'; fi
+    if [[ "$1" == "$PURGE_TIMER" ]] && ((${#PURGE_LINKS[@]} > 0)); then
+        why+=" Links to it were left, which would turn it on with the next start of the server. Setup removes them: $(plain "$(joined "${PURGE_LINKS[@]}")")."
+    fi
     case "$1" in
         emailsquire-queue.service) why+=' Without it, no mail of the console is sent, such as invitations and password links, and DNS is not checked.' ;;
         emailsquire-dkim.timer) why+=' Without it, no DKIM key is created, activated or retired, whatever is done in the console.' ;;
         emailsquire-maildir.timer) why+=" Without it, the mail of deleted mailboxes is not moved to $TRASH_DIR, and not brought back from there." ;;
-        "$PURGE_TIMER") why+=" Without it, the mail of deleted mailboxes stays in $TRASH_DIR. With it, what is there is deleted for good once it is older than 30 days (or what --retention-days in its service says), and that can begin at once. Look at what is in there first." ;;
+        "$PURGE_TIMER")
+            why+=" Without it, the mail of deleted mailboxes stays in ${PURGE_TRASH:-the directory that $PURGE_SERVICE names}. With it, what is there is deleted for good once it is older than "
+            if [[ -n "$PURGE_DAYS" ]]; then why+="$PURGE_DAYS days"; else why+="$PURGE_SERVICE says"; fi
+            why+=', and that can begin at once. Look at what is in there first.'
+            ;;
         emailsquire-schedule.timer) why+=' Without it, the mailbox sizes and DNS results in the console are not refreshed, and modules do nothing on time.' ;;
     esac
     printf '%s To turn it on: %s' "$why" "$start"

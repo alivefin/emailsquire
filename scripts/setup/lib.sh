@@ -241,7 +241,8 @@ value_in() {
     sed -n "s/^$2=//p" "$1" | tail -n 1
 }
 
-# Keys: state, version, packages, schema_created, migration, fail2ban, running, units, takes_over.
+# Keys: state, version, packages, schema_created, migration, fail2ban, running, units, takes_over,
+# old_trash.
 state_get() { value_in "$STATE_FILE" "$1"; }
 
 # save_own FILE CONTENT: replaces a file of setup's own in one step, so that a power cut leaves the old or
@@ -563,6 +564,24 @@ continued_lines() {
     done < "$1"
 }
 
+# whole_difference FILE: prints a command that shows all of what say_kept has cut. It shows secrets as well.
+whole_difference() {
+    local deploy="$RELEASE_DIR/deploy" source=''
+    case "$1" in
+        /etc/emailsquire/php.ini)
+            echo "cat /etc/php/8.4/fpm/php.ini $deploy/php/php.ini.append | diff -u $1 -"
+            return 0
+            ;;
+        /etc/emailsquire/php-fpm.conf) source=php/php-fpm.conf ;;
+        /etc/systemd/system/*.d/*) ;;
+        /etc/systemd/system/*) source="systemd/${1##*/}" ;;
+        /etc/fail2ban/*) source="fail2ban/${1#/etc/fail2ban/}" ;;
+        /etc/apache2/sites-available/emailsquire.conf) source=apache/emailsquire.conf.in ;;
+        /etc/dovecot/conf.d/99-emailsquire.conf) source=dovecot/99-emailsquire.conf.in ;;
+    esac
+    if [[ -n "$source" && -f "$deploy/$source" ]]; then echo "diff -u $1 $deploy/$source"; else echo "less $1"; fi
+}
+
 # say_kept FILE NEW: FILE is the operator's and stays. Shows the difference to NEW, which setup would have put there,
 # without any secret. A line that only their file has is shown only if it is harmless in itself and does not belong to
 # a value that began before it. Those of the release have no secret but the key for Dovecot's API.
@@ -597,7 +616,7 @@ say_kept() {
         fi
         shown+="$line"$'\n'
     done < <(head -n "$MOST_DIFFERENCES" <<< "$difference")
-    if ((rest > 0)); then shown+="($rest more lines of the difference are not shown)"$'\n'; fi
+    if ((rest > 0)); then shown+="($rest more lines of the difference are not shown. This shows all of it, with any secrets: $(whole_difference "$1"))"$'\n'; fi
     say "$1 was changed on this server and is kept. The difference to the one of this release:" "$(plain_lines <<< "${shown%$'\n'}")"
     KEPT+=("$1")
 }

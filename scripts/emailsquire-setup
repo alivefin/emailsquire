@@ -152,6 +152,7 @@ remove_work_dir
 if [[ "$INSTALL_KIND" == existing ]]; then state_set schema_created 0; fi
 # See detect_install.
 state_set takes_over "$TAKES_OVER"
+if [[ "$TAKES_OVER" == no ]]; then state_set old_trash "$OLD_TRASH"; fi
 state_set state setup-started
 save_settings
 say ''

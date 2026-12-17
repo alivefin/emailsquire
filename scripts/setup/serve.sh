@@ -72,27 +72,27 @@ step_units() {
     # Before the first one is there.
     if [[ "${UNITS_OFF[$PURGE_TIMER]:-}" == new ]]; then
         state_set units "${UNITS_MISSING[*]}${UNITS_MISSING[*]:+ }$PURGE_TIMER"
-        forget_purge_timer
     elif ((${#UNITS_MISSING[@]} > 0)); then
         state_set units "${UNITS_MISSING[*]}"
     fi
+    if keeps_purge_off; then forget_purge_timer; fi
     for file in "$RELEASE_DIR"/deploy/systemd/*; do
         install_generated "/etc/systemd/system/${file##*/}" 0644 root:root < "$file"
     done
     reload_systemd
-    if [[ "${UNITS_OFF[$PURGE_TIMER]:-}" == new ]]; then prove_purge_timer_is_off; fi
+    if keeps_purge_off; then prove_purge_timer_is_off; fi
     add_conditions
     # The app would make it at the first message, but fail2ban does not start a jail without its log.
     if ! as_app test -e "$LARAVEL_LOG"; then run "Creating $LARAVEL_LOG" as_app touch "$LARAVEL_LOG"; fi
     step_fail2ban
 }
 
-# The timer's file is gone, but systemd may still run the timer, and links may be left that turn it on when the file is
+# If the timer's file is gone, systemd may still run the timer, and links may be left that turn it on when the file is
 # back. The links have to be off the disk before the file is on it, also if the power fails in between.
 forget_purge_timer() {
     local link
     if [[ "$(show_unit ActiveState "$PURGE_TIMER")" != inactive ]]; then
-        run "Stopping $PURGE_TIMER, whose file is missing" limited systemctl stop "$PURGE_TIMER"
+        run "Stopping $PURGE_TIMER" limited systemctl stop "$PURGE_TIMER"
     fi
     for link in "${PURGE_LINKS[@]}"; do
         say "Removing the link $(plain "$link")"
@@ -110,7 +110,7 @@ prove_purge_timer_is_off() {
         rm -f "$file"
         reload_systemd
     fi
-    die "$PURGE_TIMER was missing, so setup has installed it and wanted to leave it off, but systemd calls it '$(plain "${state:-unknown}")' and '$(plain "${active:-unknown}")'. It deletes old mail of deleted mailboxes, so setup has removed its file again. Find out what turns it on, then run setup again: systemctl list-dependencies --reverse $PURGE_TIMER
+    die "Setup has installed $PURGE_TIMER and wanted to leave it off, but systemd calls it '$(plain "${state:-unknown}")' and '$(plain "${active:-unknown}")'. It deletes old mail of deleted mailboxes, so setup has removed its file again. Find out what turns it on, then run setup again: systemctl list-dependencies --reverse $PURGE_TIMER
 $(console_state)"
 }
 
