@@ -34,6 +34,12 @@ scenario_dir="${SCENARIO_DIR:-scenarios}"
 # of the CI job, or the logs are lost.
 part_limit=1200
 
+no_lets_encrypt=()
+for name in acme-v01.api.letsencrypt.org acme-v02.api.letsencrypt.org acme-staging.api.letsencrypt.org \
+    acme-staging-v02.api.letsencrypt.org; do
+    no_lets_encrypt+=(--add-host "$name:127.0.0.1" --add-host "$name:::1")
+done
+
 say() { printf '==> %s\n' "$*"; }
 error() { printf 'error: %s\n' "$*" >&2; }
 
@@ -244,9 +250,10 @@ run_scenario() {
     mkdir -p "$logs"
     current_container="$container"
     current_logs="$logs"
-    # The files are copied, not mounted, so that editing them does not disturb a run.
+    # The files are copied, not mounted, so that editing them does not disturb a run. The names of Let's Encrypt
+    # lead nowhere, also after a restart: see the certbot stand-in in lib.sh.
     { docker create --name "$container" --hostname mail.example.test --label "$label=$repo_root" \
-        --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp "$image" \
+        "${no_lets_encrypt[@]}" --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp "$image" \
         && docker cp tests/install "$container:$in_container/" \
         && docker cp "$work_dir/release/." "$container:$in_container/release/" \
         && docker start "$container"; } > "$logs/start.log" 2>&1 || {

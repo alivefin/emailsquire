@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034 # the scenarios use the variables
-# What fresh.sh and serve-failures.sh share. Source it after lib.sh, inside the container.
+# What fresh.sh, serve-failures.sh and certificates.sh share. Source it after lib.sh, inside the container.
 
 ENV_FILE=/etc/emailsquire/.env
 CONF_FILE=/etc/emailsquire/setup.conf
@@ -12,6 +12,10 @@ SITE_LINK=/etc/apache2/sites-enabled/emailsquire.conf
 TIMERS=(emailsquire-dkim.timer emailsquire-maildir.timer emailsquire-maildir-purge.timer emailsquire-schedule.timer)
 OUR_UNITS=(emailsquire-fpm.service emailsquire-queue.service "${TIMERS[@]}")
 DONE='EmailSquire is installed and answers at https://'
+# Without --cert and --key.
+CERTBOT_OPTIONS=("${SETUP_OPTIONS[@]:0:4}")
+LIVE_DIR=/etc/letsencrypt/live/$ADMIN_HOST
+CERTS=$STATE_DIR/certs
 # The certificates that the console may have.
 CA_FILE="$CERT_DIR/$ADMIN_HOST.crt"
 # An address that visitors could use. Apache may have other sites on 127.0.0.1.
@@ -28,6 +32,16 @@ in_terminal() {
     OUT="${OUT//$'\r'/}"
     printf 'in a terminal, emailsquire-setup %s: exit code %s\n' "$*" "$RC"
     indent <<< "$OUT"
+}
+
+# within_seconds SECONDS COMMAND...: it succeeds within that time.
+within_seconds() {
+    local deadline=$((SECONDS + $1))
+    shift
+    until "$@" &> /dev/null; do
+        ((SECONDS < deadline)) || fail "not within the time: $*"
+        sleep 0.2
+    done
 }
 
 # says TEXT...: each text is in the output.
@@ -86,4 +100,74 @@ changes_nothing() {
     assert_same_snapshot "$before" "$(snapshot)"
     assert_eq "$state" "$(running_state)"
     assert_eq '' "$(service_changes "$end")"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Runs of setup that are meant to fail, and certificates
+
+# run_setup ARG...: without a terminal and with only these ARGs.
+run_setup() {
+    RC=0
+    OUT="$("$RELEASE_DIR/scripts/emailsquire-setup" "$@" < /dev/null 2>&1)" || RC=$?
+    printf 'emailsquire-setup %s: exit code %s\n' "$*" "$RC"
+    indent <<< "$OUT"
+    assert_not_contains "$OUT" 'stopped unexpectedly'
+}
+# stops CODE COMMAND...: the run ends with this exit code and does not say that it has finished.
+stops() {
+    "${@:2}"
+    assert_eq "$1" "$RC"
+    assert_not_contains "$OUT" "$DONE"
+}
+completes() {
+    "$@"
+    assert_eq 0 "$RC"
+    says "$DONE"
+    [[ ! -e "$PENDING" ]] || fail 'there is a pending change'
+    assert_console_works
+}
+
+# make_cert FILE NAME [OPTION...]: FILE.crt and FILE.key, self-signed.
+make_cert() {
+    openssl req -x509 -newkey rsa:2048 -noenc -subj "/CN=$2" -addext "subjectAltName=DNS:$2" \
+        -keyout "$CERTS/$1.key" -out "$CERTS/$1.crt" "${@:3}" 2> /dev/null
+}
+in_days() { date -u -d "$1" +%Y%m%d%H%M%SZ; }
+
+# certbot_does WHAT [CERT]: what the stand-in does from now on; it hands out $CERTS/CERT, or "good". It notes how
+# it was called, and whether it has the terminal and setup's lock.
+certbot_does() {
+    printf 'what=" %s " cert=%s S=%s LIVE=%s\n' "$1" "$CERTS/${2:-good}" "$STATE_DIR" "$LIVE_DIR" > "$CERTBOT"
+    cat >> "$CERTBOT" <<'TEXT'
+echo "$*" >> $S/certbot-calls
+ls -l /proc/$$/fd > $S/certbot-files
+[[ -t 0 && -t 1 ]] && echo yes > $S/certbot-terminal || echo no > $S/certbot-terminal
+if [[ "$what" == *" asks "* ]]; then read -rp "Do you agree to the terms? " answer; echo "$answer" > $S/certbot-answer; fi
+if [[ "$what" == *" fails "* ]]; then echo "Some challenges have failed." >&2; exit 1; fi
+apache2ctl -t || exit 1
+mkdir -p $LIVE; cp $cert.crt $LIVE/fullchain.pem; cp $cert.key $LIVE/privkey.pem
+if [[ "$what" == *" stops-postfix "* ]]; then postfix stop; fi
+TEXT
+}
+certbot_calls() { if [[ -e "$STATE_DIR/certbot-calls" ]]; then wc -l < "$STATE_DIR/certbot-calls"; else echo 0; fi; }
+
+# reload_with COMMAND: what `systemctl reload apache2` does from now on, also after a restart.
+reload_with() {
+    install -d /etc/systemd/system/apache2.service.d
+    printf '[Service]\nExecReload=\nExecReload=%s\n' "$1" > /etc/systemd/system/apache2.service.d/test.conf
+    systemctl daemon-reload
+}
+reload_normally() {
+    rm -r /etc/systemd/system/apache2.service.d
+    systemctl daemon-reload
+}
+
+# library COMMANDS: runs them in a shell that has the functions of setup. Sets OUT and RC.
+library() {
+    RC=0
+    OUT="$(bash -c "set -Eeuo pipefail; shopt -s inherit_errexit; RELEASE_DIR=$RELEASE_DIR; DRY_RUN=no ASSUME_YES=yes
+        for part in lib preflight steps serve; do . $RELEASE_DIR/scripts/setup/\$part.sh; done
+        ADMIN_HOST=$ADMIN_HOST MAIL_HOST=$MAIL_HOST ADMIN_EMAIL=$ADMIN_EMAIL; trap leave EXIT
+        $1" 2>&1)" || RC=$?
+    indent <<< "$OUT"
 }

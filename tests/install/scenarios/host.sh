@@ -7,7 +7,21 @@
 # login_works ADDRESS PASSWORD: whether Dovecot accepts the password.
 login_works() { doveadm auth test "$1" "$2" &> /dev/null; }
 
+# Nothing here can reach Let's Encrypt: neither the program nor the names.
+lets_encrypt_is_away() {
+    local name out code=0
+    for name in acme-v02.api.letsencrypt.org acme-staging-v02.api.letsencrypt.org; do
+        out="$(getent ahosts "$name" | awk '{ print $1 }' | sort -u)"
+        [[ "$out" =~ ^(127\.0\.0\.1|::1|[[:space:]])+$ ]] || fail "$name leads to $out"
+    done
+    echo 'echo "stand-in: $*"; exit 7' > "$CERTBOT"
+    out="$(certbot certonly -d example.org)" || code=$?
+    assert_eq 'stand-in: certonly -d example.org 7' "$out $code"
+    rm "$CERTBOT"
+}
+
 before_restart() {
+    lets_encrypt_is_away
     for service in mariadb postfix dovecot rspamd apache2; do
         assert_eq active "$(systemctl is-active "$service")"
     done
@@ -55,6 +69,7 @@ before_restart() {
 }
 
 after_restart() {
+    lets_encrypt_is_away
     assert_same_snapshot "$(cat "$STATE_DIR/snapshot")" "$(snapshot)"
     assert_mail_works
     assert_modphp_works

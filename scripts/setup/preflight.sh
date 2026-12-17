@@ -1,9 +1,10 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # some of these variables are used only by emailsquire-setup and its steps
 # What emailsquire-setup does before anything is changed: finds out what is installed, collects the
-# settings, checks the server and shows the plan. Nothing here may write to the server. The checks put
-# what they find in PROBLEMS, so that one run shows everything that has to be fixed. A check that gets no
-# answer is a problem too: "could not be checked" must never look like "ok".
+# settings, checks the server and shows the plan. Nothing here may write to the server, apart from a private
+# copy of Apache's configuration in /run that is removed at once. The checks put what they find in PROBLEMS, so
+# that one run shows everything that has to be fixed. A check that gets no answer is a problem too: "could not
+# be checked" must never look like "ok".
 
 GUIDE_SCHEMA=mailserver
 APP_SCHEMA=emailsquire
@@ -416,12 +417,88 @@ test_config() {
     esac
 }
 
-# is_our_mistake MESSAGE: Apache complains about our site as setup has written it. Most likely its certificate is
-# gone. Setup could not go on if that counted as a problem, and neither could certbot.
+# The console's site can keep Apache from starting, and the webmail with it: most likely its certificate is gone.
+# look_at_site finds that out. SITE_REASON is what Apache says about it, or empty if that site is not the only
+# reason. SITE_BROKEN is yes if the site is also as setup has written it. Then setup repairs it, and it is no problem:
+# setup could not go on if it were one, and neither could certbot.
+SITE_LOOKED=no
+SITE_REASON=''
 SITE_BROKEN=no
-is_our_mistake() {
-    [[ "$1" == *"$SITE_LINK"* || "$1" == *"$SITE_CONF"* ]] && ! has_foreign_link || return 1
-    grep -qxF "$(file_state "$SITE_CONF")" <<< "$(generated_hashes "$SITE_CONF")"
+APACHE_DOWN=no
+look_at_site() {
+    local code=0 reason=''
+    SITE_LOOKED=yes SITE_REASON='' SITE_BROKEN=no APACHE_DOWN=no
+    command -v apache2ctl > /dev/null || return 0
+    is_running apache2 || code=$?
+    case "$code" in
+        0) ;;
+        124 | 126 | 127 | 137) return 0 ;;
+        *) APACHE_DOWN=yes ;;
+    esac
+    if [[ ! -L "$SITE_LINK" ]] || has_foreign_link; then return 0; fi
+    code=0
+    reason="$(test_config apache2 2>&1 > /dev/null)" || code=$?
+    case "$code" in
+        0)
+            [[ "$APACHE_DOWN" == yes ]] || return 0
+            reason="$(site_ended_apache)" || return 0
+            ;;
+        124 | 126 | 127 | 137) return 0 ;;
+    esac
+    works_without_site || return 0
+    SITE_REASON="${reason:-apache2ctl -t failed.}"
+    if grep -qxF "$(file_state "$SITE_CONF")" <<< "$(generated_hashes "$SITE_CONF")"; then SITE_BROKEN=yes; fi
+}
+# Whether Apache accepts its configuration without the console's site.
+works_without_site() {
+    local code=0
+    make_work_dir
+    { copy_apache && rm -f "$WORK_DIR/apache2/sites-enabled/${SITE_LINK##*/}" && test_apache_copy > /dev/null; } || code=1
+    remove_work_dir
+    return "$code"
+}
+# Prints why Apache is down, if its last start or reload failed because of the console's site and `apache2ctl -t` finds
+# nothing wrong now. The file that was missing then may be back. Or it is about the certificate or the key: -t does not
+# look into those, and Apache writes the reason to the site's own log and "Configuration Failed" to its main one.
+site_ended_apache() {
+    local log=/var/log/apache2 reason ended said
+    # Only what came after the last thing that systemd did with it.
+    reason="$(limited journalctl -q -o cat -n 50 -u apache2 2> /dev/null \
+        | awk '/^(Starting|Started|Reloading|Reloaded|Stopping|Stopped) / { text = ""; next } { text = text $0 "\n" } END { printf "%s", text }')" || reason=''
+    if [[ "$reason" == *"$SITE_LINK"* ]]; then
+        grep -F -A 1 -e "$SITE_LINK" <<< "$reason"
+        return 0
+    fi
+    [[ "$(tail -n 1 "$log/error.log" 2> /dev/null)" == *'Configuration Failed'* ]] || return 1
+    reason="$(tail -n 2 "$log/emailsquire-error.log" 2> /dev/null)" || return 1
+    [[ "$reason" == *':emerg]'* ]] || return 1
+    ended="$(stat -c %Y "$log/error.log")" && said="$(stat -c %Y "$log/emailsquire-error.log")" || return 1
+    ((ended - said <= 2 && said - ended <= 2)) || return 1
+    sed -E 's/^(\[[^]]*\] )+//' <<< "$reason"
+}
+
+# Before every refusal: how to get the webmail back, if the console's site is the reason that it is down.
+PORT_TAKEN=''
+RESCUED=no
+rescue_advice() {
+    # Without the lock another run may be at work.
+    if [[ "$LOCKED" == no || "$RESCUED" == yes ]]; then return 0; fi
+    RESCUED=yes
+    if [[ "$SITE_LOOKED" == no ]]; then look_at_site; fi
+    [[ -n "$SITE_REASON" ]] || return 0
+    if [[ "$APACHE_DOWN" == yes ]]; then
+        complain '' "Apache does not run, and neither does the webmail in it, because of the console's site $SITE_LINK:
+$(excerpt "$SITE_REASON")
+To get the webmail back now, without the console,${PORT_TAKEN:+ first stop $PORT_TAKEN. Then} run these two commands:
+    a2dissite ${SITE_CONF##*/}
+    systemctl start apache2
+Setup enables that site again when it can be used." ''
+    else
+        complain '' "Apache still runs, but it would not start again, for example when the server restarts, and neither would the webmail in it. The reason is the console's site $SITE_LINK:
+$(excerpt "$SITE_REASON")
+If you cannot go on with setup soon, disable that site:
+    a2dissite ${SITE_CONF##*/}" ''
+    fi
 }
 
 # works NAME UNIT PROGRAM: the service is installed, runs, and accepts its configuration.
@@ -432,6 +509,18 @@ works() {
         problem "$name is not installed ($3 is missing). emailsquire-setup needs the mail server that the ISPmail guide's installer sets up."
         return 1
     fi
+    if [[ "$unit" == apache2 ]]; then
+        look_at_site
+        if [[ -n "$SITE_REASON" ]]; then
+            # With a configuration that is not valid, other checks get no answer from apache2ctl.
+            if ! test_config apache2 &> /dev/null; then BROKEN[apache2]=yes; fi
+            # The plan speaks of it.
+            if [[ "$SITE_BROKEN" == yes ]]; then return 1; fi
+            problem "Apache $(if [[ "$APACHE_DOWN" == yes ]]; then echo 'does not start'; else echo 'would not start again'; fi) because of $SITE_LINK. That file was changed on this server, so setup does not repair it. Correct it, or what it names:
+$(excerpt "$SITE_REASON")"
+            return 1
+        fi
+    fi
     is_running "$unit" || code=$?
     case "$code" in
         0) ;;
@@ -441,7 +530,12 @@ works() {
             ;;
         *)
             good=no
-            problem "$name is not running. Look at systemctl status $unit, then start it: systemctl start $unit"
+            problem "$name is not running. Look at systemctl status $unit, then start it: systemctl start $unit$(
+                # Its log may have been rotated since.
+                if [[ "$unit" == apache2 && -L "$SITE_LINK" ]]; then
+                    printf '\n%s' "If it does not start, run setup again: it then looks whether the console's site is the reason."
+                fi
+            )"
             ;;
     esac
     code=0
@@ -455,12 +549,6 @@ works() {
             ;;
         *)
             BROKEN[$unit]=yes
-            if [[ "$unit" == apache2 ]] && is_our_mistake "$out"; then
-                SITE_BROKEN=yes
-                note "Apache would not start again now, because of an error in EmailSquire's own site. Setup disables that site first, and puts a new one in its place at the end:
-$(excerpt "$out")"
-                return 0
-            fi
             good=no
             problem "$name's configuration has an error. Nothing may be added to it until this is fixed:
 $(excerpt "$out")"
@@ -545,10 +633,11 @@ list_listeners() {
 # The name of the program in a line of LISTENERS.
 listener_name() { sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<< "$1"; }
 
-# Apache ends if it has to listen on a port that another program has, which `apache2ctl -t` does not see.
+# Apache ends if it has to listen on a port that another program has, which `apache2ctl -t` does not see. An Apache
+# that does not run cannot have the ports itself, but setup may be about to start it.
 check_web_ports() {
     local port lines
-    if [[ -v "BROKEN[apache2]" ]] || ! is_running apache2; then return 0; fi # reported above
+    if [[ "$SITE_BROKEN" == no ]] && { [[ -v "BROKEN[apache2]" ]] || ! is_running apache2; }; then return 0; fi # reported above
     if ! list_listeners; then
         unchecked 'Whether Apache can use the ports 80 and 443' 'ss -ltnp'
         return
@@ -557,7 +646,10 @@ check_web_ports() {
         lines="$(awk -v port="$port" 'NR > 1 && $4 ~ (":" port "$")' <<< "$LISTENERS")"
         if [[ "$lines" == *'(("apache2"'* ]]; then continue; fi
         if [[ -n "$lines" ]]; then
+            PORT_TAKEN="$(plain "$(listener_name "$(head -n 1 <<< "$lines")")"), which listens on port $port"
             problem "Apache needs port $port for the console, but $(plain "$(listener_name "$(head -n 1 <<< "$lines")")") already listens on $(plain "$(awk 'NR == 1 { print $4 }' <<< "$lines")"). Stop that program or give it another port."
+        elif [[ "$APACHE_DOWN" == yes ]]; then
+            continue
         # Without its module for HTTPS, Debian's ports.conf does not ask for 443. Setup enables the module.
         elif [[ "$port" == 80 || -e "$APACHE_DIR/mods-enabled/ssl.load" ]]; then
             problem "Apache does not listen on port $port, which the console needs. Look at the Listen lines in $APACHE_DIR/ports.conf."
@@ -743,7 +835,41 @@ $(printf '    %s\n' "${bound[@]}" | sort -u)
 The console's site is for all addresses (*:80 and *:443), and Apache would never show it to visitors of that address. Change the address in that site's <VirtualHost> line to *, such as <VirtualHost *:443>, or install EmailSquire by hand."
     fi
     if ((${#PROBLEMS[@]} == before)); then passed "no other Apache site uses $ADMIN_HOST"; fi
+    check_default_site
 }
+
+# Who opens the server by its IP address, or by a name that no site has, gets the first site that Apache reads. Ours
+# would be that one if the names of the others come later in the alphabet. DEFAULT_LOST are those that lose the role.
+DEFAULT_LOST=()
+check_default_site() {
+    local port file name target commands=''
+    if [[ -e "$SITE_LINK" || -L "$SITE_LINK" ]]; then return 0; fi
+    for port in 80 443; do
+        file="$(awk -F '\t' -v address="*:$port" \
+            '$1 == address && $2 == "name" && $3 != "emailsquire-setup.invalid" { print $4; exit }' <<< "$SITES")"
+        # Apache reads the files in the order of their bytes, and so does Bash compare them here. What is not in this
+        # directory comes before it.
+        [[ "$file" == "${SITE_LINK%/*}"/* && "$file" > "$SITE_LINK" ]] || continue
+        name="${file##*/}"
+        DEFAULT_LOST+=("$(plain "$name") (port $port)")
+        [[ "$commands" != *" $(printf '%q' "$name") "* ]] || continue
+        target="$(readlink "$file" || true)"
+        if [[ "$target" == "../sites-available/$name" || "$target" == "$APACHE_DIR/sites-available/$name" ]]; then
+            commands+="$(printf '    cd /etc/apache2 && a2dissite -q %q && mv -n sites-available/%q sites-available/000-%q && a2ensite -q 000-%q' \
+                "$name" "$name" "$name" "$name")"$'\n'
+        else
+            commands+="$(printf '    cd /etc/apache2 && mv -n sites-enabled/%q sites-enabled/000-%q' "$name" "$name")"$'\n'
+        fi
+    done
+    if ((${#DEFAULT_LOST[@]} == 0)); then return 0; fi
+    note "Visitors who open this server by its IP address, or by a name that no site has, get the first site that Apache reads. That is now: $(joined "${DEFAULT_LOST[@]}").
+The console's site would come before it, because Apache goes by the names of the files, and ${SITE_CONF##*/} is earlier in the alphabet. So these visitors would see EmailSquire's console. Who uses a name that the other site has still gets that site.
+If you want to keep that as it is, give the other site a name that comes first. That works before and after the installation:
+$(plain_lines <<< "${commands%$'\n'}")
+    systemctl reload apache2"
+}
+# joined TEXT...: one line with commas.
+joined() { local text; printf -v text ', %s' "$@"; printf '%s' "${text#, }"; }
 
 # A server behind NAT does not have its public address, so this never stops setup.
 check_dns() {
@@ -826,13 +952,8 @@ check_certificate() {
     reason="$(wrong_certificate "$CERT_FILE" "$KEY_FILE")"
     if [[ -n "$reason" ]]; then
         if site_is_kept; then return 0; fi
-        reason="The console cannot use its certificate. $reason
+        problem "The console cannot use its certificate. $reason
 Pass others with --cert=FILE --key=FILE. To get one with certbot from now on, pass both options empty: --cert= --key="
-        if [[ "$SITE_BROKEN" == yes ]]; then
-            reason+="
-Do that soon: Apache would not start again now, and the webmail in it neither. If it has to wait, disable the console's site: a2dissite ${SITE_CONF##*/}"
-        fi
-        problem "$reason"
     else
         passed "certificate for $ADMIN_HOST"
     fi
@@ -1196,6 +1317,7 @@ preflight() {
     check_database
     if ((${#PROBLEMS[@]} == 0)); then return 0; fi
 
+    rescue_advice
     if ((${#PROBLEMS[@]} == 1)); then text='1 problem has'; else text="${#PROBLEMS[@]} problems have"; fi
     complain '' "$text to be fixed before setup can continue:"
     for i in "${!PROBLEMS[@]}"; do
@@ -1249,6 +1371,14 @@ show_plan() {
         say "  Certificate:        from Let's Encrypt with certbot, unless /etc/letsencrypt/live has a valid one for $ADMIN_HOST"
     fi
 
+    if [[ "$SITE_BROKEN" == yes && "$APACHE_DOWN" == yes ]]; then
+        say '' "First of all, get Apache running again, and the webmail in it. Apache is down because of EmailSquire's own site:" \
+            "$(excerpt "$SITE_REASON")" \
+            '  Setup disables that site and starts Apache. At the end it enables the site again, with a certificate that can be used.'
+    elif [[ "$SITE_BROKEN" == yes ]]; then
+        say '' "First of all, disable EmailSquire's own site. Apache still runs, but it would not start again with it:" \
+            "$(excerpt "$SITE_REASON")" '  At the end setup enables the site again, with a certificate that can be used.'
+    fi
     if ((${#MISSING_PACKAGES[@]} > 0)); then say '' "Install these packages: ${MISSING_PACKAGES[*]}"; fi
     say '' "Create, unless they exist: the system user emailsquire, the database $APP_SCHEMA and the MariaDB accounts ${DB_ACCOUNTS[0]}, ${DB_ACCOUNTS[1]} and ${DB_ACCOUNTS[2]}."
     if ((${#REVOKE_UPDATE_FROM[@]} > 0)); then

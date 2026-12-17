@@ -46,7 +46,8 @@
 #
 # The server: domains example.org and example.net, mailboxes john@example.org (still with the guide's
 # published password, summersun) and mary@example.org (marys-own-password), a DKIM key for each domain,
-# a webmail stand-in under mod_php at https://mail.example.test, and no EmailSquire.
+# a webmail stand-in under mod_php at https://mail.example.test, and no EmailSquire. certbot is always a
+# stand-in, and no name of Let's Encrypt leads anywhere: see $CERTBOT.
 
 set -Eeuo pipefail
 shopt -s inherit_errexit
@@ -116,8 +117,12 @@ missing_services() {
     is_active rspamd && port_answers 11332 || echo rspamd
     is_active dovecot && port_answers 143 && [[ -S /var/spool/postfix/private/dovecot-lmtp ]] || echo dovecot
     is_active postfix && port_answers 25 || echo postfix
-    is_active apache2 && port_answers 443 || echo apache2
+    [[ -e "$APACHE_IS_DOWN" ]] || { is_active apache2 && port_answers 443; } || echo apache2
 }
+
+# A part that leaves Apache unable to start makes this file, so that the next one does not wait for it. That
+# part removes it.
+APACHE_IS_DOWN=$STATE_DIR/apache-is-down
 
 # Waits until MariaDB, rspamd, Dovecot, Postfix and Apache answer. Sourcing this file does it already.
 wait_for_services() {
@@ -135,6 +140,25 @@ wait_for_services() {
 # Deletes john@example.org, whose published password setup refuses.
 delete_john() {
     mariadb mailserver -e "DELETE FROM virtual_users WHERE email = 'john@example.org'"
+}
+
+# No test may ask Let's Encrypt for anything, also not if setup has a mistake. So certbot is replaced for good,
+# as dpkg-divert does it: neither unstub nor a restart nor an installation of the package brings the real one
+# back. The stand-in runs the script $CERTBOT. Without that file nobody has expected a call, and the scenario fails.
+CERTBOT=$STATE_DIR/certbot
+replace_certbot() {
+    if [[ -e /usr/bin/certbot.real ]]; then return 0; fi
+    dpkg-divert --quiet --local --rename --divert /usr/bin/certbot.real --add /usr/bin/certbot
+    chmod 0000 /usr/bin/certbot.real
+    cat > /usr/bin/certbot <<TEXT
+#!/bin/bash
+# Its timer may run at any time.
+if [[ " \$* " == *' renew '* ]]; then exit 0; fi
+if [[ -e $CERTBOT ]]; then exec bash $CERTBOT "\$@"; fi
+echo "FAIL certbot was called, and the scenario has not said what it does: \$*" | tee -a $STATE_DIR/failed >&2
+exit 1
+TEXT
+    chmod 0755 /usr/bin/certbot
 }
 
 # stub PROGRAM [LINE...]: PROGRAM, a full path, is replaced by a script of these lines until unstub.
@@ -398,4 +422,5 @@ on_host() {
     exit 0
 }
 
+replace_certbot
 wait_for_services
