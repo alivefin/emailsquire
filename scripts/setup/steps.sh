@@ -224,6 +224,8 @@ cache_dir() {
     target="$(readlink "$RELEASE_DIR/bootstrap/cache")" || target=''
     if [[ ! "$target" =~ ^/var/lib/emailsquire/cache/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
         target="/var/lib/emailsquire/cache/$(< "$RELEASE_DIR/VERSION")"
+        # The release in use can have the same version, if it was extracted a second time.
+        if [[ "$(readlink "$CURRENT_LINK/bootstrap/cache")" == "$target" ]]; then target+="-${RELEASE_DIR##*/}"; fi
     fi
     printf '%s' "$target"
 }
@@ -249,6 +251,13 @@ put_aside() {
 }
 
 step_links() {
+    link_release
+    switch_release
+}
+# From here on it is the installed one.
+switch_release() { set_link "$RELEASE_DIR" "$CURRENT_LINK"; }
+# Nothing in the release that is in use changes.
+link_release() {
     local skeleton="$RELEASE_DIR/storage.dist"
     say "Linking $RELEASE_DIR to its storage, caches and settings"
     put_aside "$RELEASE_DIR/storage"
@@ -264,7 +273,6 @@ step_links() {
     set_link /var/lib/emailsquire/storage "$RELEASE_DIR/storage"
     set_link "$(cache_dir)" "$RELEASE_DIR/bootstrap/cache"
     set_link "$ENV_FILE" "$RELEASE_DIR/.env"
-    set_link "$RELEASE_DIR" /opt/emailsquire/current
 }
 
 # ---------------------------------------------------------------------------------------------------

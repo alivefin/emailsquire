@@ -42,7 +42,11 @@ RELEASE_DIR="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
 . "$RELEASE_DIR/scripts/setup/steps.sh"
 # shellcheck source=scripts/setup/serve.sh
 . "$RELEASE_DIR/scripts/setup/serve.sh"
+# shellcheck source=scripts/setup/upgrade.sh
+. "$RELEASE_DIR/scripts/setup/upgrade.sh"
 
+# For leave: a signal can come while the output of a step goes to the log.
+exec 7>&1 8>&2
 trap leave EXIT
 # A command that fails where no failure was expected. A subshell only ends; the shell around it reports.
 trap 'unexpected_failure "$?" "${BASH_SOURCE[0]##*/}:$LINENO"' ERR
@@ -54,6 +58,7 @@ Installs EmailSquire on this mail server. Run it as root.
   emailsquire-setup              ask, check the server, show the plan, ask for confirmation, install
   emailsquire-setup --dry-run    check the server and show the plan, change nothing
   emailsquire-setup --yes ...    ask nothing; the first three options below are then needed
+  emailsquire-setup --upgrade    upgrade an installed EmailSquire to this release; asks nothing either
 
 Options:
   --admin-host=NAME       host name of the console, such as admin.example.org
@@ -63,11 +68,14 @@ Options:
   --cert=FILE --key=FILE  use this certificate and key instead of getting one with certbot
   --cert= --key=          get one with certbot after all, if an earlier run was given files
   --doveadm-port=PORT     local port for Dovecot's API (default 8080)
-  --upgrade               upgrade an installed EmailSquire to this release
   --help                  show this text
 
 The answers are remembered in /etc/emailsquire/setup.conf for the next run. Once /etc/emailsquire/.env
 exists, its values are used instead.
+
+--upgrade is run from the new release. With --dry-run it shows the plan and changes nothing. It stops EmailSquire but
+not the mail server, and makes a copy of EmailSquire's database first. After an upgrade that did not finish, the same
+command continues it, and --upgrade of the old release goes back.
 
 Exit codes: 0 done, 1 a step failed, 2 wrong usage, 3 refused or not confirmed, nothing was changed.
 A change to Dovecot, rspamd or Apache that an earlier run was stopped in is undone first, also if 3 follows.
@@ -78,7 +86,6 @@ TEXT
 declare -A GIVEN=()
 DRY_RUN=no
 ASSUME_YES=no
-UPGRADE=no
 for argument in "$@"; do
     value="${argument#*=}"
     case "$argument" in
@@ -105,14 +112,10 @@ for argument in "$@"; do
     esac
 done
 
-if [[ "$UPGRADE" == yes ]]; then
-    die "Upgrading with --upgrade is not available yet. Follow section 16 of the install guide: $INSTALL_GUIDE
-Nothing was changed."
-fi
 if [[ -v "GIVEN[cert]" && ! -v "GIVEN[key]" ]] || [[ ! -v "GIVEN[cert]" && -v "GIVEN[key]" ]]; then
     usage_error '--cert and --key belong together: pass the certificate and its private key'
 fi
-if [[ "$ASSUME_YES" == no && "$DRY_RUN" == no && ! -t 0 ]]; then
+if [[ "$ASSUME_YES" == no && "$DRY_RUN" == no && "$UPGRADE" == no && ! -t 0 ]]; then
     usage_error 'there is no terminal to ask for confirmation on; pass --yes and the options, or --dry-run'
 fi
 if [[ "$(id -u)" != 0 ]]; then
@@ -122,6 +125,20 @@ fi
 take_lock
 recover_pending
 require_debian
+if [[ "$UPGRADE" == yes ]]; then
+    detect_upgrade
+    read_settings
+    preflight
+    UPGRADE_PHASE=checking
+    check_upgrade
+    show_upgrade_plan
+    if [[ "$DRY_RUN" == yes ]]; then
+        say '' 'This was a dry run: nothing was changed.'
+    else
+        upgrade
+    fi
+    exit 0
+fi
 detect_install
 read_settings
 preflight

@@ -3,11 +3,11 @@
 # Source it after lib.sh and serve-lib.sh, inside the container.
 #
 # The commands, the settings for PHP, Apache and Dovecot and the units are those of v0.2.0 itself: run.sh takes
-# them from its tag. So none of the units has the condition for maintenance. Only the code is of another release,
-# the one that is tested.
+# them from its tag. So none of the units has the condition for maintenance. The code is of the release that is
+# tested, unless the scenario asks for another archive, such as that of old_archive.
 # shellcheck disable=SC2016,SC2034,SC2329 # the guide's commands use the variables and functions, and it has backticks
 
-# run.sh puts v0.2.0's docs/install.md and deploy/ here.
+# run.sh puts the sources of v0.2.0 here.
 GUIDE_DIR=$TEST_DIR/v0.2.0
 # The output of the guide's last command, with the administrator's secret link.
 ADMIN_LINK=$STATE_DIR/admin-link
@@ -38,6 +38,19 @@ guide_step() {
         -e '/emailsquire:doctor/s/$/ || true/'
 }
 
+# old_archive: makes an archive of v0.2.0 as its build script did, and prints its name. It has neither VERSION nor
+# emailsquire-setup. Only vendor/ and the built pages are those of the release that is tested.
+old_archive() {
+    local dir=$STATE_DIR/v0.2.0 archive=$STATE_DIR/emailsquire-v0.2.0.tar.gz
+    mkdir "$dir"
+    cp -a "$GUIDE_DIR/." "$dir/"
+    (cd "$dir" && rm -rf packages tests docs docker .github compose.yml phpunit.xml phpstan.neon psalm.xml pint.json AGENTS.md CLAUDE.md)
+    tar -xzf "$RELEASE_ARCHIVE" -C "$dir" ./vendor ./public/build ./bootstrap/cache
+    tar -czf "$archive" -C "$dir" .
+    rm -r "$dir"
+    printf '%s\n' "$archive"
+}
+
 # hand_install [ARCHIVE [ID]]: steps 1 to 13, with the code in ARCHIVE (the release that is tested) in
 # /opt/emailsquire/releases/ID. The guide lets people choose that name, so it is not the version. Sets RELEASE_DIR.
 # certbot is a stand-in that hands out the certificate of the image.
@@ -61,7 +74,7 @@ hand_install() {
         eval "$(guide_step 'Create the service user')"
         eval "$(guide_step 'Unpack the release')"
         # v0.2.0 had no such script, so its guide takes this away.
-        chmod 0755 "$RELEASE_DIR/scripts/emailsquire-setup"
+        if [[ -e "$RELEASE_DIR/scripts/emailsquire-setup" ]]; then chmod 0755 "$RELEASE_DIR/scripts/emailsquire-setup"; fi
         eval "$(guide_step 'Write `.env`')"
         eval "$(guide_step 'Create the app tables')"
         eval "$(guide_step 'Serve the console')"
@@ -81,4 +94,19 @@ hand_install() {
     ) < /dev/null
     rm "$CERTBOT" /tmp/emailsquire-release.tar.gz
     wait_for_services
+}
+
+# The password that set_admin_password gives the administrator, and what sign_in signs in with.
+ADMIN_PASSWORD='A long one for mary, 4711'
+# set_admin_password: opens the link of hand_install, as a person does in a browser.
+set_admin_password() {
+    # The app asks haveibeenpwned.com about a new password. The tests must not.
+    echo '127.0.0.1 api.pwnedpasswords.com' >> /etc/hosts
+    OUT="$(< "$ADMIN_LINK")"
+    [[ "$(links)" =~ /setup/([A-Za-z0-9]+)\? ]] || fail 'there is no link for the administrator'
+    assert_eq 200 "$(post /api/v1/auth/setup "{\"token\": \"${BASH_REMATCH[1]}\", \"email\": \"$ADMIN_EMAIL\", \"password\": \"$ADMIN_PASSWORD\", \"password_confirmation\": \"$ADMIN_PASSWORD\"}")"
+}
+signs_in() {
+    rm -f "$STATE_DIR/cookies"
+    assert_eq 200 "$(post /api/v1/auth/login "{\"email\": \"$ADMIN_EMAIL\", \"password\": \"$ADMIN_PASSWORD\"}")"
 }

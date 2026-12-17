@@ -178,11 +178,12 @@ unstub() {
 # ---------------------------------------------------------------------------------------------------
 # EmailSquire
 
-# extract_release [VERSION]: extracts the archive under /opt/emailsquire/releases/ and prints the
-# directory. With VERSION, the same release pretends to be that version. A release that is already there
-# is left as it is, so a later part of a scenario can ask for its directory again.
+# extract_release [VERSION [PROBE...]]: extracts the archive under /opt/emailsquire/releases/ and prints the
+# directory. With VERSION, the same release pretends to be that version. Each PROBE gives it one more migration,
+# a copy of fixtures/2099_01_01_000000_upgrade_probe.php under that name, such as 2099_01_01_000000_upgrade_probe.
+# A release that is already there is left as it is, so a later part of a scenario can ask for its directory again.
 extract_release() {
-    local version dir
+    local version dir probe
     version="${1:-$(tar -xzOf "$RELEASE_ARCHIVE" ./VERSION)}"
     dir="/opt/emailsquire/releases/$version"
     if [[ ! -d "$dir" ]]; then
@@ -190,6 +191,9 @@ extract_release() {
         install -d -o root -g root -m 0755 /opt/emailsquire /opt/emailsquire/releases "$dir"
         tar -xzf "$RELEASE_ARCHIVE" --no-same-owner -C "$dir"
         printf '%s\n' "$version" > "$dir/VERSION"
+        for probe in "${@:2}"; do
+            install -m 0644 "$TEST_DIR/install/fixtures/2099_01_01_000000_upgrade_probe.php" "$dir/database/migrations/$probe.php"
+        done
     fi
     printf '%s\n' "$dir"
 }
