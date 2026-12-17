@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the app itself: packages, user, directories, links, .env, database and caches. The first run is
 # killed in the middle of the migration, so that the later ones have something to repair. What setup does
-# after these steps is tested in other scenarios, so the exit code of a whole run is not checked here.
+# after these steps is tested in other scenarios; here a run only has to get through them.
 # shellcheck source=tests/install/lib.sh
 . "$(dirname "$0")/../lib.sh"
 
@@ -26,11 +26,11 @@ run_setup() {
     assert_not_contains "$OUT" 'stopped unexpectedly'
 }
 
-# went_through OUTPUT: the run did every step of this scenario and no step failed after them. The error that
-# is left out says that setup cannot do the rest yet.
+# went_through OUTPUT: the run did every step of this scenario and no step failed, also not after them.
 went_through() {
     assert_contains "$1" 'Building the view cache'
-    assert_eq '' "$(grep '^error:' <<< "$1" | grep -v 'cannot finish the installation yet' || true)"
+    assert_contains "$1" 'EmailSquire is installed and answers at https://'
+    assert_eq '' "$(grep '^error:' <<< "$1" || true)"
 }
 
 env_value() { sed -n "s/^$1=//p" "$ENV_FILE"; }
@@ -267,7 +267,12 @@ app_leaves_a_process() {
 
 # `bash -x` prints every command with its arguments.
 second_run() {
-    local before
+    local before deadline=$((SECONDS + 30))
+    # The last step has killed the app's services too. systemd starts the worker again after 5 seconds.
+    until is_active emailsquire-queue && is_active emailsquire-fpm; do
+        ((SECONDS < deadline)) || fail "the app's services do not run again"
+        sleep 0.5
+    done
     before="$(snapshot)"
     OUT="$(bash -x "$RELEASE_DIR/scripts/emailsquire-setup" "${SETUP_OPTIONS[@]}" < /dev/null 2>&1)" || true
     indent <<< "$OUT"

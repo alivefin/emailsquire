@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034 # the scenarios use the variables
+# What fresh.sh and serve-failures.sh share. Source it after lib.sh, inside the container.
+
+ENV_FILE=/etc/emailsquire/.env
+CONF_FILE=/etc/emailsquire/setup.conf
+STATE_FILE=/var/lib/emailsquire/state
+LOG_FILE=/var/log/emailsquire-setup.log
+PENDING=/var/lib/emailsquire/pending
+SITE_CONF=/etc/apache2/sites-available/emailsquire.conf
+SITE_LINK=/etc/apache2/sites-enabled/emailsquire.conf
+TIMERS=(emailsquire-dkim.timer emailsquire-maildir.timer emailsquire-maildir-purge.timer emailsquire-schedule.timer)
+OUR_UNITS=(emailsquire-fpm.service emailsquire-queue.service "${TIMERS[@]}")
+DONE='EmailSquire is installed and answers at https://'
+# The certificates that the console may have.
+CA_FILE="$CERT_DIR/$ADMIN_HOST.crt"
+# An address that visitors could use. Apache may have other sites on 127.0.0.1.
+OWN_ADDRESS="$(hostname -I | awk '{ print $1 }')"
+
+# in_terminal ANSWERS ARG...: emailsquire-setup with only these ARGs in a terminal, where ANSWERS are typed. Sets
+# OUT and RC, as setup does.
+in_terminal() {
+    local answers="$1" command
+    shift
+    printf -v command '%q ' "$RELEASE_DIR/scripts/emailsquire-setup" "$@"
+    RC=0
+    OUT="$(printf '%b' "$answers" | timeout 600 script -qec "$command" /dev/null 2>&1)" || RC=$?
+    OUT="${OUT//$'\r'/}"
+    printf 'in a terminal, emailsquire-setup %s: exit code %s\n' "$*" "$RC"
+    indent <<< "$OUT"
+}
+
+# says TEXT...: each text is in the output.
+says() {
+    local text
+    for text in "$@"; do assert_contains "$OUT" "$text"; done
+}
+
+# console PATH [CURL-OPTION...]: asks the console as a visitor would, and checks its certificate.
+console() {
+    curl -q -sS --max-time 30 --noproxy '*' --cacert "$CA_FILE" --resolve "$ADMIN_HOST:443:$OWN_ADDRESS" \
+        "${@:2}" "https://$ADMIN_HOST$1"
+}
+status_of() { console "$1" -o /dev/null -w '%{http_code}'; }
+
+assert_console_works() {
+    assert_contains "$(console /api/v1/me -w ' %{http_code} %{content_type}')" '"code":"unauthenticated"'
+    assert_eq '401 application/problem+json' "$(console /api/v1/me -o /dev/null -w '%{http_code} %{content_type}')"
+}
+# Nobody gets the console, under its own name either.
+assert_not_served() {
+    local answer
+    answer="$(curl -q -sk --max-time 30 --noproxy '*' --resolve "$ADMIN_HOST:443:$OWN_ADDRESS" "https://$ADMIN_HOST/api/v1/me" 2>&1)" || true
+    assert_not_contains "$answer" unauthenticated
+    [[ ! -e "$SITE_LINK" && ! -L "$SITE_LINK" ]] || fail "$SITE_LINK is there"
+}
+
+# The links of the setup command in OUT, one on each line.
+links() { grep -oE 'https://[^ ]+/setup/[^ ]+' <<< "$OUT" || true; }
+
+enabled_modules() { (cd /etc/apache2/mods-enabled && ls); }
+
+# What must not change if nothing is restarted or reloaded: the main processes with their start times, Apache's
+# pid file, which it writes at every reload, and the workers of rspamd.
+running_state() {
+    systemctl show --property=Id,MainPID,ActiveEnterTimestampMonotonic,UnitFileState mariadb postfix dovecot rspamd apache2 \
+        fail2ban php8.4-fpm "${OUR_UNITS[@]}"
+    stat -c 'apache %i %.Y' /run/apache2/apache2.pid
+    pgrep -f '^rspamd: (normal|controller|rspamd_proxy) process'
+}
+# And what systemd has done to services since the cursor. Those that a timer starts come and go.
+journal_end() { journalctl -q -n 0 --show-cursor | sed -n 's/^-- cursor: //p'; }
+service_changes() {
+    journalctl --sync
+    journalctl -q -o cat --after-cursor="$1" | grep -E '^(Reloading|Reloaded|Starting|Started|Stopping|Stopped|Restart)' \
+        | grep -vE 'emailsquire-(dkim|maildir|maildir-purge|schedule)\.service|(logrotate|certbot|apt|phpsessionclean|man-db|dpkg|e2scrub|fstrim|systemd)' || true
+}
+
+# changes_nothing COMMAND...: no file, unit or database, and no service was restarted or reloaded.
+changes_nothing() {
+    local before state end
+    before="$(snapshot)"
+    state="$(running_state)"
+    end="$(journal_end)"
+    "$@"
+    assert_same_snapshot "$before" "$(snapshot)"
+    assert_eq "$state" "$(running_state)"
+    assert_eq '' "$(service_changes "$end")"
+}

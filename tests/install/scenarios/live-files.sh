@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The changes to Dovecot and rspamd: each is checked first, proven afterwards, and undone if it fails or if
 # setup is stopped in the middle. Mail has to work after every case. What setup does later is tested in other
-# scenarios, so a run that gets through both changes still ends with exit code 1 here.
+# scenarios; here a run that gets through both changes only has to get to its end.
 # shellcheck source=tests/install/lib.sh
 . "$(dirname "$0")/../lib.sh"
 
@@ -16,7 +16,7 @@ LOG_CONF=/etc/dovecot/conf.d/98-log.conf
 WORK_DIR=/run/emailsquire-setup
 LOG_FILE=/var/log/emailsquire-setup.log
 PRINTED=$STATE_DIR/printed
-DONE='cannot finish the installation yet'
+DONE='EmailSquire is installed and answers at https://'
 
 # ---------------------------------------------------------------------------------------------------
 # Helpers
@@ -34,6 +34,7 @@ says() {
 }
 completes() {
     run_setup
+    assert_eq 0 "$RC"
     says "$DONE"
     [[ ! -e "$PENDING" ]] || fail 'there still is a pending change'
 }

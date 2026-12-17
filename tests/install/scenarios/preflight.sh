@@ -206,7 +206,7 @@ confirmed() {
     # The answers are kept, and an option wins over them.
     unchanged 0 raw_setup --dry-run
     says "https://$ADMIN_HOST" "$ADMIN_EMAIL"
-    unchanged 0 raw_setup --dry-run --admin-host=other.example.test
+    unchanged 0 raw_setup --dry-run --admin-host=other.example.test --cert= --key=
     says https://other.example.test
 }
 

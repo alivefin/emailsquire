@@ -11,6 +11,14 @@ DB_ACCOUNTS=(emailsquire_app vmail _rspamd)
 DOVECOT_CONF=/etc/dovecot/conf.d/99-emailsquire.conf
 SITE_CONF=/etc/apache2/sites-available/emailsquire.conf
 SITE_LINK=/etc/apache2/sites-enabled/emailsquire.conf
+PHP_INI=/etc/emailsquire/php.ini
+FPM_CONF=/etc/emailsquire/php-fpm.conf
+LARAVEL_LOG=/var/lib/emailsquire/storage/logs/laravel.log
+# While this file is there, none of EmailSquire's units starts.
+MAINTENANCE=/var/lib/emailsquire/maintenance
+# The units that setup enables and starts. The timers start the other ones.
+TIMERS=(emailsquire-dkim.timer emailsquire-maildir.timer emailsquire-maildir-purge.timer emailsquire-schedule.timer)
+SERVICES=(emailsquire-fpm.service emailsquire-queue.service "${TIMERS[@]}")
 PACKAGES=(
     php8.4-fpm php8.4-cli php8.4-mysql php8.4-intl php8.4-mbstring php8.4-xml php8.4-curl
     apache2 certbot python3-certbot-apache fail2ban ca-certificates
@@ -215,12 +223,14 @@ read_settings() {
     else
         settings_from_answers
     fi
-    if [[ -v "GIVEN[cert]" ]]; then
-        CERT_FILE="${GIVEN[cert]}" KEY_FILE="${GIVEN[key]}"
-    else
+    if [[ ! -v "GIVEN[cert]" ]]; then
+        # check_certificate looks at them.
         CERT_FILE="$(value_in "$CONF_FILE" CERT_FILE)" KEY_FILE="$(value_in "$CONF_FILE" KEY_FILE)"
+        return 0
     fi
-    if [[ -n "$CERT_FILE$KEY_FILE" || -v "GIVEN[cert]" ]]; then
+    CERT_FILE="${GIVEN[cert]}" KEY_FILE="${GIVEN[key]}"
+    # Both empty: from now on without them, so with certbot.
+    if [[ -n "$CERT_FILE$KEY_FILE" ]]; then
         local rule='is not a file that can be used. Give the full path (letters, digits and . _ / + = , : ~ - only) of a file that root can read'
         valid_file "$CERT_FILE" > /dev/null || usage_error "the certificate '$(plain "$CERT_FILE")' $rule"
         valid_file "$KEY_FILE" > /dev/null || usage_error "the key '$(plain "$KEY_FILE")' $rule"
@@ -243,6 +253,12 @@ Extract the archive as root into a new directory there, such as /opt/emailsquire
         return
     fi
     passed "release $version"
+}
+
+check_maintenance() {
+    if [[ -e "$MAINTENANCE" || -L "$MAINTENANCE" ]]; then
+        problem "EmailSquire is stopped for maintenance: $MAINTENANCE exists, and its services do not start while it is there. When the maintenance is over, remove that file."
+    fi
 }
 
 # Sets MISSING_PACKAGES. One that is not completely installed is missing as well, one on hold is not.
@@ -400,6 +416,14 @@ test_config() {
     esac
 }
 
+# is_our_mistake MESSAGE: Apache complains about our site as setup has written it. Most likely its certificate is
+# gone. Setup could not go on if that counted as a problem, and neither could certbot.
+SITE_BROKEN=no
+is_our_mistake() {
+    [[ "$1" == *"$SITE_LINK"* || "$1" == *"$SITE_CONF"* ]] && ! has_foreign_link || return 1
+    grep -qxF "$(file_state "$SITE_CONF")" <<< "$(generated_hashes "$SITE_CONF")"
+}
+
 # works NAME UNIT PROGRAM: the service is installed, runs, and accepts its configuration.
 works() {
     local name="$1" unit="$2" code=0 out good=yes
@@ -430,8 +454,14 @@ works() {
             problem "$name's configuration could not be checked, because $3 gave no answer. Run setup again; if this stays, run $3 yourself to see why."
             ;;
         *)
-            good=no
             BROKEN[$unit]=yes
+            if [[ "$unit" == apache2 ]] && is_our_mistake "$out"; then
+                SITE_BROKEN=yes
+                note "Apache would not start again now, because of an error in EmailSquire's own site. Setup disables that site first, and puts a new one in its place at the end:
+$(excerpt "$out")"
+                return 0
+            fi
+            good=no
             problem "$name's configuration has an error. Nothing may be added to it until this is fixed:
 $(excerpt "$out")"
             ;;
@@ -502,13 +532,42 @@ check_dovecot_log() {
     fi
 }
 
-check_doveadm_port() {
-    local port="$1" listeners line address process advice=''
+# Sets LISTENERS to what ss says about the programs that listen on TCP ports, or fails.
+LISTENERS=''
+list_listeners() {
+    LISTENERS="$(limited ss -ltnp 2> /dev/null)" || return 1
     # The heading shows that a list without listeners is an answer too. Anything else in it is not.
-    if ! listeners="$(limited ss -ltnp 2> /dev/null)" || ! awk '
+    awk '
         NR == 1 { if ($1 != "State" || !/Local Address:Port/) bad = 1; next }
         $1 != "LISTEN" || NF < 5 { bad = 1 }
-        END { exit (NR == 0 || bad) }' <<< "$listeners"; then
+        END { exit (NR == 0 || bad) }' <<< "$LISTENERS"
+}
+# The name of the program in a line of LISTENERS.
+listener_name() { sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<< "$1"; }
+
+# Apache ends if it has to listen on a port that another program has, which `apache2ctl -t` does not see.
+check_web_ports() {
+    local port lines
+    if [[ -v "BROKEN[apache2]" ]] || ! is_running apache2; then return 0; fi # reported above
+    if ! list_listeners; then
+        unchecked 'Whether Apache can use the ports 80 and 443' 'ss -ltnp'
+        return
+    fi
+    for port in 80 443; do
+        lines="$(awk -v port="$port" 'NR > 1 && $4 ~ (":" port "$")' <<< "$LISTENERS")"
+        if [[ "$lines" == *'(("apache2"'* ]]; then continue; fi
+        if [[ -n "$lines" ]]; then
+            problem "Apache needs port $port for the console, but $(plain "$(listener_name "$(head -n 1 <<< "$lines")")") already listens on $(plain "$(awk 'NR == 1 { print $4 }' <<< "$lines")"). Stop that program or give it another port."
+        # Without its module for HTTPS, Debian's ports.conf does not ask for 443. Setup enables the module.
+        elif [[ "$port" == 80 || -e "$APACHE_DIR/mods-enabled/ssl.load" ]]; then
+            problem "Apache does not listen on port $port, which the console needs. Look at the Listen lines in $APACHE_DIR/ports.conf."
+        fi
+    done
+}
+
+check_doveadm_port() {
+    local port="$1" line address process advice=''
+    if ! list_listeners; then
         unchecked "Whether port $port is free for Dovecot's API" 'ss -ltnp'
         return
     fi
@@ -518,9 +577,9 @@ check_doveadm_port() {
         $4 == "127.0.0.1" port || $4 == "0.0.0.0" port || $4 == "*" port || $4 == "[::ffff:127.0.0.1]" port {
             if (!found) print
             found = 1
-        }' <<< "$listeners")"
+        }' <<< "$LISTENERS")"
     [[ -n "$line" ]] || return 0
-    process="$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<< "$line")"
+    process="$(listener_name "$line")"
     if [[ "$process" == dovecot ]] && grep -qsE "^[[:space:]]*port[[:space:]]*=[[:space:]]*${port}[[:space:]]*$" "$DOVECOT_CONF"; then
         return
     fi
@@ -719,6 +778,91 @@ check_dns() {
     fi
 }
 
+# The certificate that the site will use, and its key.
+LIVE_CERT='' LIVE_KEY=''
+find_certificate() {
+    if [[ -n "$CERT_FILE" ]]; then
+        LIVE_CERT="$CERT_FILE" LIVE_KEY="$KEY_FILE"
+    else
+        LIVE_CERT="/etc/letsencrypt/live/$ADMIN_HOST/fullchain.pem" LIVE_KEY="/etc/letsencrypt/live/$ADMIN_HOST/privkey.pem"
+    fi
+}
+
+# wrong_certificate CERT KEY: prints why they cannot be used for the console, or nothing. Apache itself ends
+# when it is reloaded with a key that does not belong to the certificate.
+wrong_certificate() {
+    local cert="$1" key="$2" end start public
+    if ! valid_file "$cert" > /dev/null; then
+        printf '%s is not a file that root can read.' "$(plain "$cert")"
+    elif ! valid_file "$key" > /dev/null; then
+        printf '%s is not a file that root can read.' "$(plain "$key")"
+    elif ! end="$(limited openssl x509 -in "$cert" -noout -enddate 2> /dev/null)" \
+        || ! start="$(limited openssl x509 -in "$cert" -noout -startdate 2> /dev/null)" \
+        || ! start="$(date -d "${start#notBefore=}" +%s 2> /dev/null)"; then
+        printf '%s has no certificate that openssl can read.' "$cert"
+    elif ! limited openssl x509 -in "$cert" -noout -checkend 86400 > /dev/null 2>&1; then
+        printf '%s has expired or will expire within a day (%s).' "$cert" "$(plain "${end#notAfter=}")"
+    elif ((start > $(date +%s))); then
+        printf '%s is not valid yet. Check the clock of this server as well.' "$cert"
+    elif [[ "$(limited openssl x509 -in "$cert" -noout -checkhost "$ADMIN_HOST" 2> /dev/null || true)" != *' does match certificate'* ]]; then
+        printf '%s is not a certificate for the name %s.' "$cert" "$ADMIN_HOST"
+    # With an empty passphrase, or openssl would ask for one.
+    elif ! public="$(limited openssl pkey -in "$key" -passin pass: -pubout < /dev/null 2> /dev/null)"; then
+        printf '%s has no private key that can be read without a passphrase.' "$key"
+    elif [[ "$public" != "$(limited openssl x509 -in "$cert" -noout -pubkey 2> /dev/null || true)" ]]; then
+        printf 'The key %s does not belong to the certificate %s.' "$key" "$cert"
+    fi
+}
+
+# Only those of --cert and --key, now or in an earlier run. Certbot's are for step_certificate.
+check_certificate() {
+    local reason
+    if [[ -z "$ADMIN_HOST" || -z "$CERT_FILE$KEY_FILE" ]]; then return 0; fi
+    if ! command -v openssl > /dev/null; then
+        unchecked 'The certificate' openssl
+        return
+    fi
+    find_certificate
+    reason="$(wrong_certificate "$CERT_FILE" "$KEY_FILE")"
+    if [[ -n "$reason" ]]; then
+        if site_is_kept; then return 0; fi
+        reason="The console cannot use its certificate. $reason
+Pass others with --cert=FILE --key=FILE. To get one with certbot from now on, pass both options empty: --cert= --key="
+        if [[ "$SITE_BROKEN" == yes ]]; then
+            reason+="
+Do that soon: Apache would not start again now, and the webmail in it neither. If it has to wait, disable the console's site: a2dissite ${SITE_CONF##*/}"
+        fi
+        problem "$reason"
+    else
+        passed "certificate for $ADMIN_HOST"
+    fi
+}
+
+# Prints our site for Apache. find_certificate comes first.
+site_conf() {
+    VALUES=([ADMIN_HOST]="$ADMIN_HOST" [CERT_FILE]="$LIVE_CERT" [KEY_FILE]="$LIVE_KEY")
+    render "$RELEASE_DIR/deploy/apache/emailsquire.conf.in"
+}
+
+# The link in sites-enabled is not one to our file.
+has_foreign_link() {
+    if [[ ! -e "$SITE_LINK" && ! -L "$SITE_LINK" ]]; then return 1; fi
+    case "$(readlink "$SITE_LINK" || true)" in
+        "$SITE_CONF" | "../sites-available/${SITE_CONF##*/}") return 1 ;;
+    esac
+}
+
+# Whether the site stays as it is because the owner has written or changed it. Then its certificate is the
+# owner's business as well.
+site_is_kept() {
+    local state content
+    if has_foreign_link; then return 0; fi
+    state="$(file_state "$SITE_CONF")" || return 1
+    if [[ "$state" == - ]] || grep -qxF "$state" <<< "$(generated_hashes "$SITE_CONF")"; then return 1; fi
+    content="$(site_conf)" || return 1
+    [[ "$(printf '%s\n' "$content" | sha256sum | cut -d ' ' -f 1)" != "$state" ]]
+}
+
 check_env() {
     local key expected before="${#PROBLEMS[@]}"
     has_env || return 0
@@ -827,8 +971,32 @@ $(excerpt "${out:-there was no answer}")"
     done
     if grep -qx virtual_users <<< "$tables"; then check_demo_mailbox; fi
     check_app_schema
+    find_admin
     check_accounts
     if ((${#PROBLEMS[@]} == before)); then passed 'database, its tables and accounts'; fi
+}
+
+# Whether nobody can manage the console yet. Without the table there is nobody, and if a migration was stopped
+# it may not have its columns.
+ADMIN_QUERY="SELECT COUNT(*) FROM $APP_SCHEMA.users WHERE is_server_admin = 1 AND password_set_at IS NOT NULL"
+ADMIN_MISSING=yes
+find_admin() {
+    local count
+    query count "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '$APP_SCHEMA' AND TABLE_NAME = 'users'
+        AND COLUMN_NAME IN ('is_server_admin', 'password_set_at')" || return 0
+    [[ "$count" == 2 ]] || return 0
+    query count "$ADMIN_QUERY" || return 0
+    if [[ "$count" != 0 ]]; then ADMIN_MISSING=no; fi
+}
+
+# If .env exists, nobody may have said who the first administrator is.
+ask_for_admin() {
+    if [[ -n "$ADMIN_EMAIL" || "$ADMIN_MISSING" == no ]]; then return 0; fi
+    if [[ "$ASSUME_YES" == no && "$DRY_RUN" == no && -t 0 ]]; then
+        ask ADMIN_EMAIL valid_email "$EMAIL_RULE" '' 'Email address of the first administrator'
+    else
+        note 'There is no administrator yet. Say who the first one is with --admin-email=ADDRESS.'
+    fi
 }
 
 # The guide's installer leaves this mailbox with a password that is printed in the guide.
@@ -1014,13 +1182,16 @@ preflight() {
     local i text
     say '' 'Checking this server. Nothing is changed.'
     check_release
+    check_maintenance
     check_packages
     check_users
     check_services
     check_env
     check_doveadm
     check_selector_map
+    check_web_ports
     check_site_name
+    check_certificate
     check_dns
     check_database
     if ((${#PROBLEMS[@]} == 0)); then return 0; fi
@@ -1040,19 +1211,19 @@ preflight() {
 # Prints every file that setup creates, one on each line.
 planned_files() {
     local unit
-    printf '%s\n' "$ENV_FILE" "$CONF_FILE" /etc/emailsquire/php.ini /etc/emailsquire/php-fpm.conf "$DOVECOT_CONF"
+    printf '%s\n' "$ENV_FILE" "$CONF_FILE" "$PHP_INI" "$FPM_CONF" "$DOVECOT_CONF"
     # Without a map to copy, the first key that is activated in the console creates ours.
     if [[ -e "$OUR_MAP" ]] || has_map_to_copy; then echo "$OUR_MAP"; fi
     printf '%s\n' "$SITE_CONF" "$SITE_LINK"
     for unit in "$RELEASE_DIR"/deploy/systemd/*; do echo "/etc/systemd/system/${unit##*/}"; done
     printf '%s\n' /etc/fail2ban/filter.d/emailsquire.conf /etc/fail2ban/jail.d/emailsquire.conf \
-        /opt/emailsquire/current "$STATE_FILE" /var/lib/emailsquire/storage /var/lib/emailsquire/cache \
+        /opt/emailsquire/current "$STATE_FILE" "$GENERATED_FILE" "$LARAVEL_LOG" /var/lib/emailsquire/storage /var/lib/emailsquire/cache \
         /var/vmail/.emailsquire-trash /var/lib/rspamd/dkim /etc/rspamd/emailsquire \
         /var/backups/emailsquire /var/log/emailsquire-setup.log
 }
 
 show_plan() {
-    local file account difference create=() keep=()
+    local file account difference links='' create=() keep=()
     while IFS= read -r file; do
         if [[ ! -e "$file" && ! -L "$file" ]]; then
             create+=("$file")
@@ -1075,7 +1246,7 @@ show_plan() {
     if [[ -n "$CERT_FILE" ]]; then
         say "  Certificate:        $CERT_FILE"
     else
-        say "  Certificate:        from Let's Encrypt with certbot, unless there is a valid one for $ADMIN_HOST"
+        say "  Certificate:        from Let's Encrypt with certbot, unless /etc/letsencrypt/live has a valid one for $ADMIN_HOST"
     fi
 
     if ((${#MISSING_PACKAGES[@]} > 0)); then say '' "Install these packages: ${MISSING_PACKAGES[*]}"; fi
@@ -1094,7 +1265,14 @@ show_plan() {
         say '' 'Change one file that does not belong to EmailSquire, so that rspamd reads the DKIM selectors where the console can update them.' \
             'The file as it is now is copied to /var/backups/emailsquire first.' "$difference"
     fi
-    say '' 'Reload dovecot, rspamd, apache2 and fail2ban. They keep running meanwhile.' \
-        "Start EmailSquire's own services (emailsquire-*)."
+    look_at_apache
+    if ! has_foreign_link; then
+        if [[ "$SITE_BEFORE" == off ]]; then links='Enable the site emailsquire in Apache.'; fi
+        if ((${#NEW_MODULES[@]} > 0)); then links+="${links:+ }Enable the Apache modules that it needs: ${NEW_MODULES[*]}"; fi
+    fi
+    if [[ -n "$links" ]]; then say '' "$links"; fi
+    say '' 'Reload dovecot, rspamd, apache2 and fail2ban where something changes. They keep running meanwhile.' \
+        "Check everything with EmailSquire's own doctor before Apache serves the console." \
+        "Enable and start EmailSquire's own services:" "${SERVICES[@]/#/  }"
     if ((${#NOTES[@]} > 0)); then say '' 'Please note:' "${NOTES[@]/#/  - }"; fi
 }

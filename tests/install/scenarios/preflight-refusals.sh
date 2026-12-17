@@ -263,8 +263,13 @@ unchecked() {
         could_not_check 'port 8080'
         unstub
     done
-    # A heading alone is a valid answer: nothing listens.
+    # A heading alone is a valid answer: nothing listens, so Apache does not either.
     stub /usr/bin/ss "echo '$heading'"
+    unchanged 3 setup --dry-run
+    says '2 problems' 'Apache does not listen on port 80,' 'Apache does not listen on port 443,'
+    unstub
+    local apache='*:* users:(("apache2",pid=1,fd=4))'
+    stub /usr/bin/ss "echo '$heading'; echo 'LISTEN 0 511 *:80 $apache'; echo 'LISTEN 0 511 *:443 $apache'"
     unchanged 0 setup --dry-run
     unstub
     kill "$listener"

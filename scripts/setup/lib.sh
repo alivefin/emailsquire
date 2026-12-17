@@ -24,6 +24,10 @@ plain() { printf '%s' "${1//[^ -~]/?}"; }
 # The same for several lines on stdin.
 plain_lines() { tr -c '\n\t -~' '?'; }
 
+# For what may be shown but not kept: not in the log, and not where the output of setup goes.
+has_terminal() { { : > /dev/tty; } 2> /dev/null; }
+to_terminal() { plain_lines > /dev/tty; }
+
 to_log() {
     if [[ -n "$LOG_FILE" ]]; then
         printf '%s\n' "$@" >> "$LOG_FILE"
@@ -376,12 +380,15 @@ keep_same() {
 # Notes what DEST may be until it is replaced and what it is then: if this run is stopped in between, a later
 # one must not take either of them for the operator's.
 record_both() {
-    if [[ "$OLD_HASH" == - ]]; then
+    if [[ "$OLD_HASH" == - || "$OLD_HASH" == "$NEW_HASH" ]]; then
         record_generated "$1" "$NEW_HASH"
     else
         record_generated "$1" "$OLD_HASH" "$NEW_HASH"
     fi
 }
+
+# The files that were kept although this release has others. The last message names them.
+KEPT=()
 
 # install_generated DEST MODE OWNER:GROUP: writes stdin to DEST, for a file that no running service reads
 # yet. A DEST that the operator has changed is kept and the difference is shown, so never use it for a file
@@ -393,6 +400,7 @@ install_generated() {
         link)
             rm -f "$new"
             say "$dest is a link or not a file, so it is left as it is."
+            KEPT+=("$dest")
             return 0
             ;;
         same)
@@ -404,6 +412,7 @@ install_generated() {
             difference="$(diff -u --label "$dest (kept)" --label "$dest (of this release)" "$dest" "$new" | plain_lines)" || true
             rm -f "$new"
             say "$dest was changed on this server and is kept. The difference to the one of this release:" "$difference"
+            KEPT+=("$dest")
             return 0
             ;;
     esac
@@ -461,14 +470,19 @@ backup() {
 # one, and it can hang. So mark_reload notes how the service is before its file is replaced, and was_reloaded
 # looks for what only a reload after that can have caused. Both know only the services in known_change.
 
-# What was there before the swap: the end of the journal, rspamd's main process, the types of its workers.
-JOURNAL_CURSOR='' MAIN_BEFORE='' WORKER_TYPES=''
+# What was there before the swap: the end of the journal, the main process of rspamd or Apache, the types of
+# rspamd's workers, and Apache's pid file.
+JOURNAL_CURSOR='' MAIN_BEFORE='' WORKER_TYPES='' PID_FILE='' PID_FILE_BEFORE=''
 # When the file was replaced, in the unit of /proc/PID/stat.
 SWAPPED_AT=''
+# What was_reloaded returns if the service has ended, so that nobody waits for it.
+GONE=75
 
 # Prints when a process that is started now started. Not /proc/uptime: in some containers that is not the clock
 # that the processes have.
-process_clock() { awk '{ sub(/.*\) /, ""); print $20 }' /proc/self/stat; }
+process_clock() { start_of self; }
+# start_of PID
+start_of() { awk '{ sub(/.*\) /, ""); print $20 }' "/proc/$1/stat" 2> /dev/null; }
 
 # Prints rspamd's main process as "main PID:START", and each worker as "TYPE PID:START". With the start time,
 # because a PID can be used again. Not hs_helper, which ends and starts by itself.
@@ -493,6 +507,29 @@ rspamd_processes() {
     done
 }
 
+# Prints Apache's main process as PID:START.
+apache_main() {
+    local main start
+    main="$(limited systemctl show --property=MainPID --value apache2)" || return 1
+    [[ "$main" =~ ^[1-9][0-9]*$ ]] || return 1
+    start="$(start_of "$main")" || return 1
+    printf '%s:%s' "$main" "$start"
+}
+# systemd does not start it again by itself.
+apache_has_ended() {
+    local state
+    state="$(limited systemctl show --property=ActiveState --value apache2)" || return 1
+    [[ "$state" == failed || "$state" == inactive ]]
+}
+# Prints something else each time that Apache has written its pid file.
+pid_file_state() { stat -c '%i %.Y' "$PID_FILE" 2> /dev/null || echo none; }
+# The process that the pid file names is this one.
+pid_file_names() {
+    local pid=''
+    { read -r pid < "$PID_FILE"; } 2> /dev/null || return 1
+    [[ "$pid" == "${1%%:*}" ]]
+}
+
 logs_to_journal() { [[ "$1" == syslog || "$1" == /dev/stderr ]]; }
 
 # What to do if Dovecot does not log to the journal.
@@ -515,7 +552,7 @@ dovecot_log_advice() {
 MARK_PROBLEM=''
 mark_reload() {
     local processes log
-    JOURNAL_CURSOR='' MAIN_BEFORE='' WORKER_TYPES='' SWAPPED_AT=''
+    JOURNAL_CURSOR='' MAIN_BEFORE='' WORKER_TYPES='' PID_FILE='' PID_FILE_BEFORE='' SWAPPED_AT=''
     case "$1" in
         dovecot)
             log="$(limited doveconf -h log_path 2> /dev/null)" || log=''
@@ -542,8 +579,23 @@ mark_reload() {
                 return 1
             fi
             ;;
+        apache2)
+            PID_FILE="$(limited apache2ctl -t -D DUMP_RUN_CFG 2> /dev/null | sed -n 's/^PidFile: "\(.*\)"$/\1/p')" || PID_FILE=''
+            MAIN_BEFORE="$(apache_main)" || MAIN_BEFORE=''
+            PID_FILE_BEFORE="$(pid_file_state)"
+            if [[ -z "$MAIN_BEFORE" ]] || ! pid_file_names "$MAIN_BEFORE"; then
+                MARK_PROBLEM='Setup could not check whether Apache accepts the change, because its main process and its pid file do not fit together. Look at systemctl status apache2 and restart it: systemctl restart apache2. Then run setup again.'
+                return 1
+            fi
+            ;;
         *) die "setup does not know how to prove a reload of $1. This is a bug in setup." ;;
     esac
+}
+
+# note_swap SERVICE: the new file is in place from now on.
+note_swap() {
+    SWAPPED_AT="$(process_clock)" || SWAPPED_AT=''
+    if [[ "$1" == apache2 ]]; then PID_FILE_BEFORE="$(pid_file_state)"; fi
 }
 
 # was_reloaded SERVICE: looks twice, because a service can fail just after it has begun.
@@ -551,7 +603,23 @@ was_reloaded() {
     case "$1" in
         dovecot) dovecot_took_over && sleep 1 && dovecot_took_over ;;
         rspamd) rspamd_took_over ;;
+        apache2) apache_took_over && sleep 1 && apache_took_over ;;
     esac
+}
+
+# Apache writes its pid file each time that it begins to work with a configuration, and not if it refuses one or if
+# only its children are new. It can also end at a reload, because of something that `apache2ctl -t` does not see.
+# Then the file stays as it is, with the number of a process that is gone.
+apache_took_over() {
+    local main state
+    if apache_has_ended; then return "$GONE"; fi
+    [[ -n "$SWAPPED_AT" && -n "$PID_FILE" ]] || return 1
+    state="$(pid_file_state)"
+    [[ "$state" != none && "$state" != "$PID_FILE_BEFORE" ]] || return 1
+    main="$(apache_main)" || return 1
+    pid_file_names "$main" || return 1
+    # The same process as before, or one that was started after the swap.
+    [[ "$main" == "$MAIN_BEFORE" ]] || ((${main#*:} > SWAPPED_AT))
 }
 
 # Dovecot logs the first message before it reads the new configuration, and an error if it goes on with the old
@@ -595,12 +663,16 @@ new_rspamd_workers() {
         END { if (!good || !n) exit 1; printf "%s", list }' <<< "$processes"
 }
 
-# within SECONDS COMMAND...: tries until it succeeds.
+# within SECONDS COMMAND...: tries until it succeeds, or until it returns GONE because it never will. Returns
+# what COMMAND returned last.
 within() {
-    local deadline=$((SECONDS + $1))
+    local deadline=$((SECONDS + $1)) code
     shift
-    until "$@"; do
-        ((SECONDS < deadline)) || return 1
+    while true; do
+        code=0
+        "$@" || code=$?
+        if ((code == 0)); then return 0; fi
+        if ((code == GONE || SECONDS >= deadline)); then return "$code"; fi
         sleep 0.5
     done
 }
@@ -608,7 +680,8 @@ within() {
 # ---------------------------------------------------------------------------------------------------
 # Changing a file that a running service reads
 
-# What replace_live is doing: the file, its service, its backup or "-", and the old and the new file_state.
+# What replace_live is doing: the file, its service, its backup or "-", and the old and the new file_state. For
+# Apache also whether our site was "on" or "off" before, and the modules that setup enables for it.
 # It is there from just before the swap until the change is proven or undone.
 PENDING_FILE=/var/lib/emailsquire/pending
 declare -A PENDING=()
@@ -626,7 +699,7 @@ remove_work_dir() { rm -rf "$WORK_DIR"; }
 # known_change FILE SERVICE: replace_live changes these and no others, so recover_pending accepts no others.
 known_change() {
     case "$2 $1" in
-        "dovecot $DOVECOT_CONF" | "rspamd $DKIM_CONF") return 0 ;;
+        "dovecot $DOVECOT_CONF" | "rspamd $DKIM_CONF" | "apache2 $SITE_CONF") return 0 ;;
     esac
     return 1
 }
@@ -635,6 +708,7 @@ known_change() {
 where_to_look() {
     case "$1" in
         rspamd) echo 'Look at systemctl status rspamd and at the end of /var/log/rspamd/rspamd.log.' ;;
+        apache2) echo 'Look at systemctl status apache2 and at the end of /var/log/apache2/error.log.' ;;
         *) echo "Look at systemctl status $1 and journalctl -u $1." ;;
     esac
 }
@@ -644,36 +718,133 @@ drop_pending() {
     sync "${PENDING_FILE%/*}"
 }
 
+# The modules that our site needs, each one after those that it needs itself. Setup switches no others.
+APACHE_DIR=/etc/apache2
+APACHE_MODULES=(mime socache_shmcb ssl proxy proxy_fcgi headers rewrite)
+# Sets SITE_BEFORE to on or off, and NEW_MODULES to those that are not enabled.
+SITE_BEFORE='' NEW_MODULES=()
+look_at_apache() {
+    local name
+    SITE_BEFORE=off NEW_MODULES=()
+    if [[ -e "$SITE_LINK" || -L "$SITE_LINK" ]]; then SITE_BEFORE=on; fi
+    for name in "${APACHE_MODULES[@]}"; do
+        if [[ ! -e "$APACHE_DIR/mods-enabled/$name.load" ]]; then NEW_MODULES+=("$name"); fi
+    done
+}
+
+# enable_modules DIRECTORY NAME...: Apache must be able to start after each single command here, because the server
+# can stop at any of them. So this is not a2enmod, which links ssl.conf before ssl.load: with only the first of them
+# Apache does not know the directives in it.
+enable_modules() {
+    local dir="$1" name
+    shift
+    for name in "$@"; do
+        ln -sfn "../mods-available/$name.load" "$dir/mods-enabled/$name.load" || return 1
+        if [[ -e "$dir/mods-available/$name.conf" && ! -e "$dir/mods-enabled/$name.conf" ]]; then
+            ln -sfn "../mods-available/$name.conf" "$dir/mods-enabled/$name.conf" || return 1
+        fi
+    done
+    sync "$dir/mods-enabled"
+}
+# disable_modules DIRECTORY NAME...: in the opposite order, for the same reason. Removes only links.
+disable_modules() {
+    local dir="$1" i file
+    for ((i = $#; i > 1; i--)); do
+        for file in "$dir/mods-enabled/${!i}.conf" "$dir/mods-enabled/${!i}.load"; do
+            if [[ -L "$file" ]]; then rm -f "$file" || return 1; fi
+        done
+    done
+    sync "$dir/mods-enabled"
+}
+
+copy_apache() { cp -a "$APACHE_DIR" "$WORK_DIR/apache2" 2>> "$LOG_FILE"; }
+# Whether Apache accepts the copy in WORK_DIR. Prints what it says.
+test_apache_copy() { limited env -i PATH="$PATH" APACHE_CONFDIR="$WORK_DIR/apache2" apache2ctl -t 2>&1; }
+
+# a2ensite makes one link to the file.
+enable_site() {
+    (limited a2ensite -q "${SITE_LINK##*/}") >> "$LOG_FILE" 2>&1 && [[ -e "$SITE_LINK" ]] && sync "${SITE_LINK%/*}"
+}
+disable_site() {
+    if [[ -e "$SITE_LINK" || -L "$SITE_LINK" ]]; then
+        (limited a2dissite -q "${SITE_LINK##*/}") >> "$LOG_FILE" 2>&1 || return 1
+    fi
+    [[ ! -e "$SITE_LINK" && ! -L "$SITE_LINK" ]] || return 1
+    sync "${SITE_LINK%/*}"
+}
+
+# undo_modules: disables those in PENDING again, unless Apache would not start without them: the owner may use
+# them by now. Says in MODULES_TEXT what it did.
+MODULES_TEXT=''
+undo_modules() {
+    local name list=() works=no
+    MODULES_TEXT=''
+    for name in ${PENDING[modules]}; do
+        if [[ -L "$APACHE_DIR/mods-enabled/$name.load" || -L "$APACHE_DIR/mods-enabled/$name.conf" ]]; then list+=("$name"); fi
+    done
+    if ((${#list[@]} == 0)); then return 0; fi
+    make_work_dir
+    if copy_apache && disable_modules "$WORK_DIR/apache2" "${list[@]}" && test_apache_copy >> "$LOG_FILE"; then works=yes; fi
+    remove_work_dir
+    if [[ "$works" == yes ]] && disable_modules "$APACHE_DIR" "${list[@]}" 2>> "$LOG_FILE"; then
+        MODULES_TEXT="The Apache modules that setup had enabled are disabled again: ${list[*]}."
+    else
+        MODULES_TEXT="These Apache modules, which setup had enabled, stay enabled, because Apache would not accept its configuration without them: ${list[*]}. If nothing else needs them, a2dismod disables them."
+    fi
+}
+
 # replace_live FILE MODE OWNER:GROUP SERVICE CHECK VERIFY: writes stdin to FILE, which the running SERVICE reads,
 # and reloads it. FILE is checked first, backed up, and put back if the service does not take the new one.
 # CHECK gets the path of the new file and checks a copy of the service's configuration with it, in WORK_DIR.
 # If it fails, what it prints is the reason. VERIFY returns 0 once the running service uses the file; it is
 # asked for up to 15 seconds and has to include was_reloaded.
+# With Apache the change is also to enable the site and the modules that it needs, where they are not.
 # Nothing is done if FILE has this content already, or if it is ours and the operator has changed it. Like
 # install_generated it must not be at the end of a pipe. No message shows the content, which may be secret.
+VERIFY_PROBLEM='' # what VERIFY has seen instead, if it knows
 replace_live() {
-    local file="$1" service="$4" check="$5" verify="$6" new="$1.emailsquire-new" own=yes reason code=0
+    local file="$1" service="$4" check="$5" verify="$6" new="$1.emailsquire-new" own=yes reason code=0 links=''
     known_change "$file" "$service" || die "setup may not change $file. This is a bug in setup."
     # The only file that setup edits although it belongs to the operator.
     if [[ "$file" == "$DKIM_CONF" ]]; then own=no; fi
     stage "$file" "$2" "$3"
+    if [[ "$service" == apache2 ]]; then
+        look_at_apache
+        if [[ "$SITE_BEFORE" == off ]] || ((${#NEW_MODULES[@]} > 0)); then links=missing; fi
+    fi
     if [[ "$STAGED" == link ]]; then
         rm -f "$new"
         if [[ "$own" == yes ]]; then
             say "$file is a link or not a file, so it is left as it is."
+            KEPT+=("$file")
             return 0
         fi
         die "$file is a link or not a file, so setup does not change it. Make the change that the plan shows yourself and reload $service, then run setup again."
-    elif [[ "$STAGED" == same ]]; then
+    elif [[ "$STAGED" == same && -z "$links" ]]; then
         if [[ "$own" == yes ]]; then keep_same "$1" "$2" "$3"; else rm -f "$new"; fi
         return 0
     elif [[ "$STAGED" == changed && "$own" == yes ]]; then
-        rm -f "$new"
         say "$file was changed on this server and is kept."
-        return 0
+        KEPT+=("$file")
+        if [[ -z "$links" ]]; then
+            rm -f "$new"
+            return 0
+        fi
+        # The owner's file is only switched on: what replaces it is the same file.
+        own=no
+        cp -aT "$file" "$new"
+        NEW_HASH="$(hash_of "$new")"
+        [[ "$NEW_HASH" == "$OLD_HASH" ]] || die "$file was changed by somebody else just now. Run setup again."
     fi
 
-    say "Changing $file and reloading $service"
+    if [[ "$NEW_HASH" == "$OLD_HASH" ]]; then
+        say "Enabling the site $file and reloading $service"
+    else
+        say "Changing $file and reloading $service"
+    fi
+    if ((${#NEW_MODULES[@]} > 0)) && [[ "$service" == apache2 ]]; then
+        say "Enabling the Apache modules that it needs: ${NEW_MODULES[*]}"
+    fi
     sync "$new"
     make_work_dir
     reason="$("$check" "$new")" || code=$?
@@ -688,35 +859,48 @@ When the cause is fixed, run setup again."
         die "$file was not changed, and $service was not reloaded. $MARK_PROBLEM"
     fi
     BACKUP=-
-    if [[ "$OLD_HASH" != - ]]; then backup "$file"; fi
+    if [[ "$OLD_HASH" != - && "$OLD_HASH" != "$NEW_HASH" ]]; then backup "$file"; fi
     if [[ "$own" == yes ]]; then record_both "$file"; fi
 
     # From here until drop_pending nothing is printed: if the terminal is gone, that would end the script.
-    PENDING=([file]="$file" [service]="$service" [backup]="$BACKUP" [old]="$OLD_HASH" [new]="$NEW_HASH")
+    PENDING=([file]="$file" [service]="$service" [backup]="$BACKUP" [old]="$OLD_HASH" [new]="$NEW_HASH" [site]='' [modules]='')
+    if [[ "$service" == apache2 ]]; then PENDING[site]="$SITE_BEFORE" PENDING[modules]="${NEW_MODULES[*]}"; fi
     # `leave` speaks of it only while the record is there, so it is right at every moment.
     CHANGING="$file"
     save_own "$PENDING_FILE" "file=$file
 service=$service
 backup=$BACKUP
 old=$OLD_HASH
-new=$NEW_HASH"
+new=$NEW_HASH
+site=${PENDING[site]}
+modules=${PENDING[modules]}"
+    # The modules are recorded before the first one is enabled, and everything on the disk is valid at any moment:
+    # certbot or the owner can reload Apache meanwhile.
+    if [[ "$service" == apache2 ]]; then enable_modules "$APACHE_DIR" "${NEW_MODULES[@]}"; fi
     mv -fT "$new" "$file"
     sync "${file%/*}"
-    SWAPPED_AT="$(process_clock)" || SWAPPED_AT=''
+    VERIFY_PROBLEM='' reason=''
+    if [[ "${PENDING[site]}" == off ]] && ! enable_site; then reason='a2ensite could not enable the site.'; fi
+    note_swap "$service"
     # In a subshell, here and in undo_change: otherwise the output of this shell would go to the log meanwhile, and
     # with it what `leave` says on the terminal if a signal arrives.
-    (limited systemctl reload "$service") >> "$LOG_FILE" 2>&1 || code=$?
-    if ((code != 0)); then
+    if [[ -z "$reason" ]]; then (limited systemctl reload "$service") >> "$LOG_FILE" 2>&1 || code=$?; fi
+    if [[ -n "$reason" ]]; then
+        :
+    elif ((code != 0)); then
         reason="systemctl reload $service failed with exit code $code."
         if ((code == 124 || code == 137)); then reason="systemctl reload $service did not end within 30 seconds."; fi
-    elif within 15 "$verify"; then
-        drop_pending
-        CHANGING=''
-        if [[ "$own" == yes ]]; then record_generated "$file" "$NEW_HASH"; fi
-        if [[ "$UNREAD_SERVICE" == "$service" ]]; then UNREAD_SERVICE=''; fi
-        return 0
     else
-        reason="$service did not show within 15 seconds that it uses the new file."
+        within 15 "$verify" || code=$?
+        if ((code == 0)); then
+            drop_pending
+            CHANGING=''
+            if [[ "$own" == yes ]]; then record_generated "$file" "$NEW_HASH"; fi
+            if [[ "$UNREAD_SERVICE" == "$service" ]]; then UNREAD_SERVICE=''; fi
+            return 0
+        fi
+        reason="$service did not show within 15 seconds that it uses the new file.${VERIFY_PROBLEM:+ $VERIFY_PROBLEM}"
+        if ((code == GONE)); then reason="$service ended when it read the new file."; fi
         if [[ "$service" == dovecot ]]; then
             reason+=" If log_path was changed since Dovecot was started, it still logs to the old place. Then restart it: systemctl restart dovecot"
         fi
@@ -748,10 +932,18 @@ undo_change() {
         drop_pending
         UNDO_TEXT="$file was changed after setup had changed it, so it is kept as it is. Its backup is $backup."
         if [[ "$backup" == - ]]; then UNDO_TEXT="${UNDO_TEXT% Its*}"; fi
+        if [[ "$service" == apache2 ]]; then
+            UNDO_TEXT+="${PENDING[modules]:+ These Apache modules, which setup had enabled for it, stay enabled: ${PENDING[modules]}.}"
+        fi
         UNDO_TEXT+="
 Setup did not reload $service for it. When the file is right, do that yourself: systemctl reload $service"
         UNREAD_SERVICE="$service"
         return 0
+    elif [[ "${PENDING[site]}" == off ]] && ! disable_site; then
+        UNDO_TEXT="The Apache site $SITE_LINK could not be disabled, so the change could not be undone. Apache accepts its configuration as it is now."
+        return 1
+    elif [[ "$live" == "$old" ]]; then
+        :
     elif [[ "$live" == "${PENDING[new]}" && "$old" == - ]]; then
         if ! rm -f "$file"; then
             UNDO_TEXT="$file could not be removed, so the change could not be undone."
@@ -772,15 +964,24 @@ Setup did not reload $service for it. When the file is right, do that yourself: 
     else
         UNDO_TEXT="$file is as it was before."
     fi
+    if [[ "$service" == apache2 ]]; then
+        if [[ "${PENDING[site]}" == off ]]; then UNDO_TEXT+=' The site is disabled again.'; fi
+        undo_modules
+        UNDO_TEXT+="${MODULES_TEXT:+ $MODULES_TEXT}"
+    fi
 
     # It may be down because of that file.
     mark_reload "$service" || true
-    SWAPPED_AT="$(process_clock)" || SWAPPED_AT=''
+    note_swap "$service"
     if (limited systemctl reload-or-restart "$service") >> "${LOG_FILE:-/dev/null}" 2>&1 && within 15 was_reloaded "$service"; then
         drop_pending
         return 0
     fi
     drop_pending
+    if ! limited systemctl is-active --quiet "$service"; then
+        UNDO_TEXT+=" But $service is not running now, and starting it failed. Try it again when the cause is fixed: systemctl start $service"
+        return 2
+    fi
     UNDO_TEXT+=" But $service did not show that it has read it again, so it may go on with the new version until it does. Reload it before you run setup again: systemctl reload $service
 If that fails or hangs, restart it: systemctl restart $service"
     return 2
@@ -791,11 +992,17 @@ read_pending() {
     local key file
     PENDING=()
     [[ -f "$PENDING_FILE" && ! -L "$PENDING_FILE" && -O "$PENDING_FILE" ]] || return 1
-    for key in file service backup old new; do PENDING[$key]="$(value_in "$PENDING_FILE" "$key")"; done
+    for key in file service backup old new site modules; do PENDING[$key]="$(value_in "$PENDING_FILE" "$key")"; done
     file="${PENDING[file]}"
     known_change "$file" "${PENDING[service]}" || return 1
-    [[ "${PENDING[new]}" =~ ^[0-9a-f]{64}$ && "${PENDING[old]}" != "${PENDING[new]}" ]] || return 1
-    if [[ "${PENDING[old]}" == - ]]; then
+    [[ "${PENDING[new]}" =~ ^[0-9a-f]{64}$ ]] || return 1
+    if [[ "${PENDING[service]}" == apache2 ]]; then
+        [[ "${PENDING[site]}" == on || "${PENDING[site]}" == off ]] || return 1
+        for key in ${PENDING[modules]}; do [[ " ${APACHE_MODULES[*]} " == *" $key "* ]] || return 1; done
+    else
+        [[ -z "${PENDING[site]}${PENDING[modules]}" && "${PENDING[old]}" != "${PENDING[new]}" ]] || return 1
+    fi
+    if [[ "${PENDING[old]}" == - || "${PENDING[old]}" == "${PENDING[new]}" ]]; then
         [[ "${PENDING[backup]}" == - ]]
     else
         [[ "${PENDING[old]}" =~ ^[0-9a-f]{64}$ && "${PENDING[backup]}" =~ ^"$BACKUP_ROOT"/setup-[0-9-]+"$file"$ ]]
@@ -809,11 +1016,11 @@ recover_pending() {
     if [[ ! -e "$PENDING_FILE" && ! -L "$PENDING_FILE" ]]; then return 0; fi
     if ! read_pending; then
         if [[ "$DRY_RUN" == yes ]]; then
-            say "A run of setup was stopped while it changed a file of Dovecot or rspamd, but $PENDING_FILE, which says how to undo that, is damaged. Setup will not continue before you have looked at it."
+            say "A run of setup was stopped while it changed a file of Dovecot, rspamd or Apache, but $PENDING_FILE, which says how to undo that, is damaged. Setup will not continue before you have looked at it."
             return 0
         fi
-        refuse "A run of setup was stopped while it changed a file of Dovecot or rspamd, but $PENDING_FILE, which says how to undo that, is damaged. Setup does not guess.
-Look at $DOVECOT_CONF and $DKIM_CONF; older versions are in $BACKUP_ROOT. When both are right and both services are reloaded, delete $PENDING_FILE and run setup again."
+        refuse "A run of setup was stopped while it changed a file of Dovecot, rspamd or Apache, but $PENDING_FILE, which says how to undo that, is damaged. Setup does not guess.
+Look at $DOVECOT_CONF, $DKIM_CONF and $SITE_CONF; older versions are in $BACKUP_ROOT. When they are right and their services are reloaded, delete $PENDING_FILE and run setup again."
     fi
     file="${PENDING[file]}"
     if [[ "$DRY_RUN" == yes ]]; then
