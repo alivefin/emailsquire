@@ -70,15 +70,48 @@ step_units() {
     install_generated "$PHP_INI" 0640 root:emailsquire < <(printf '%s\n' "$ini")
     install_generated "$FPM_CONF" 0640 root:emailsquire < <(printf '%s\n' "$pool")
     # Before the first one is there.
-    if ((${#UNITS_MISSING[@]} > 0)); then state_set units "${UNITS_MISSING[*]}"; fi
+    if [[ "${UNITS_OFF[$PURGE_TIMER]:-}" == new ]]; then
+        state_set units "${UNITS_MISSING[*]}${UNITS_MISSING[*]:+ }$PURGE_TIMER"
+        forget_purge_timer
+    elif ((${#UNITS_MISSING[@]} > 0)); then
+        state_set units "${UNITS_MISSING[*]}"
+    fi
     for file in "$RELEASE_DIR"/deploy/systemd/*; do
         install_generated "/etc/systemd/system/${file##*/}" 0644 root:root < "$file"
     done
     reload_systemd
+    if [[ "${UNITS_OFF[$PURGE_TIMER]:-}" == new ]]; then prove_purge_timer_is_off; fi
     add_conditions
     # The app would make it at the first message, but fail2ban does not start a jail without its log.
     if ! as_app test -e "$LARAVEL_LOG"; then run "Creating $LARAVEL_LOG" as_app touch "$LARAVEL_LOG"; fi
     step_fail2ban
+}
+
+# The timer's file is gone, but systemd may still run the timer, and links may be left that turn it on when the file is
+# back. The links have to be off the disk before the file is on it, also if the power fails in between.
+forget_purge_timer() {
+    local link
+    if [[ "$(show_unit ActiveState "$PURGE_TIMER")" != inactive ]]; then
+        run "Stopping $PURGE_TIMER, whose file is missing" limited systemctl stop "$PURGE_TIMER"
+    fi
+    for link in "${PURGE_LINKS[@]}"; do
+        say "Removing the link $(plain "$link")"
+        rm -f -- "$link"
+        sync "${link%/*}"
+    done
+}
+prove_purge_timer_is_off() {
+    local file="/etc/systemd/system/$PURGE_TIMER" state active
+    state="$(limited systemctl is-enabled "$PURGE_TIMER" 2> /dev/null)" || true
+    active="$(show_unit ActiveState "$PURGE_TIMER")" || active=''
+    if [[ "$state" == disabled && "$active" == inactive ]]; then return 0; fi
+    # Without it nothing can start the timer.
+    if [[ -f "$file" && ! -L "$file" ]]; then
+        rm -f "$file"
+        reload_systemd
+    fi
+    die "$PURGE_TIMER was missing, so setup has installed it and wanted to leave it off, but systemd calls it '$(plain "${state:-unknown}")' and '$(plain "${active:-unknown}")'. It deletes old mail of deleted mailboxes, so setup has removed its file again. Find out what turns it on, then run setup again: systemctl list-dependencies --reverse $PURGE_TIMER
+$(console_state)"
 }
 
 # Each unit has to stay off during maintenance, also one that the owner has written. systemd has read them all by now.
@@ -447,7 +480,7 @@ running_version() {
     } | sha256sum | cut -d ' ' -f 1
 }
 
-# Sets WANTED to our units without those that the owner has masked or turned off. ONLY_RUNNING are services that run
+# Sets WANTED to our units without those in UNITS_OFF. ONLY_RUNNING are services that run
 # although they are not enabled. They get a restart when the others do, and are not enabled. Not the timers: they could
 # catch up on what they missed.
 WANTED=()
@@ -456,18 +489,12 @@ find_units() {
     local unit
     WANTED=() ONLY_RUNNING=()
     for unit in "${SERVICES[@]}"; do
-        if [[ "$(show_unit LoadState "$unit")" != masked ]]; then
-            if [[ ! -v "UNITS_OFF[$unit]" ]]; then
-                WANTED+=("$unit")
-                continue
-            fi
-            TODO+=("$(about_unit_off "$unit")")
-            if [[ "$unit" == *.service && "$(show_unit ActiveState "$unit")" == active ]]; then ONLY_RUNNING+=("$unit"); fi
-        elif [[ "$unit" == emailsquire-fpm.service ]]; then
-            die "The unit $unit is masked, so the console cannot run. $(console_state) Unmask it, then run setup again: systemctl unmask $unit"
-        else
-            TODO+=("The unit $unit is masked, so setup did not start it, and what it does is not done. To change that: systemctl unmask $unit, then run setup again.")
+        if [[ ! -v "UNITS_OFF[$unit]" ]]; then
+            WANTED+=("$unit")
+            continue
         fi
+        TODO+=("$(about_unit_off "$unit")")
+        if [[ "$unit" == *.service && "$(show_unit ActiveState "$unit")" == active ]]; then ONLY_RUNNING+=("$unit"); fi
     done
 }
 
@@ -486,15 +513,37 @@ failing_units() {
 # From now on a unit that is off was turned off by somebody.
 units_are_on() { if [[ -n "$(state_get units)" ]]; then state_set units ''; fi; }
 
+# enable_units UNIT...: they start with the server from now on. systemctl enable does nothing for a unit without an
+# [Install] section, and does not fail.
+enable_units() {
+    local unit state
+    limited systemctl enable "$@" || return 1
+    for unit in "$@"; do
+        state="$(limited systemctl is-enabled "$unit" 2> /dev/null)" || true
+        if [[ "$state" == static || "$state" == indirect ]]; then
+            limited systemctl add-wants "$(target_of "$unit")" "$unit" || return 1
+            state="$(limited systemctl is-enabled "$unit")" || true
+        fi
+        if [[ "$state" != enabled ]]; then
+            echo "systemctl is-enabled $unit: $state"
+            return 1
+        fi
+    done
+}
+# The links that enable units. systemctl disable would not be the way back: it also removes a link to a unit's own file.
+enabling_links() { find /etc/systemd/system -type l '(' -name 'emailsquire-*' -o -lname '*emailsquire-*' ')' | sort; }
+
 # Timers that were skipped during a maintenance do not start again by themselves, so each unit is started here.
 step_start() {
-    local unit version failing new=() start=() code=0 state
+    local unit version failing start=() idle=() links code=0 state active undone=''
     find_units
     for unit in "${WANTED[@]}"; do
         state="$(limited systemctl is-enabled "$unit" 2> /dev/null)" || true
-        if [[ "$state" != enabled ]]; then new+=("$unit"); fi
-        if [[ "$state" != enabled || "$(show_unit ActiveState "$unit")" != active ]]; then start+=("$unit"); fi
+        active="$(show_unit ActiveState "$unit")"
+        if [[ "$active" == inactive || "$active" == failed ]]; then idle+=("$unit"); fi
+        if [[ "$state" != enabled || "$active" != active ]]; then start+=("$unit"); fi
     done
+    links="$(enabling_links)"
     version="$(running_version)"
     if ((${#start[@]} == 0)) && [[ "$(state_get running)" == "$version" ]]; then
         units_are_on
@@ -503,12 +552,13 @@ step_start() {
 
     if [[ "$(state_get running)" != "$version" ]]; then
         say "Starting EmailSquire's services: ${WANTED[*]}"
-        (limited systemctl enable "${WANTED[@]}") >> "$LOG_FILE" 2>&1 || code=$?
+        enable_units "${WANTED[@]}" >> "$LOG_FILE" 2>&1 || code=$?
         # The worker finishes the mail that it is sending, for which systemd gives it 90 seconds.
         if ((code == 0)); then (timeout --kill-after=5 120 systemctl restart "${WANTED[@]}" "${ONLY_RUNNING[@]}") >> "$LOG_FILE" 2>&1 || code=$?; fi
     else
         say "Starting EmailSquire's services: ${start[*]}"
-        (limited systemctl enable --now "${start[@]}") >> "$LOG_FILE" 2>&1 || code=$?
+        enable_units "${start[@]}" >> "$LOG_FILE" 2>&1 || code=$?
+        if ((code == 0)); then (limited systemctl start "${start[@]}") >> "$LOG_FILE" 2>&1 || code=$?; fi
     fi
     failing="$(failing_units)"
     if ((code == 0)) && [[ -z "$failing" && -S "$FPM_SOCKET" ]]; then
@@ -517,10 +567,19 @@ step_start() {
         return 0
     fi
     failing="${failing:-emailsquire-fpm.service}"
-    # What ran before this run stays.
-    if ((${#new[@]} > 0)); then (timeout --kill-after=5 120 systemctl disable --now "${new[@]}") >> "$LOG_FILE" 2>&1 || true; fi
+    # What ran before this run goes on, and what was enabled stays so.
+    if ((${#idle[@]} > 0)); then
+        (timeout --kill-after=5 120 systemctl stop "${idle[@]}") >> "$LOG_FILE" 2>&1 || true
+        undone="Setup has stopped again what did not run before: ${idle[*]}. "
+    fi
+    links="$(comm -13 <(printf '%s\n' "$links") <(enabling_links))"
+    if [[ -n "$links" ]]; then
+        while IFS= read -r unit; do rm -f -- "$unit"; done <<< "$links"
+        limited systemctl daemon-reload >> "$LOG_FILE" 2>&1 || true
+        undone+='What it had enabled is not enabled any more. '
+    fi
     die "These services did not start, or did not go on running: ${failing//$'\n'/ }
-$(if ((${#new[@]} > 0)); then echo "Setup has stopped and disabled again what it had enabled: ${new[*]}. "; fi)$(console_state)
+$undone$(console_state)
 Look at journalctl -u $(head -n 1 <<< "$failing"). When the cause is fixed, run setup again."
 }
 
@@ -739,6 +798,8 @@ compare_owners_certificate() {
 record_installation() {
     state_set schema_created 0
     state_set version "$(< "$RELEASE_DIR/VERSION")"
+    # What its owner turns off from here on stays off.
+    state_set takes_over yes
     state_set state tarball
 }
 

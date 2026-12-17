@@ -150,6 +150,8 @@ remove_work_dir
 # The database of a finished installation holds data, whoever created it. From here on that counts for the
 # next run as well, if this one is stopped.
 if [[ "$INSTALL_KIND" == existing ]]; then state_set schema_created 0; fi
+# See detect_install.
+state_set takes_over "$TAKES_OVER"
 state_set state setup-started
 save_settings
 say ''

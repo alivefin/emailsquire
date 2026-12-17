@@ -43,6 +43,34 @@ archive_is_there() {
     sleep 2
     [[ -e "$ARCHIVE/cur/mail" ]] || fail "the archived mail is gone:"$'\n'"$(journalctl -q -o cat -u emailsquire-maildir-purge)"
 }
+# killed_when TEXT: setup is killed as soon as it has printed TEXT.
+killed_when() {
+    local pid code=0
+    setsid "$RELEASE_DIR/scripts/emailsquire-setup" --yes < /dev/null &> "$STATE_DIR/killed-run" &
+    pid=$!
+    until grep -q "$1" "$STATE_DIR/killed-run"; do
+        kill -0 "$pid" || fail "$(< "$STATE_DIR/killed-run")"
+        sleep 0.02
+    done
+    kill -9 -- "-$pid"
+    wait "$pid" 2> /dev/null || code=$?
+    assert_eq 137 "$code"
+}
+# commands PATTERN: the commands in OUT that begin with PATTERN, without what surrounds them.
+commands() { sed -nE "s/^[ |]*(($1) .*)/\\1/p" <<< "$OUT"; }
+# turns_on UNIT: prints what setup says about turning it on.
+turns_on() { grep -F -- "$1" <<< "${OUT##*"$DONE"}" | sed -n 's/.*To turn it on: //p' | head -n 1; }
+break_unit() {
+    install -d "$UNITS/$1.d"
+    printf '[Service]\nExecStartPre=/bin/false\n' > "$UNITS/$1.d/broken.conf"
+    systemctl daemon-reload
+}
+repair_unit() {
+    rm "${UNITS:?}/$1.d/broken.conf"
+    systemctl daemon-reload
+    systemctl reset-failed "$1" || true
+}
+
 # As if the timer had last run three days ago, so that it catches up as soon as it starts.
 purge_is_due() {
     install -d /var/lib/systemd/timers
@@ -123,19 +151,11 @@ units_that_are_off() {
 # Stopped between installing the units and enabling them, setup must not take them for units that the owner turned off.
 killed_before_they_are_on() {
     echo '-- killed before the missing units are on'
-    local pid code=0 unit
+    local unit
     systemctl disable --now emailsquire-schedule.timer emailsquire-maildir.timer
     rm "${UNITS:?}/emailsquire-schedule.timer" "${UNITS:?}/emailsquire-maildir.timer"
     systemctl daemon-reload
-    setsid "$RELEASE_DIR/scripts/emailsquire-setup" --yes < /dev/null &> "$STATE_DIR/killed-run" &
-    pid=$!
-    until grep -q 'Checking the installation with doctor' "$STATE_DIR/killed-run"; do
-        kill -0 "$pid" || fail "$(< "$STATE_DIR/killed-run")"
-        sleep 0.02
-    done
-    kill -9 -- "-$pid"
-    wait "$pid" 2> /dev/null || code=$?
-    assert_eq 137 "$code"
+    killed_when 'Checking the installation with doctor'
     assert_eq 'disabled inactive' "$(states_of emailsquire-schedule.timer)"
     finishes
     for unit in emailsquire-schedule.timer emailsquire-maildir.timer; do
@@ -151,7 +171,88 @@ killed_before_they_are_on() {
     systemctl enable --now emailsquire-schedule.timer
 }
 
+# Whoever removes only the file leaves the link that turns the timer on. With the file back it would start with the server.
+links_are_left() {
+    echo '-- the file of the purge timer is gone, but not the links to it'
+    systemctl enable "$PURGE"
+    install -d "$UNITS/multi-user.target.requires"
+    ln -s "$UNITS/$PURGE" "$UNITS/multi-user.target.requires/$PURGE"
+    rm "${UNITS:?}/${PURGE:?}"
+    systemctl daemon-reload
+    assert_eq 'not-found inactive' "$(states_of "$PURGE")"
+    purge_is_due
+    run --dry-run
+    says "$UNITS/timers.target.wants/$PURGE" "$UNITS/multi-user.target.requires/$PURGE"
+    killed_when "Installing EmailSquire's units"
+    finishes
+    assert_eq 'disabled inactive' "$(states_of "$PURGE")"
+    [[ -z "$(find "$UNITS" -mindepth 2 -name "$PURGE")" ]] || fail 'a link is left'
+
+    echo '-- a file that was removed while the timer ran'
+    touch "/var/lib/systemd/timers/stamp-$PURGE"
+    systemctl enable --now "$PURGE"
+    rm "${UNITS:?}/${PURGE:?}"
+    finishes
+    assert_eq 'disabled inactive' "$(states_of "$PURGE")"
+    purge_is_due
+    on_host restart
+}
+
 # ---------------------------------------------------------------------------------------------------
+
+# Whether this is an installation that was there before is decided once. The database that setup makes does not change it.
+tables_are_gone() {
+    echo '-- the tables are gone, and the worker does not start'
+    local modes
+    chmod 0711 /var/lib/emailsquire /opt/emailsquire/releases
+    modes="$(stat -c '%n %a' /var/lib/emailsquire /opt/emailsquire/releases "$TRASH_DIR")"
+    systemctl disable --now emailsquire-dkim.timer
+    as_it_was() {
+        assert_eq 'disabled inactive' "$(states_of "$PURGE")"
+        assert_eq 'disabled inactive' "$(states_of emailsquire-dkim.timer)"
+        assert_eq "$modes" "$(stat -c '%n %a' /var/lib/emailsquire /opt/emailsquire/releases "$TRASH_DIR")"
+        archive_is_there
+    }
+    mariadb -e 'DROP DATABASE emailsquire'
+    systemctl enable emailsquire-queue.service
+    systemctl stop emailsquire-queue.service
+    break_unit emailsquire-queue.service
+    stops 1 run
+    as_it_was
+    cp -a "$RELEASE_DIR" /opt/emailsquire/releases/other
+    (
+        RELEASE_DIR=/opt/emailsquire/releases/other
+        refused /opt/emailsquire/releases/by-hand --upgrade
+    )
+    repair_unit emailsquire-queue.service
+    finishes
+    as_it_was
+
+    echo '-- the tables are gone, and setup is killed after it has made the database'
+    mariadb -e 'DROP DATABASE emailsquire'
+    killed_when 'Creating the tables in emailsquire'
+    finishes
+    as_it_was
+
+    echo '-- other signs of an installation'
+    # shellcheck disable=SC2016 # the inner shell expands it
+    counts_as() { library 'detect_install; echo "$TAKES_OVER"'; assert_eq "$1" "$OUT"; }
+    cp -p "$STATE_FILE" "$STATE_DIR/state"
+    mv "$ENV_FILE" "$STATE_DIR/env"
+    counts_as yes
+    rm "$STATE_FILE"
+    counts_as yes
+    printf 'state=setup-started\ntakes_over=no\n' > "$STATE_FILE"
+    mv "$STATE_DIR/env" "$ENV_FILE"
+    counts_as no
+    printf 'state=setup-started\nschema_created=1\n' > "$STATE_FILE"
+    counts_as yes
+    printf 'takes_over=no\n' > "$STATE_FILE"
+    counts_as yes
+    cp -p "$STATE_DIR/state" "$STATE_FILE"
+    rm -r /opt/emailsquire/releases/other
+    systemctl enable --now emailsquire-dkim.timer
+}
 
 # Tables with people's data are changed only by an upgrade, which makes a copy of them first.
 migrations() {
@@ -227,31 +328,177 @@ another_php_fpm() {
     assert_console_works
 
     echo '-- with the commands that it gives'
-    commands="$(sed -nE 's/^ *((cp|systemctl) .*)/\1/p' <<< "$OUT")"
+    commands="$(commands 'cp|systemctl')"
     indent <<< "$commands"
-    bash -euc "$commands"
+    # Pasted into a terminal, they go on after a failure unless they say otherwise.
+    bash -c "cp() { return 1; }; $commands" || true
+    assert_console_works
+    bash -c "$commands"
     within_seconds 10 answers
     finishes
     assert_eq 'disabled inactive' "$(states_of console-fpm.service)"
     assert_eq 'enabled active' "$(states_of emailsquire-fpm.service)"
     assert_eq 3 "$(systemctl show --property=Nice --value emailsquire-fpm)"
     grep -q 'FPM of the owner' "$UNITS/emailsquire-fpm.service" || fail 'the unit is not the one of the owner'
+
+    echo '-- and the name that setup knows is masked'
+    systemctl disable --now emailsquire-fpm.service
+    mv "$UNITS/emailsquire-fpm.service" "$UNITS/console-fpm.service"
+    systemctl mask emailsquire-fpm.service
+    systemctl daemon-reload
+    systemctl enable --now console-fpm.service
+    within_seconds 10 answers
+    refused console-fpm.service 'systemctl unmask emailsquire-fpm.service'
+    bash -c "$(commands 'cp|systemctl')"
+    within_seconds 10 answers
+    finishes
+    assert_eq 'disabled inactive' "$(states_of console-fpm.service)"
+    assert_eq 'enabled active' "$(states_of emailsquire-fpm.service)"
+}
+
+# What ran before a run that fails goes on, and is enabled only if it was.
+failed_start() {
+    echo '-- the worker does not start, and PHP-FPM ran without being enabled'
+    systemctl disable emailsquire-fpm.service
+    systemctl stop emailsquire-schedule.timer
+    break_unit emailsquire-queue.service
+    sed -i 's/^running=.*/running=x/' "$STATE_FILE"
+    systemctl enable emailsquire-queue.service
+    stops 1 run
+    says emailsquire-queue.service 'goes on serving the console'
+    assert_console_works
+    assert_eq 'disabled active' "$(states_of emailsquire-fpm.service)"
+    assert_eq 'enabled inactive' "$(states_of emailsquire-schedule.timer)"
+    archive_is_there
+    repair_unit emailsquire-queue.service
+
+    echo '-- the same with a link to a file elsewhere, which systemctl disable would remove'
+    install -d /srv/units
+    systemctl disable --now emailsquire-fpm.service
+    mv "$UNITS/emailsquire-fpm.service" /srv/units/
+    systemctl link /srv/units/emailsquire-fpm.service
+    systemctl start emailsquire-fpm.service
+    break_unit emailsquire-queue.service
+    stops 1 run
+    assert_eq 'linked active' "$(states_of emailsquire-fpm.service)"
+    within_seconds 10 answers
+    repair_unit emailsquire-queue.service
+    rm /etc/systemd/system/emailsquire-fpm.service
+    mv /srv/units/emailsquire-fpm.service "$UNITS/"
+    systemctl daemon-reload
+    finishes
+    for unit in emailsquire-fpm.service emailsquire-schedule.timer emailsquire-queue.service; do
+        assert_eq "$unit enabled active" "$unit $(states_of "$unit")"
+    done
+}
+
+# systemd knows more than enabled and disabled. Each command that setup prints has to work, also after a restart.
+other_states() {
+    echo '-- units that are neither enabled nor disabled'
+    local unit command
+    systemctl disable --now "${OUR_UNITS[@]}"
+    sed -i '/^\[Install\]/,$d' "$UNITS/emailsquire-dkim.timer" "$UNITS/emailsquire-fpm.service"
+    install -d /srv/units
+    mv "$UNITS/emailsquire-maildir.timer" /srv/units/
+    rm "${UNITS:?}/emailsquire-schedule.timer"
+    systemctl link /srv/units/emailsquire-maildir.timer
+    systemctl mask emailsquire-schedule.timer
+    systemctl enable --runtime "$PURGE"
+    mv "$UNITS/emailsquire-queue.service" /srv/units/
+    systemctl daemon-reload
+    systemd-run --quiet --unit=emailsquire-queue.service --uid=emailsquire /usr/bin/sleep 9999
+    systemctl start emailsquire-fpm.service
+    assert_eq 'static linked masked enabled-runtime transient static' "$(for unit in emailsquire-dkim.timer emailsquire-maildir.timer \
+        emailsquire-schedule.timer "$PURGE" emailsquire-queue.service emailsquire-fpm.service; do state_of "$unit"; done | paste -s -d ' ')"
+    purge_is_due
+
+    finishes
+    assert_eq 'static inactive' "$(states_of emailsquire-dkim.timer)"
+    assert_eq 'linked inactive' "$(states_of emailsquire-maildir.timer)"
+    assert_eq 'masked inactive' "$(states_of emailsquire-schedule.timer)"
+    assert_eq 'enabled-runtime inactive' "$(states_of "$PURGE")"
+    assert_eq 'transient active' "$(states_of emailsquire-queue.service)"
+    assert_eq 'enabled active' "$(states_of emailsquire-fpm.service)"
+    [[ -L "$UNITS/multi-user.target.wants/emailsquire-fpm.service" ]] || fail 'PHP-FPM would not start with the server'
+    assert_not_contains "$OUT" 'emailsquire-dkim.timer is disabled'
+    assert_not_contains "${OUT%%Leave these off*}" $'\n    |   emailsquire-schedule.timer\n'
+    says 'The unit emailsquire-schedule.timer is masked' 'systemctl unmask emailsquire-schedule.timer'
+    changes_nothing finishes
+
+    for unit in emailsquire-dkim.timer emailsquire-maildir.timer emailsquire-queue.service; do
+        command="$(turns_on "$unit")"
+        echo "$unit: $command"
+        bash -euc "$command"
+        assert_eq "$unit enabled active" "$unit $(states_of "$unit")"
+    done
+    systemctl unmask emailsquire-schedule.timer
+    systemctl disable --runtime "$PURGE"
+    finishes
+    assert_eq 'enabled active' "$(states_of emailsquire-schedule.timer)"
+    assert_eq 'disabled inactive' "$(states_of "$PURGE")"
+
+    echo '-- PHP-FPM is masked'
+    systemctl disable --now emailsquire-fpm.service
+    mv "$UNITS/emailsquire-fpm.service" "$STATE_DIR/"
+    systemctl mask emailsquire-fpm.service
+    refused 'emailsquire-fpm.service is masked' 'systemctl unmask emailsquire-fpm.service'
+    bash -euc "$(commands systemctl)"
+    finishes
+    assert_eq 'enabled active' "$(states_of emailsquire-fpm.service)"
+
+    echo '-- PHP-FPM has no file of its own'
+    # shellcheck disable=SC2016 # the inner shell expands it
+    problems() { library 'detect_install; look_at_units; printf "%s\n" "${PROBLEMS[@]}"'; }
+    systemctl disable --now emailsquire-fpm.service
+    mv "$UNITS/emailsquire-fpm.service" "$UNITS/real-fpm.service"
+    systemctl daemon-reload
+    systemd-run --quiet --unit=emailsquire-fpm.service /usr/bin/sleep 9999
+    problems
+    says 'systemctl stop emailsquire-fpm.service' 'systemd cannot enable it'
+    systemctl stop emailsquire-fpm.service
+    ln -s "$UNITS/real-fpm.service" "$UNITS/emailsquire-fpm.service"
+    systemctl daemon-reload
+    problems
+    says 'only another name for real-fpm.service'
+    rm /etc/systemd/system/emailsquire-fpm.service
+    mv "$UNITS/real-fpm.service" "$UNITS/emailsquire-fpm.service"
+    systemctl daemon-reload
+    finishes
+}
+
+# The modes of an existing directory stay. One that is too tight would stop the run halfway, or the app.
+modes_of_the_owner() {
+    echo '-- directories that are closed to those who need them'
+    local directory tight=(/opt/emailsquire /etc/emailsquire /var/lib/emailsquire/storage /etc/rspamd/emailsquire "$TRASH_DIR")
+    chmod 0700 /opt/emailsquire /etc/emailsquire
+    chown root:root /var/lib/emailsquire/storage /etc/rspamd/emailsquire
+    chmod 0500 "$TRASH_DIR"
+    refused "${tight[@]}"
+    commands 'chown|chmod'
+    bash -euc "$(commands 'chown|chmod')"
+    finishes
+
+    echo '-- directories that are open to everybody'
+    chmod 0777 /etc/rspamd/emailsquire "$TRASH_DIR"
+    finishes
+    assert_eq '777 777' "$(stat -c %a /etc/rspamd/emailsquire "$TRASH_DIR" | paste -s -d ' ')"
+    for directory in /etc/rspamd/emailsquire "$TRASH_DIR"; do
+        assert_contains "${OUT%%Creating the user*}" "chmod o-w $directory"
+        assert_contains "${OUT##*"$DONE"}" "chmod o-w $directory"
+        chmod 0770 "$directory"
+    done
 }
 answers() { [[ "$(console /api/v1/me -o /dev/null -w '%{http_code}')" == 401 ]]; }
 
 # If our services do not start, the message says what visitors really get.
 says_what_visitors_get() {
     echo '-- PHP-FPM does not start'
-    install -d "$UNITS/emailsquire-fpm.service.d"
-    printf '[Service]\nExecStartPre=/bin/false\n' > "$UNITS/emailsquire-fpm.service.d/broken.conf"
-    systemctl daemon-reload
+    break_unit emailsquire-fpm.service
     sed -i 's/^running=.*/running=x/' "$STATE_FILE"
     stops 1 run
     says 'emailsquire-fpm.service' 'the console does not answer'
     assert_not_contains "$OUT" 'goes on serving'
-    rm /etc/systemd/system/emailsquire-fpm.service.d/broken.conf
-    systemctl daemon-reload
-    systemctl reset-failed emailsquire-fpm.service
+    repair_unit emailsquire-fpm.service
     finishes
 }
 
@@ -290,17 +537,29 @@ the_timer_deletes() {
     within_seconds 20 test ! -e "$ARCHIVE"
 }
 
-owner() {
+before_restart() {
     installed_by_hand
     units_that_are_off
     killed_before_they_are_on
+    links_are_left
+}
+
+after_restart() {
+    RELEASE_DIR=/opt/emailsquire/releases/by-hand
+    within_seconds 60 answers
+    assert_eq 'disabled inactive' "$(states_of "$PURGE")"
+    archive_is_there
+    tables_are_gone
     migrations
     other_places
     another_php_fpm
     says_what_visitors_get
+    failed_start
+    other_states
+    modes_of_the_owner
     grant_fails
     site_with_the_real_path
     assert_mail_works
     the_timer_deletes
 }
-run_parts owner
+run_parts before_restart after_restart

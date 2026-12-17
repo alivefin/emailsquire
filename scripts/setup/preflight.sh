@@ -25,7 +25,7 @@ PACKAGES=(
 
 # Results that the steps use.
 INSTALL_KIND=''       # new, resume or existing
-TAKES_OVER=no         # yes if there is an installation that was finished before: existing, or a run for it was stopped
+TAKES_OVER=no         # yes if there was an installation before setup began, whatever is missing of it: see detect_install
 MISSING_PACKAGES=()
 REVOKE_UPDATE_FROM=() # accounts with the old table-wide UPDATE on helper_tasks
 DNS_DOUBT=no          # yes if the console's name leads somewhere else
@@ -84,8 +84,21 @@ detect_install() {
     else
         INSTALL_KIND=new
     fi
-    if [[ "$INSTALL_KIND" == existing || ( "$INSTALL_KIND" == resume && "$(state_get schema_created)" == 0 ) ]]; then TAKES_OVER=yes; fi
+    # The first run decides this before it changes anything, and writes it down: afterwards nobody could tell what was there
+    # before. Without a decision, take it for an installation, because in one setup turns on and changes less.
+    if [[ "$state" == setup-started && "$(state_get takes_over)" == no ]]; then
+        TAKES_OVER=no
+    elif [[ "$(state_get takes_over)" == yes ]] || has_env || has_units; then
+        TAKES_OVER=yes
+    fi
     refuse_another_release
+}
+has_units() {
+    local unit
+    for unit in "${SERVICES[@]}"; do
+        if [[ -e "/etc/systemd/system/$unit" || -L "/etc/systemd/system/$unit" ]]; then return 0; fi
+    done
+    return 1
 }
 
 # To change to another release is an upgrade, which first makes a copy of the app's tables. Not for a new installation
@@ -422,6 +435,76 @@ check_users() {
         owned_by _rspamd /var/lib/rspamd/dkim || good=no
     fi
     if [[ "$good" == yes ]]; then passed 'mail directories and their owners'; fi
+}
+
+# Setup leaves the modes of directories that were there before, see make_directories. So an account may not get into one
+# that it needs, and everybody may be able to write in one.
+check_directories() {
+    local user accounts=() directory closed mode
+    [[ "$TAKES_OVER" == yes ]] || return 0
+    for user in emailsquire www-data vmail _rspamd; do
+        if limited getent passwd "$user" > /dev/null; then accounts+=("$user"); fi
+    done
+    # The first one that is closed hides those in it.
+    for directory in /opt/emailsquire /opt/emailsquire/releases "$RELEASE_DIR"; do
+        closed=''
+        for user in "${accounts[@]}"; do
+            if [[ -d "$directory" ]] && ! may_use "$user" "$directory" -x; then closed+="${closed:+, }$user"; fi
+        done
+        if [[ -n "$closed" ]]; then
+            closed_directory "$directory" "$closed" "chmod a+rx $directory"
+            break
+        fi
+    done
+    if [[ " ${accounts[*]} " == *' emailsquire '* ]]; then
+        if [[ -d /etc/emailsquire ]] && ! may_use emailsquire /etc/emailsquire -x; then
+            closed_directory /etc/emailsquire emailsquire 'chown root:emailsquire /etc/emailsquire' 'chmod 0750 /etc/emailsquire'
+        fi
+        if [[ -d /var/lib/emailsquire ]] && ! may_use emailsquire /var/lib/emailsquire -x; then
+            closed_directory /var/lib/emailsquire emailsquire 'chmod a+x /var/lib/emailsquire'
+        else
+            check_apps_directory /var/lib/emailsquire/storage
+            check_apps_directory /var/lib/emailsquire/cache -maxdepth 0
+        fi
+    fi
+    if [[ " ${accounts[*]} " == *' _rspamd '* && -d /etc/rspamd/emailsquire ]] \
+        && ! may_use _rspamd /etc/rspamd/emailsquire -r -w -x; then
+        closed_directory /etc/rspamd/emailsquire _rspamd 'chown root:_rspamd /etc/rspamd/emailsquire' 'chmod 0770 /etc/rspamd/emailsquire'
+    fi
+    # Setup makes it vmail's again, so only the owner's part of the mode counts.
+    if [[ -d "$TRASH_DIR" && ! -L "$TRASH_DIR" ]]; then
+        mode="$(stat -c %a "$TRASH_DIR")"
+        if (((8#$mode & 0700) != 0700)); then closed_directory "$TRASH_DIR" vmail "chmod u+rwx $TRASH_DIR"; fi
+    fi
+    for directory in /opt/emailsquire /opt/emailsquire/releases "$RELEASE_DIR" /etc/emailsquire /var/lib/emailsquire \
+        /var/lib/emailsquire/storage /var/lib/emailsquire/cache /etc/rspamd/emailsquire "$TRASH_DIR"; do
+        if [[ -d "$directory" ]] && mode="$(stat -c %a "$directory")" && (((8#$mode & 0002) != 0)); then
+            mode="Every account on this server can write in $directory (mode $mode). Setup leaves that as it is. To close it: chmod o-w $directory"
+            note "$mode"
+            TODO+=("$mode")
+        fi
+    done
+}
+# may_use USER DIRECTORY TEST...: each is an option of test, such as -x.
+may_use() {
+    local option
+    for option in "${@:3}"; do as_user "$1" test "$option" "$2" 2> /dev/null || return 1; done
+}
+# closed_directory DIRECTORY USERS COMMAND...
+closed_directory() {
+    problem "$1 is closed to accounts that need it: $2. Setup does not change the mode of a directory that was there before. Open it:
+$(printf '    %s\n' "${@:3}")"
+}
+# check_apps_directory DIRECTORY [FIND-OPTION...]: the app has to be able to write in it and in those below it.
+check_apps_directory() {
+    local closed
+    [[ -d "$1" ]] || return 0
+    # find fails as well where it may not look, and has printed that directory then.
+    closed="$(as_app find -H "$1" "${@:2}" -type d ! '(' -readable -writable -executable ')' -print -quit 2> /dev/null)" || true
+    [[ -n "$closed" ]] || return 0
+    problem "The app's account emailsquire cannot read and write in $(plain "$closed"). Give everything in $1 back to it:
+    chown -hR emailsquire:emailsquire $1
+    chmod -R u+rwX $1"
 }
 
 declare -A BROKEN=() # services whose configuration was not accepted, so that other checks need not repeat it
@@ -1537,8 +1620,9 @@ show_unit() { limited systemctl show --property="$1" --value -- "$2"; }
 
 # If PHP-FPM for the console runs in a unit with another name, ours cannot start beside it, and the directory of the socket
 # would go away with the one that fails.
+FPM_ELSEWHERE=no
 check_fpm_socket() {
-    local sockets pids pid unit units='' file commands new=/etc/systemd/system/emailsquire-fpm.service
+    local sockets pids pid unit units='' file state commands=() new=/etc/systemd/system/emailsquire-fpm.service
     if ! sockets="$(limited ss -xlnpH 2> /dev/null)" || [[ -z "$sockets" ]]; then
         unchecked "Who has PHP-FPM's socket for the console" 'ss -xlnp'
         return
@@ -1559,61 +1643,141 @@ check_fpm_socket() {
 Find the setting with grep -rl $FPM_SOCKET /etc/php /etc/systemd /etc/emailsquire, take it out of that service, and run setup again soon: meanwhile the console does not work."
         return
     fi
-    commands='systemctl daemon-reload'
-    if [[ -d "$file.d" && ! -e "$new.d" ]]; then commands="cp -a $file.d $new.d"$'\n'"$commands"; fi
-    if [[ ! -e "$new" ]]; then commands="cp -a $file $new"$'\n'"$commands"; fi
+    FPM_ELSEWHERE=yes
+    # Everything that can fail comes before the service is stopped, and each command runs only if the one before it worked.
+    state="$(limited systemctl is-enabled emailsquire-fpm.service 2> /dev/null)" || true
+    case "$state" in
+        masked) commands=('systemctl unmask emailsquire-fpm.service') ;;
+        masked-runtime) commands=('systemctl unmask --runtime emailsquire-fpm.service') ;;
+        # Another name for a unit cannot be enabled.
+        *) if [[ -L "$new" ]]; then commands=("rm $new"); fi ;;
+    esac
+    if ((${#commands[@]} > 0)) || [[ ! -e "$new" ]]; then commands+=("cp -a $file $new"); fi
+    if [[ -d "$file.d" && ! -e "$new.d" ]]; then commands+=("cp -a $file.d $new.d"); fi
+    commands+=('systemctl daemon-reload' 'systemctl enable emailsquire-fpm.service' "systemctl disable --now $unit")
     problem "PHP-FPM for the console runs as $unit. Setup knows it only as emailsquire-fpm.service, which could not start beside it, because both use $FPM_SOCKET.
 Give your unit that name. The console is away for a moment:
-$(plain_lines <<< "$commands" | sed 's/^/    /')
-    systemctl disable --now $unit
-    systemctl enable --now emailsquire-fpm.service"
+$(printf '    %s &&\n' "${commands[@]}")
+    systemctl start emailsquire-fpm.service
+If only the last one fails, go back with: systemctl disable emailsquire-fpm.service; systemctl enable --now $unit"
 }
 
-# Who runs the server may have turned a unit off, so setup only names it. UNITS_OFF has the reason for each: disabled,
-# stopped, or new if its file was missing. UNITS_MISSING are those that setup installs and turns on. They are in the
-# state file until they are on, so that the next run does not take them for units that somebody turned off.
+# Who runs the server may have turned a unit off, so setup only names it. UNITS_OFF has the reason for each: what
+# systemctl is-enabled says, stopped if it is enabled and does not run, or new if its file was missing. UNITS_MISSING
+# are those that setup installs and turns on. The state file names them and the new one until all is done, so that the
+# next run does not take them for units that somebody turned off.
 #
 # The timer that deletes mail is never turned on here, and not started either: it may catch up on it at once.
+# PURGE_LINKS are those that would turn it on as soon as its file is back.
 declare -A UNITS_OFF=()
 UNITS_MISSING=()
 PURGE_TIMER=emailsquire-maildir-purge.timer
+PURGE_LINKS=()
 look_at_units() {
     local unit state own
-    UNITS_OFF=() UNITS_MISSING=()
-    [[ "$TAKES_OVER" == yes ]] || return 0
+    UNITS_OFF=() UNITS_MISSING=() PURGE_LINKS=()
+    if [[ "$TAKES_OVER" == no ]]; then
+        # Somebody has masked it on purpose, also in a new installation.
+        for unit in "${SERVICES[@]}"; do
+            state="$(limited systemctl is-enabled -- "$unit" 2> /dev/null)" || true
+            if [[ "$state" == masked* ]]; then UNITS_OFF[$unit]="$state"; fi
+        done
+        check_fpm_unit "${UNITS_OFF[emailsquire-fpm.service]:-disabled}"
+        return 0
+    fi
     own=" $(state_get units) "
     for unit in "${SERVICES[@]}"; do
         # It exits with 1 for most of these.
         state="$(limited systemctl is-enabled -- "$unit" 2> /dev/null)" || true
         case "$state" in
-            enabled | enabled-runtime)
+            enabled)
                 if [[ "$unit" == "$PURGE_TIMER" && "$(show_unit ActiveState "$unit")" != active ]]; then UNITS_OFF[$unit]=stopped; fi
                 ;;
-            masked | masked-runtime) ;; # See find_units.
             not-found)
                 if [[ "$unit" == "$PURGE_TIMER" ]]; then UNITS_OFF[$unit]=new; else UNITS_MISSING+=("$unit"); fi
                 ;;
+            # It says so for a file that it cannot read, too.
             '') unchecked "Whether $unit is enabled" "systemctl is-enabled $unit" ;;
             *)
                 if [[ "$unit" == emailsquire-fpm.service ]]; then
-                    note "$unit is disabled. Setup enables it, because the console does not work without it."
-                elif [[ "$unit" != "$PURGE_TIMER" && "$own" == *" $unit "* ]]; then
-                    UNITS_MISSING+=("$unit")
+                    check_fpm_unit "$state"
+                elif [[ "$state" == disabled && "$own" == *" $unit "* ]]; then
+                    if [[ "$unit" == "$PURGE_TIMER" ]]; then UNITS_OFF[$unit]=new; else UNITS_MISSING+=("$unit"); fi
                 else
-                    UNITS_OFF[$unit]=disabled
+                    UNITS_OFF[$unit]="$state"
                 fi
                 ;;
         esac
     done
+    if [[ "${UNITS_OFF[$PURGE_TIMER]:-}" == new ]]; then
+        mapfile -t PURGE_LINKS < <(find /etc/systemd/system /run/systemd/system -mindepth 2 -maxdepth 2 -type l \
+            '(' -name "$PURGE_TIMER" -o -lname "$PURGE_TIMER" -o -lname "*/$PURGE_TIMER" ')' \
+            '(' -path '*.wants/*' -o -path '*.requires/*' -o -path '*.upholds/*' ')' 2> /dev/null)
+    fi
 }
+
+# check_fpm_unit STATE: the one unit that setup turns on whatever its state is, because the console needs it. It refuses
+# where that cannot work.
+check_fpm_unit() {
+    local unit=emailsquire-fpm.service id
+    if [[ "$FPM_ELSEWHERE" == yes ]]; then return 0; fi
+    case "$1" in
+        masked | masked-runtime)
+            problem "$unit is masked, and the console does not work without it. Unmask it, and setup enables it:
+    $(unmask_command "$unit" "$1")"
+            ;;
+        transient)
+            problem "$unit was started with systemd-run or in a similar way, so it is gone after a restart, and systemd cannot enable it. Setup has a unit of its own for it. Stop yours and run setup again soon: meanwhile the console does not work.
+    systemctl stop $unit"
+            ;;
+        alias)
+            id="$(show_unit Id "$unit")" || id=''
+            problem "$unit is only another name for $(plain "${id:-another unit}"), which systemd cannot enable under this name. Setup has a unit of its own for it. Disable yours and remove the link /etc/systemd/system/$unit, then run setup again soon: meanwhile the console does not work."
+            ;;
+        disabled) if [[ "$TAKES_OVER" == yes ]]; then note "$unit is disabled. Setup enables it, because the console does not work without it."; fi ;;
+        *) note "$unit does not start with the server ($(plain "$1")). Setup makes it do so, because the console does not work without it." ;;
+    esac
+}
+# unmask_command UNIT STATE
+unmask_command() { if [[ "$2" == masked-runtime ]]; then echo "systemctl unmask --runtime $1"; else echo "systemctl unmask $1"; fi; }
+
+# target_of UNIT: which target starts it with the server.
+target_of() { if [[ "$1" == *.timer ]]; then echo timers.target; else echo multi-user.target; fi; }
 
 # about_unit_off UNIT: what is not done without it, and how to turn it on.
 about_unit_off() {
-    local start="systemctl enable --now $1" why="$1 is disabled, so setup leaves it off."
-    case "${UNITS_OFF[$1]}" in
+    local start="systemctl enable --now $1" why="$1 is disabled, so setup leaves it off." state="${UNITS_OFF[$1]}" id
+    case "$state" in
         stopped) start="systemctl start $1" why="$1 is enabled, but it was stopped, so setup does not start it. It starts with the server." ;;
-        new) why="$1 was missing. Setup installs it and leaves it off." ;;
+        new)
+            why="$1 was missing. Setup installs it and leaves it off."
+            if ((${#PURGE_LINKS[@]} > 0)); then
+                why+=" Links to it were left, which would turn it on with the next start of the server. Setup removes them: $(plain "$(joined "${PURGE_LINKS[@]}")")."
+            fi
+            ;;
+        masked | masked-runtime)
+            why="The unit $1 is masked, so setup does not start it."
+            start="$(unmask_command "$1" "$state"), then run setup again."
+            ;;
+        linked | linked-runtime) why="$1 is a link to a file in another place and is not enabled, so setup leaves it off." ;;
+        enabled-runtime) why="$1 is enabled only until the next restart of the server. Setup leaves that as it is." ;;
+        static | indirect)
+            why="$1 has nothing in its file that says when it starts ([Install]), so systemctl enable does nothing for it. Setup leaves it as it is."
+            start="systemctl add-wants $(target_of "$1") $1 && systemctl start $1"
+            ;;
+        transient)
+            why="$1 was started with systemd-run or in a similar way, so it is gone after a restart. Setup leaves it as it is."
+            start="systemctl stop $1 && systemctl enable --now $1"
+            ;;
+        generated) why="$1 comes from a program that makes units, and is not enabled, so setup leaves it off." ;;
+        alias)
+            id="$(show_unit Id "$1")" || id=''
+            if [[ ! "$id" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]]; then id='that unit'; fi
+            why="$1 is only another name for $id, which setup leaves as it is."
+            start="systemctl enable --now $id"
+            ;;
     esac
+    if [[ "$state" != stopped && "$(show_unit ActiveState "$1")" == active ]]; then why+=' It runs now.'; fi
     case "$1" in
         emailsquire-queue.service) why+=' Without it, no mail of the console is sent, such as invitations and password links, and DNS is not checked.' ;;
         emailsquire-dkim.timer) why+=' Without it, no DKIM key is created, activated or retired, whatever is done in the console.' ;;
@@ -1633,6 +1797,7 @@ preflight() {
     check_maintenance
     check_packages
     check_users
+    check_directories
     check_services
     check_env
     check_doveadm
