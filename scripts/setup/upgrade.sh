@@ -564,15 +564,16 @@ check_before_going_back() {
         "   grep -qsx upgrade_run=$RUN $STATE_FILE || no 'Nothing was changed: the upgrade has gone on since these commands were printed, or it is another one. This prints those that fit now:' '    $again --dry-run'")
     if [[ "$MIGRATION" != none ]]; then
         lines+=("   grep -qsx upgrade_id=$ID $MAINTENANCE || no 'Nothing was changed: $MAINTENANCE, which keeps EmailSquire off, is missing or was made by somebody else. The copy of the database lacks what EmailSquire has written since. If it has not run, or if that may be lost, put the file back and begin again:' '    $(put_marker_back)'"
-            "   systemctl is-active -q ${SERVICES[*]} && no 'Nothing was changed: some of EmailSquire runs. Stop it and begin again:' '    systemctl stop ${SERVICES[*]}'"
+            "   systemctl is-active ${SERVICES[*]} ${JOBS[*]} | grep -qvxE 'inactive|failed' && no 'Nothing was changed: some of EmailSquire runs, or one of its background jobs is at work. Stop EmailSquire, wait until systemctl list-units --state=active,activating emailsquire-\\* shows nothing, and begin again:' '    systemctl stop ${SERVICES[*]}'"
             "   tail -n 1 $(dump_file) 2> /dev/null | grep -q '^-- Dump completed' || no 'Nothing was changed: the copy of the database, $(dump_file), is missing or not complete. Put it back from your own backups and begin again.'"
             "   there=\$(mariadb -NBe \"SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '$APP_SCHEMA'\") || no 'Nothing was changed: MariaDB did not answer. Look at journalctl -u mariadb, then begin again.'"
             "   if [ \"\$there\" != 0 ]; then"
             "     saved=$DUMP/saved-\$(date +%Y%m%d-%H%M%S-%N).sql"
             "     [ \$(df --output=avail -B 1 $DUMP | tail -n 1) -gt \$((2 * \$(stat -c %s $(dump_file)) + 16777216)) ] || no 'Nothing was changed: there may not be enough room in $BACKUP_ROOT to save the database as it is now. Make room there and begin again.'"
             "     (umask 077 && ${DUMP_COMMAND[*]} $APP_SCHEMA > \$saved.new) && tail -n 1 \$saved.new | grep -q '^-- Dump completed' && sync \$saved.new && mv -T \$saved.new \$saved && sync $DUMP || { rm -f \$saved.new; no 'Nothing was changed: the database as it is now could not be saved, and without that it is not replaced. See what is said above, and begin again.'; }"
-            "     echo \"The database was saved as it is now. If anything was written since the copy was made, it is in here: \$saved\""
-            "   fi")
+            "   fi"
+            "   kept=\$(ls -1 $DUMP/saved-*.sql 2> /dev/null | sed 's/^/    /')"
+            "   [ -z \"\$kept\" ] || printf '%s\\n' 'The database was saved as it was each time before the copy was put back. If anything was written since that copy was made, it is in here:' \"\$kept\"")
     fi
     if [[ -n "$own" ]]; then
         lines+=(" elif grep -qsx upgrade_id=$own $MAINTENANCE; then"
@@ -612,7 +613,7 @@ leave_upgrade() {
             text='The upgrade was stopped before it changed anything. '
         fi
         complain '' "$text$(what_runs)"
-        if [[ "$OPEN" == yes || "$WAY" == back ]]; then say_saved "$DUMP" >&2; fi
+        say_saved "$DUMP" >&2
         return 0
     fi
     # The signal may have come between a line of the state and the variable for it.
@@ -648,6 +649,8 @@ start_old_version() {
         complain '' "The upgrade was stopped before it changed the database. $(from_name) is in use again, but these did not start: ${failing//$'\n'/ }$left
 Look at journalctl -u $(head -n 1 <<< "$failing")"
     fi
+    # An earlier run may have saved the database before it put the copy back.
+    say_saved "$DUMP" >&2
 }
 
 # let_it_run [KEY VALUE...]: takes the marker away, so that EmailSquire can run. First the state says that the copy of the

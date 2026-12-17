@@ -16,6 +16,7 @@ FPM=emailsquire-fpm.service
 WORKER=emailsquire-queue.service
 PURGE=emailsquire-maildir-purge.timer
 DKIM=emailsquire-dkim.timer
+JOB=emailsquire-dkim.service
 BACK='Or go back to'
 
 # fails_off: the upgrade to RELEASE_DIR fails in the middle of its migration.
@@ -171,7 +172,22 @@ pasted_after_a_row() {
     is_off
     has_row moved@example.org
     assert_eq emailsquire.sql "$(ls "${DUMP%/*}")"
-    echo '-- and then it can'
+    echo '-- a background job is at work'
+    mv "$MAINTENANCE" "$STATE_DIR/marker"
+    install -d "$UNITS/$JOB.d"
+    printf '[Service]\nExecStart=\nExecStart=/bin/sleep 600\n' > "$UNITS/$JOB.d/test.conf"
+    systemctl daemon-reload
+    systemctl start --no-block "$JOB"
+    mv "$STATE_DIR/marker" "$MAINTENANCE"
+    refused_paste "$commands" 'Nothing was changed' 'background job'
+    systemctl stop "$JOB"
+    rm -r "${UNITS:?}/${JOB:?}.d"
+    systemctl daemon-reload
+    echo '-- and then it can, but the commands are stopped once the database is dropped'
+    paste_in "$(sed '/^mariadb < /,$d' <<< "$commands") true"
+    assert_eq 0 "$RC"
+    saved_has moved one two
+    echo '-- and pasted again'
     paste_in "$commands"
     assert_eq 0 "$RC"
     saved_has moved one two
@@ -561,6 +577,10 @@ in_parts() {
     assert_eq 0 "$RC"
     assert_eq '2 3 4 5 6' "$(cd "$all" && printf '%s\n' */saved-1.sql | tr -dc '2-9\n' | paste -s -d ' ')"
     [[ ! -e "$all/upgrade-v1" ]] || fail 'the oldest one is still there'
+    echo '-- the old version is started again, and the database that was saved in an earlier run is named'
+    library "LOG_FILE=/dev/null DUMP=$all/upgrade-v6 START=(); let_it_run() { :; }; choose_units() { :; }; end_state() { :; }
+        set +e; start_old_version"
+    says 'stopped before it changed the database' "$all/upgrade-v6/saved-1.sql"
 }
 
 after_v0_2_0() {
