@@ -790,6 +790,21 @@ list_sites() {
 # is_loopback ADDRESS:PORT, as Apache prints it: only the server itself can connect to it.
 is_loopback() { [[ "$1" == 127.* || "$1" == '[::1]:'* ]]; }
 
+# a2ensite links to ../sites-available, and setup to ../mods-available. If sites-enabled or mods-enabled is a link, the
+# dots mean the directory that has the real one.
+check_apache_links() {
+    local kind enabled available
+    [[ -d "$APACHE_DIR/sites-enabled" && -d "$APACHE_DIR/mods-enabled" ]] || return 0 # reported above
+    for kind in sites mods; do
+        enabled="$APACHE_DIR/$kind-enabled" available="$APACHE_DIR/$kind-available"
+        if [[ "$enabled/../$kind-available" -ef "$available" ]]; then continue; fi
+        enabled="$(realpath "$enabled")"
+        problem "$APACHE_DIR/$kind-enabled is really $(plain "$enabled"). What is enabled there is a link to ../$kind-available, which does not lead to $available from there. So setup could not enable what the console needs.
+Make it lead there, if there is nothing at that place yet:
+$(plain_lines <<< "    ln -sT $available $(printf '%q' "${enabled%/*}/$kind-available")")"
+    done
+}
+
 # Looks for other sites that answer for the console's name, or that keep visitors from it.
 check_site_name() {
     local address kind name file ours='' used=() bound=() before="${#PROBLEMS[@]}"
@@ -846,8 +861,7 @@ list_sites_with_ours() {
     local copy="$WORK_DIR/apache2" dump='' port
     SITES_WITH_OURS=''
     make_work_dir
-    # A link could lead back to the real directory, where nothing may be written now.
-    if copy_apache && [[ ! -L "$copy" && ! -L "$copy/sites-enabled" ]]; then
+    if copy_apache && rm -f "$copy/sites-enabled/${SITE_LINK##*/}"; then
         for port in 80 443; do
             printf '<VirtualHost *:%s>\nServerName emailsquire-setup.invalid\n</VirtualHost>\n' "$port"
         done > "$copy/sites-enabled/${SITE_LINK##*/}"
@@ -1445,6 +1459,7 @@ preflight() {
     check_doveadm
     check_selector_map
     check_web_ports
+    check_apache_links
     check_site_name
     check_certificate
     check_dns

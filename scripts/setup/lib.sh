@@ -724,6 +724,26 @@ make_work_dir() {
 }
 remove_work_dir() { rm -rf "$WORK_DIR"; }
 
+# copy_config DIRECTORY COPY NAME...: copies a service's configuration to COPY. Setup writes and removes files only in
+# COPY itself and in its directories NAME, so those are never links there: through one, the real files would change.
+# Files can still be links. So whoever writes one in COPY removes the old one first.
+copy_config() {
+    local from="$1" copy="$2" name link target
+    shift 2
+    # With the dot it is the directory, even if its path is a link.
+    cp -a "$from/." "$copy" || return 1
+    for name in "$@"; do
+        [[ -L "$copy/$name" ]] || continue
+        rm "$copy/$name" && cp -a "$from/$name/." "$copy/$name" || return 1
+    done
+    # A relative link to something outside of DIRECTORY, such as ../../phpmyadmin/apache.conf, leads nowhere from here.
+    while IFS= read -r -d '' link; do
+        target="$from/${link#"$copy/"}"
+        [[ -e "$target" ]] || continue
+        target="$(realpath "$target")" && ln -sfn "$target" "$link" || return 1
+    done < <(find "$copy" -xtype l -print0)
+}
+
 # known_change FILE SERVICE: replace_live changes these and no others, so recover_pending accepts no others.
 known_change() {
     case "$2 $1" in
@@ -785,7 +805,9 @@ disable_modules() {
     sync "$dir/mods-enabled"
 }
 
-copy_apache() { cp -a "$APACHE_DIR" "$WORK_DIR/apache2" 2>> "${LOG_FILE:-/dev/null}"; }
+copy_apache() {
+    copy_config "$APACHE_DIR" "$WORK_DIR/apache2" sites-available sites-enabled mods-enabled 2>> "${LOG_FILE:-/dev/null}"
+}
 # Whether Apache accepts the copy in WORK_DIR. Prints what it says.
 test_apache_copy() { limited env -i PATH="$PATH" APACHE_CONFDIR="$WORK_DIR/apache2" apache2ctl -t 2>&1; }
 

@@ -132,7 +132,8 @@ step_fail2ban() {
     fi
 
     make_work_dir
-    cp -a /etc/fail2ban "$WORK_DIR/fail2ban"
+    copy_config /etc/fail2ban "$WORK_DIR/fail2ban" filter.d jail.d 2>> "$LOG_FILE" \
+        || die "The settings of fail2ban could not be copied for a check, so nothing was changed there. See the end of $LOG_FILE. $(console_state) When the cause is fixed, run setup again."
     for name in "${FAIL2BAN_FILES[@]}"; do
         copy_effective "/etc/fail2ban/$name" "$(< "$RELEASE_DIR/deploy/fail2ban/$name")" "$WORK_DIR/fail2ban/$name"
     done
