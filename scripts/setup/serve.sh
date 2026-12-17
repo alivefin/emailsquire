@@ -122,11 +122,13 @@ named_in() {
         '(' -type l '(' -name "$1" -o -lname "$1" -o -lname "*/$1" ')' -o -type f -exec grep -qF -e "$1" '{}' ';' ')' -print 2> /dev/null || true
 }
 prove_purge_is_off() {
-    local state active unit found starters='' files='' removed=() what advice
+    local state active unit file found starters='' files='' removed=() undone='' what advice
     state="$(limited systemctl is-enabled "$PURGE_TIMER" 2> /dev/null)" || true
     active="$(show_unit ActiveState "$PURGE_TIMER")" || active=''
     what="systemd calls it '$(plain "${state:-unknown}")' and '$(plain "${active:-unknown}")'"
     for unit in "$PURGE_TIMER" "$PURGE_SERVICE"; do
+        # While the service was there, its starters were the owner's business, and they still are.
+        if [[ "$unit" == "$PURGE_SERVICE" && " ${PURGE_MISSING[*]} " != *" $unit "* ]]; then continue; fi
         found="$(starters_of "$unit")" || found='something that systemctl show does not name'
         if [[ -n "$found" ]]; then what+=", and $(plain "${found//$'\n'/, }") would start $unit"; fi
         starters+="$found"
@@ -137,11 +139,14 @@ prove_purge_is_off() {
     # Without them nothing can be deleted, as before.
     (limited systemctl stop "$PURGE_TIMER") >> "$LOG_FILE" 2>&1 || true
     for unit in "${PURGE_MISSING[@]:-$PURGE_TIMER}"; do
-        if [[ -f "/etc/systemd/system/$unit" && ! -L "/etc/systemd/system/$unit" ]]; then
-            rm -f "/etc/systemd/system/$unit"
+        # Not one that the owner has put there since.
+        file="/etc/systemd/system/$unit"
+        if [[ -f "$file" && ! -L "$file" ]] && is_unmodified "$file" "$(file_state "$file")"; then
+            rm -f "$file"
             removed+=("$unit")
         fi
     done
+    if ((${#removed[@]} > 0)); then undone=", so setup has removed again what it had installed for it: $(joined "${removed[@]}")"; fi
     run 'Telling systemd about the units' limited systemctl daemon-reload
     forget_purge_failure
     files="$(grep . <<< "$files" | sort -u)" || files=''
@@ -150,7 +155,7 @@ prove_purge_is_off() {
     else
         advice="Run setup again. If this stays, find out what starts it: systemctl status $PURGE_TIMER; journalctl -u $PURGE_TIMER"
     fi
-    die "Setup wanted to leave $PURGE_TIMER off, but $what. It deletes old mail of deleted mailboxes, so setup has removed again what it had installed for it: $(joined "${removed[@]:-nothing}").
+    die "Setup wanted to leave $PURGE_TIMER off, but $what. It deletes old mail of deleted mailboxes$undone.
 $advice
 $(console_state)"
 }
