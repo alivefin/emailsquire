@@ -187,16 +187,17 @@ old_trash() {
     local trash=/var/vmail/.emailsquire-trash drop_in=/etc/systemd/system/emailsquire-maildir-purge.service.d/owner.conf
     # looks EXPECTED [COMMANDS]: EXPECTED is whether something is there, where, and after how many days it is deleted.
     looks() {
-        assert_eq "$1" "$(bash -c "set -Eeuo pipefail; RELEASE_DIR=$RELEASE_DIR
+        assert_eq "$1" "$("${as_root[@]}" bash -c "set -Eeuo pipefail; RELEASE_DIR=$RELEASE_DIR
             for part in lib preflight steps serve; do . $RELEASE_DIR/scripts/setup/\$part.sh; done
             ${2:-}"'
-            detect_install; echo "$OLD_TRASH $PURGE_TRASH $PURGE_DAYS"' 2>&1)"
+            detect_install; echo "$OLD_TRASH ${PURGE_TRASHES[*]} $PURGE_DAYS"' 2>&1)"
     }
     purge_with() { printf '[Service]\nExecStart=\nExecStart=/usr/bin/php /opt/emailsquire/current/helpers/maildir.php purge %s\n' "$1" > "$drop_in"; }
+    local as_root=(env)
     looks "no $trash 30"
     install -d -o vmail -g vmail -m 0700 "$trash"
     looks "no $trash 30"
-    looks "yes $trash 30" 'limited() { [[ "$1" != find ]] && "$@"; }'
+    looks "yes $trash 30" 'limited() { return 1; }; as_user() { return 1; }'
     touch "$trash/.anything"
     looks "yes $trash 30"
     unchanged 0 setup --dry-run
@@ -210,11 +211,26 @@ old_trash() {
     looks 'yes /srv/trash 7'
     purge_with '--mail-root=/srv/mail'
     looks 'no /srv/mail/.emailsquire-trash 30'
+    # systemd runs every command, until an empty one takes them back.
+    printf 'ExecStart=/usr/bin/php /opt/emailsquire/current/helpers/maildir.php purge --trash-dir=/srv/empty --retention-days=9\n' >> "$drop_in"
+    looks 'no /srv/mail/.emailsquire-trash /srv/empty '
+    touch /srv/mail/.emailsquire-trash/.anything
+    looks 'yes /srv/mail/.emailsquire-trash /srv/empty '
+    printf 'ExecStart=\nExecStart=/usr/bin/php /opt/emailsquire/current/helpers/maildir.php purge --trash-dir=/srv/empty\n' >> "$drop_in"
+    looks 'no /srv/empty 30'
+    printf 'ExecStartPre=/usr/local/bin/purge\n' >> "$drop_in"
+    looks 'yes  '
     # Where that is cannot be told.
     purge_with '"--trash-dir=/srv/my trash"'
-    looks 'yes  30'
+    looks 'yes  '
+    purge_with '$TRASH_OPTION'
+    looks 'yes  '
+    purge_with '--trash-dir=/srv/empty ; /usr/local/bin/purge'
+    looks 'yes  '
+    purge_with '--trash-dir=/srv/../srv/empty'
+    looks 'yes  '
     purge_with '--trash-dir=%h/trash'
-    looks 'yes  30'
+    looks 'yes  '
     unchanged 0 setup --dry-run
     says 'setup cannot tell in which directory emailsquire-maildir-purge.service deletes'
     printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/purge\n' > "$drop_in"
@@ -223,6 +239,23 @@ old_trash() {
     touch "$trash"
     looks "yes $trash 30"
     rm "$trash"
+
+    # On a network file system root may see less than vmail. "Not there" counts only if somebody can see that.
+    local mode owner
+    mode="$(stat -c %a /var/vmail)" owner="$(stat -c %U:%G /var/vmail)"
+    as_root=(setpriv --inh-caps=-all '--bounding-set=-dac_override,-dac_read_search')
+    chmod 0700 /var/vmail
+    if "${as_root[@]}" ls /var/vmail &> /dev/null; then fail 'root can see everything'; fi
+    looks "no $trash 30"
+    install -d -o vmail -g vmail -m 0700 "$trash"
+    looks "no $trash 30"
+    touch "$trash/.anything"
+    looks "yes $trash 30"
+    rm -r "$trash"
+    chown _rspamd /var/vmail
+    looks "yes $trash 30"
+    chown "$owner" /var/vmail
+    chmod "$mode" /var/vmail
 }
 
 # apt_answers LINE: from here on apt-get installs nothing. It says LINE when it has to simulate.

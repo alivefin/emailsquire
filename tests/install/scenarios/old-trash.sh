@@ -10,6 +10,15 @@ installs() {
     RELEASE_DIR="$(extract_release)"
     delete_john
     make_archive
+
+    echo '-- an earlier installation was removed by hand, while its timer ran'
+    cp "$RELEASE_DIR"/deploy/systemd/emailsquire-maildir-purge.* /etc/systemd/system/
+    systemctl daemon-reload
+    purge_is_not_due
+    systemctl enable --now "$PURGE"
+    rm "/etc/systemd/system/${PURGE:?}" "/etc/systemd/system/${PURGE_SERVICE:?}"
+    systemctl daemon-reload
+    assert_eq 'not-found failed' "$(states_of "$PURGE")"
     purge_is_due
 
     completes run_setup "${SETUP_OPTIONS[@]}"
