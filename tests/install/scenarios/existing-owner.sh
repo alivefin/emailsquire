@@ -336,6 +336,35 @@ purge_is_pulled_in() {
     systemctl daemon-reload
     finishes
     purge_stays_off
+
+    echo '-- the owner has deleted only the timer, and starts the service with one of their own'
+    printf '[Timer]\nOnCalendar=yearly\nUnit=%s\n[Install]\nWantedBy=timers.target\n' "$PURGE_SERVICE" > "$UNITS/owner.timer"
+    rm "${UNITS:?}/${PURGE:?}"
+    systemctl daemon-reload
+    systemctl enable --now owner.timer
+    finishes
+    purge_stays_off
+    assert_eq 'enabled active' "$(states_of owner.timer)"
+    systemctl disable --now owner.timer
+    rm "${UNITS:?}/owner.timer"
+    systemctl daemon-reload
+
+    echo '-- the owner puts the timer back after a run that had to stop'
+    rm "${UNITS:?}/${PURGE:?}"
+    install -d "${drop_in%/*}"
+    printf '[Unit]\nWants=%s\n' "$PURGE" > "$drop_in"
+    systemctl daemon-reload
+    stops 1 run
+    printf '[Timer]\nOnCalendar=yearly\n# mine\n[Install]\nWantedBy=timers.target\n' > "$UNITS/$PURGE"
+    systemctl daemon-reload
+    stops 1 run
+    says timers.target "$drop_in"
+    grep -qx '# mine' "$UNITS/$PURGE" || fail "the owner's timer is gone"
+    assert_not_contains "${OUT##*error: }" 'removed again'
+    rm -r "${drop_in%/*}" "${UNITS:?}/${PURGE:?}"
+    systemctl daemon-reload
+    finishes
+    purge_stays_off
 }
 
 # The last state before the server really restarts.
