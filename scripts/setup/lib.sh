@@ -5,7 +5,8 @@
 ENV_FILE=/etc/emailsquire/.env
 CONF_FILE=/etc/emailsquire/setup.conf
 STATE_FILE=/var/lib/emailsquire/state
-LOCK_FILE=/run/lock/emailsquire-setup.lock
+# In /run, where only root can make it: in /run/lock any account could hold it and keep setup from running.
+LOCK_FILE=/run/emailsquire-setup.lock
 # A release does not contain docs/.
 INSTALL_GUIDE=https://github.com/alivefin/emailsquire/blob/main/docs/install.md
 UPGRADE=no # yes with --upgrade
@@ -236,12 +237,15 @@ DB_CLIENT=(
 db() { "${DB_CLIENT[@]}" "$@"; }
 
 LOCKED=no
-# Keeps two runs apart until this one ends. /run/lock is open to everyone, hence the look at the file first.
+# Keeps two runs apart until this one ends.
 take_lock() {
     if [[ -L "$LOCK_FILE" ]] || { [[ -e "$LOCK_FILE" ]] && [[ ! -f "$LOCK_FILE" || ! -O "$LOCK_FILE" ]]; }; then
         refuse "$LOCK_FILE was not made by setup. Look at who made it, then remove it."
     fi
+    # Private: any account that can open the file can also hold the lock.
+    umask 077
     exec 9>> "$LOCK_FILE"
+    umask 022
     flock -n 9 || refuse 'emailsquire-setup is already running. Wait until that run has ended.'
     LOCKED=yes
 }

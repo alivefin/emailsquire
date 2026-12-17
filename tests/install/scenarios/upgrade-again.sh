@@ -70,7 +70,7 @@ with_the_worker_meanwhile() {
     mv "$STATE_DIR/marker" "$MAINTENANCE"
 }
 all_run() { assert_eq "${#OUR_UNITS[@]}" "$(active_units)"; }
-run_has_ended() { flock /run/lock/emailsquire-setup.lock true; }
+run_has_ended() { flock /run/emailsquire-setup.lock true; }
 
 # ---------------------------------------------------------------------------------------------------
 # v0.2.0, which has no setup: the way back is a block of commands

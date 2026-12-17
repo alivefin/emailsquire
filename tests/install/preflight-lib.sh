@@ -37,7 +37,8 @@ raw_setup() {
 # with a new name at every start.
 temporary_files() {
     find /tmp /var/tmp /root -mindepth 1 -maxdepth 1 ! -name 'systemd-private-*' -printf 'temporary %p\n' | sort
-    find /run -maxdepth 1 -name 'emailsquire*' -printf 'temporary %p\n'
+    # The lock stays: removed, a run that has just opened it would hold a lock that nobody else sees.
+    find /run -maxdepth 1 -name 'emailsquire*' ! -name emailsquire-setup.lock -printf 'temporary %p\n'
 }
 # How many statements that change something MariaDB has received since it started.
 database_writes() {
