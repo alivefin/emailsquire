@@ -178,11 +178,11 @@ step_user() {
         die 'There is a user emailsquire that setup did not make: it is root, or its main group is not emailsquire. The app needs that name for itself. Look at: id emailsquire'
     fi
 
-    install -d -o root -g root -m 0755 /opt/emailsquire /opt/emailsquire/releases /var/lib/emailsquire
-    install -d -o root -g emailsquire -m 0750 /etc/emailsquire
+    make_directories root root 0755 /opt/emailsquire /opt/emailsquire/releases /var/lib/emailsquire
+    make_directories root emailsquire 0750 /etc/emailsquire
     # Root makes only these two. What is in them belongs to the app.
-    install -d -o emailsquire -g emailsquire -m 0700 /var/lib/emailsquire/storage /var/lib/emailsquire/cache
-    install -d -o root -g _rspamd -m 0770 /etc/rspamd/emailsquire
+    make_directories emailsquire emailsquire 0700 /var/lib/emailsquire/storage /var/lib/emailsquire/cache
+    make_directories root _rspamd 0770 /etc/rspamd/emailsquire
 
     # The directories around these two belong to vmail and _rspamd, so root must not work in there either.
     if [[ -L "$TRASH_DIR" ]] || [[ -e "$TRASH_DIR" && ! -d "$TRASH_DIR" ]]; then
@@ -190,7 +190,9 @@ step_user() {
     fi
     # chown --no-dereference would change only a link, if one took the directory's place just now.
     if [[ -d "$TRASH_DIR" ]]; then chown --no-dereference vmail:vmail "$TRASH_DIR"; fi
-    run "Preparing $TRASH_DIR" as_user vmail install -d -m 0700 "$TRASH_DIR"
+    if [[ ! -d "$TRASH_DIR" || "$TAKES_OVER" == no ]]; then
+        run "Preparing $TRASH_DIR" as_user vmail install -d -m 0700 "$TRASH_DIR"
+    fi
     # The preflight has looked at the owner of an existing one.
     if [[ ! -e "$DKIM_DIR" ]]; then
         run "Creating $DKIM_DIR" as_user _rspamd install -d -m 0750 "$DKIM_DIR"
@@ -199,6 +201,21 @@ step_user() {
 
 # ---------------------------------------------------------------------------------------------------
 # The release
+
+# make_directories OWNER GROUP MODE DIRECTORY...: in a new installation, also repairs what a run that was stopped has left.
+# In one that was finished before, an existing directory stays as its owner has it. There a new one gets its name only
+# when it is complete.
+make_directories() {
+    local directory
+    for directory in "${@:4}"; do
+        if [[ "$TAKES_OVER" == no ]]; then
+            install -d -o "$1" -g "$2" -m "$3" "$directory"
+        elif [[ ! -d "$directory" ]]; then
+            install -d -o "$1" -g "$2" -m "$3" "$directory.emailsquire-new"
+            mv -T "$directory.emailsquire-new" "$directory"
+        fi
+    done
+}
 
 # The directory of this release's caches. They hold the secrets of .env. Who has installed the release by hand may have
 # given it another name, which stays.
@@ -331,6 +348,12 @@ look_for_migrations() {
     esac
 }
 
+has_tables() {
+    local tables
+    db_count tables "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$APP_SCHEMA'"
+    [[ "$tables" != 0 ]]
+}
+
 step_database() {
     local schemas
     if [[ "$(state_get migration)" == running ]]; then drop_unfinished_schema; fi
@@ -343,7 +366,13 @@ step_database() {
     look_for_migrations
     # Only if there is something to do: a run that is stopped here must not make the next one believe that
     # the tables of a working installation are incomplete.
-    if [[ "$MIGRATIONS_PENDING" == yes ]]; then
+    if [[ "$MIGRATIONS_PENDING" == yes && "$TAKES_OVER" == yes ]] && has_tables; then
+        # The preflight has refused if one of EmailSquire's own was missing.
+        die "A module has changes for the tables in $APP_SCHEMA that were not made yet. Setup does not change tables that have data in them without a copy. Make one, then make the changes:
+    mariadb-dump --single-transaction $APP_SCHEMA > /root/$APP_SCHEMA.sql
+    /opt/emailsquire/current/scripts/root-artisan migrate --database=migrator --force
+Then run setup again."
+    elif [[ "$MIGRATIONS_PENDING" == yes ]]; then
         state_set migration running
         run "Creating the tables in $APP_SCHEMA" artisan_root migrate --database=migrator --force
         state_set migration 'done'
@@ -363,8 +392,10 @@ take_back_update() {
         columns="$(limited "${DB_CLIENT[@]}" -e "SELECT GROUP_CONCAT(COLUMN_NAME SEPARATOR ', ') FROM information_schema.COLUMN_PRIVILEGES WHERE $where" 2> /dev/null)" || columns=''
         [[ "$columns" =~ ^[a-z_]+(, [a-z_]+)*$ ]] \
             || die "MariaDB did not say which columns of $table $account may change. Look at journalctl -u mariadb, then run setup again."
-        run "Taking back UPDATE on $table from $account, except for the columns that it needs" \
-            db -e "REVOKE UPDATE ON $table FROM $account; GRANT UPDATE ($columns) ON $table TO $account"
+        say "Taking back UPDATE on $table from $account, except for the columns that it needs"
+        if ! db -e "REVOKE UPDATE ON $table FROM $account; GRANT UPDATE ($columns) ON $table TO $account" < /dev/null >> "$LOG_FILE" 2>&1; then
+            die "UPDATE on $table was to be taken back from $account, except for the columns that it needs, and that failed. If it has no UPDATE at all now, EmailSquire's helper with that account cannot work until this is finished. See SHOW GRANTS FOR $account and the end of $LOG_FILE, then run setup again: it gives the account what it needs."
+        fi
         db_count count "SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE $where"
         [[ "$count" == 0 ]] || die "$account can still change every column of $table. Look at SHOW GRANTS FOR $account, then run setup again."
     done

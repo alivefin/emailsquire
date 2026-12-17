@@ -309,6 +309,13 @@ GRANT SELECT, INSERT ON mailserver.virtual_users TO 'emailsquire_app'@'localhost
 GRANT SELECT, UPDATE (status) ON emailsquire.helper_tasks TO '_rspamd'@'localhost';
 GRANT SELECT, UPDATE ON emailsquire.helper_tasks TO 'vmail'@'localhost';
 SQL
+    # An installation has noted which migrations were made.
+    local file
+    mariadb -e 'CREATE TABLE emailsquire.migrations (id INT AUTO_INCREMENT PRIMARY KEY, migration VARCHAR(255), batch INT)'
+    for file in "$RELEASE_DIR"/database/migrations/*.php; do
+        file="${file##*/}"
+        mariadb -e "INSERT INTO emailsquire.migrations (migration, batch) VALUES ('${file%.php}', 1)"
+    done
     # Nothing has to be asked, and the values in .env win.
     write_env ''
     unchanged 0 raw_setup --dry-run --mail-host="$MAIL_HOST"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The functions of scripts/setup/lib.sh that write files from templates: render and install_generated.
-# shellcheck disable=SC2016 # the library's shell expands the commands
+# shellcheck disable=SC1003,SC2016 # some lines end with a backslash, and the library's shell expands the commands
 # shellcheck source=tests/install/lib.sh
 . "$(dirname "$0")/../lib.sh"
 
@@ -107,16 +107,36 @@ showing_differences() {
         install_text new
         assert_eq "0 -$line" "$RC $(grep '^-[^-]' <<< "$OUT")"
     done << 'TEXT'
+pm = static
 pm.max_children = 8
+pm.process_idle_timeout = 30s
 listen.mode=0660
+listen = 127.0.0.1:9000
+error_log = /var/log/fpm.log
+user = www-data
+memory_limit = 256M
+expose_php = On
+opcache.memory_consumption=192
 [www]
-Nice=5
+Nice=-5
+Type=oneshot
 OnCalendar=*:0/5
+OnBootSec=1min 30s
+PrivateTmp=no
+ReadWritePaths=/var/lib/emailsquire/storage /srv/more
     Require ip 192.0.2.0/24 2001:db8::/64
+    Require all denied
+    Allow from 192.0.2.7
+<VirtualHost 192.0.2.7:443>
 <Location "/api/v1">
 </Location>
   port = 8081
+    listen = 192.0.2.7
     SSLCertificateFile /etc/ssl/console.crt
+    SSLCertificateKeyFile "/etc/ssl/console.key"
+    CustomLog /var/log/apache2/console.log combined
+    ErrorLog ${APACHE_LOG_DIR}/console.log
+    LogLevel debug
 TEXT
     while IFS= read -r line; do
         printf '%s\n' "$line" > "$DEST"
@@ -129,22 +149,89 @@ TEXT
 env[TOKEN] = hush
 php_admin_value[session.save_path] = "tcp://127.0.0.1?auth=hush"
 pm.max_children = 8 ; hush
+pm.status_path = /status-hush
+ping.response = hush
+user = hush
+listen = hush
+[hush]
+opcache.preload = "ftp://u:hush@h/x"
+opcache.preload = /srv/hush.php
+disable_functions = hush
+error_log = syslog:daemon:hush
 CustomLog "|/usr/bin/send --token=hush" combined
+CustomLog /var/log/x.log "%h hush"
+CustomLog /var/log/x.log combined "expr=%{HTTP:X-Token} == 'hush'"
+CustomLog /var/log/x.log combined env=hush
+ErrorLog syslog:local7:hush
+ErrorLog "|/usr/bin/send hush"
+SSLCertificateKeyFile "pkcs11:object=console?pin-value=hush"
+SSLCertificateFile pkcs11:object=hush
+Include "/etc/apache2/x.conf" hush
+<Location "/hook/hush">
+<Location /hook/hush>
+<LocationMatch "^/hush">
+<Directory /srv/hush>
+<If "%{HTTP:X-Token} == 'hush'">
+<Files hush>
+Allow from env=hush
+Require env hush
+Require ip 192.0.2.7 hush
+Require host hush.example.org
+Require expr "%{HTTP:X-Token} == 'hush'"
 Environment=TOKEN=hush
 ExecStart=/usr/bin/send hush
+Description=hush
 SetCredential=token:hush
+After=hush.service
+OnCalendar=hush
+ReadWritePaths=/srv hush
 SetEnv TOKEN hush
 Header set X-Token hush
 RequestHeader set X-Token hush
-Require expr "%{HTTP:X-Token} == 'hush'"
-<If "%{HTTP:X-Token} == 'hush'">
+ServerName hush.example.org
   doveadm_api_key = hush
-Description=hush \
+doveadm_allowed_commands = hush
+service hush {
+Nice=5 \
 TEXT
-    # The second line belongs to the first.
-    printf '%s\n' "Environment=TOKEN=\\" 'Nice=hush' 'Nice=5' > "$DEST"
-    install_text new
-    assert_eq "$hidden $hidden -Nice=5" "$(grep '^-[^-]' <<< "$OUT" | paste -s -d ' ')"
+
+    # values EXPECTED LINE...: several lines. EXPECTED has x for each one that is hidden, and . for the others.
+    values() {
+        local expected="$1" shown=''
+        shift
+        printf '%b\n' "$@" > "$DEST"
+        install_text new
+        assert_eq 0 "$RC"
+        assert_not_contains "$OUT" hush
+        while IFS= read -r line; do
+            if [[ "$line" == "$hidden" ]]; then shown+=x; else shown+=.; fi
+        done < <(sed 1,3d <<< "$OUT" | grep '^-')
+        assert_eq "$expected" "$shown"
+    }
+    # What belongs to the line before it, after which lines count again.
+    values xx. 'Environment=TOKEN=\\' 'Nice=4711' 'Nice=5'
+    values xxx. 'Environment=TOKEN=\\' '# hush' 'Nice=4711' 'Nice=5'
+    values xxxx. 'Environment=TOKEN=\\' '; hush' '# hush' 'Nice=4711' 'Nice=5'
+    values xx. 'Environment=TOKEN=\\\r' 'Nice=4711\r' 'Nice=5'
+    values xxx. 'Environment=A=b \\' 'C=d \\' 'Nice=4711' 'Nice=5'
+    values xx 'SetEnv TOKEN \\' 'user = www-data'
+    # Up to the quote that ends the value.
+    values xx 'env[KEY] = "line1' 'user = hush"'
+    values xxx. 'env[KEY] = "line1' 'user = www-data' '"' 'pm = static'
+    values xxxx. 'env[KEY] = "line1' 'user = www-data' 'pm.max_children = 4711' 'last"' 'pm = static'
+    values xxx. "env[KEY] = 'line1" 'user = www-data' "'" 'pm = static'
+    values xxx 'env[KEY] = "a \\" b' 'user = www-data' '"'
+    values xxx. 'env[KEY] = "it'"'"'s' 'user = www-data' '"' 'pm = static'
+    values xx. 'env[A] = "a"' 'env[B] = "b"' 'pm = static'
+    # An apostrophe in a comment starts nothing.
+    values x. "; the owner's hush" 'pm = static'
+    # The lines of the release between them count as well.
+    printf '%s\n' 'env[KEY] = "line1' 'same 1' 'same 2' 'same 3' 'same 4' 'same 5' 'same 6' 'same 7' 'same 8' 'user = www-data' '"' > "$DEST"
+    library "printf '%s\n' new 'same 1' 'same 2' 'same 3' 'same 4' 'same 5' 'same 6' 'same 7' 'same 8' | install_generated $DEST 0640 root:mail"
+    assert_contains "$OUT" ' same 1'
+    assert_not_contains "$OUT" www-data
+    assert_not_contains "$OUT" line1
+
     # The release's own line with the key.
     library "printf '%s\n' ' doveadm_api_key = hush' | install_generated $DEST 0640 root:mail"
     assert_contains "$OUT" '+(a line that is not shown here'
