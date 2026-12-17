@@ -13,6 +13,8 @@
 RELEASES=/opt/emailsquire/releases
 WORKER=emailsquire-queue.service
 THIRD_PROBE=2099_01_03_000000_third_probe
+FOURTH_PROBE=2099_01_04_000000_fourth_probe
+DKIM_TIMER=emailsquire-dkim.timer
 
 release() { RELEASE_DIR="$(extract_release "$@")"; }
 # What a way back has to leave as it was. The names of releases and their caches, and the backups, may be more.
@@ -95,16 +97,16 @@ another_release_takes_over() {
     has_row two@example.org
 }
 
-# Once the new version may have written something, the copy is of no use any more.
+# Once the new version may have written something, the copy is of no use any more. A newer release begins an upgrade of
+# its own from there, and its way back leads to the release that was opened, never further back.
 no_way_back() {
     echo '-- a service does not start at the end'
     release v99.3.0 "$SECOND_PROBE" "$FIRST_PROBE"
-    install -d "$UNITS/$WORKER.d"
-    printf '[Service]\nExecStart=\nExecStart=/bin/false\n' > "$UNITS/$WORKER.d/test.conf"
-    systemctl daemon-reload
+    sed -i 's|^ExecStart=.*|ExecStart=/bin/false|' "$RELEASE_DIR/deploy/systemd/$WORKER"
     upgrade
     assert_eq 1 "$RC"
-    says "did not start, or did not go on running: $WORKER" 'is complete. Not all of EmailSquire runs. These are off: ' 'There is no way back to v99.2.0'
+    says "did not start, or did not go on running: $WORKER" 'is complete. Not all of EmailSquire runs. These are off: ' 'There is no way back to v99.2.0' \
+        'A newer release can take over'
     [[ ! -e "$MAINTENANCE" ]] || fail 'the marker is still there'
     assert_console_works
     add_row three@example.org
@@ -113,15 +115,40 @@ no_way_back() {
 
     RELEASE_DIR=$RELEASES/v99.2.0
     refuses 'There is no way back to v99.2.0' "$RELEASES/v99.3.0/scripts/emailsquire-setup --upgrade"
-    release v99.4.0
+    echo '-- the same version in another directory'
+    cp -al "$RELEASES/v99.3.0" "$RELEASES/v99.3.0-again"
+    RELEASE_DIR=$RELEASES/v99.3.0-again
     refuses "$RELEASES/v99.3.0/scripts/emailsquire-setup --upgrade"
+    rm -r "${RELEASES:?}/v99.3.0-again"
 
-    rm "${UNITS:?}/${WORKER:?}.d/test.conf"
-    systemctl daemon-reload
-    follow 'try again'
-    RELEASE_DIR=$RELEASES/v99.3.0
-    upgraded_to "$RELEASE_DIR"
+    echo '-- a newer release repairs it, and fails in its own migration'
+    release v99.4.0 "$SECOND_PROBE" "$FIRST_PROBE" "$FOURTH_PROBE"
+    systemctl disable -q --now "$DKIM_TIMER"
+    probe fail
+    upgrade
+    assert_eq 1 "$RC"
+    is_off
+    says 'from v99.3.0 to v99.4.0' "Or go back to v99.3.0, with the database as it was before the upgrade:" \
+        "$RELEASES/v99.3.0/scripts/emailsquire-setup --upgrade"
+    assert_not_contains "$OUT" 'v99.2.0'
+    [[ -e "$BACKUPS/upgrade-v99.4.0/emailsquire.sql" ]] || fail 'there is no new copy'
+    follow 'Or go back to v99.3.0'
+    assert_eq 1 "$RC"
+    says "did not start, or did not go on running: $WORKER" 'v99.3.0 is in use again' "$RELEASES/v99.4.0/scripts/emailsquire-setup --upgrade"
+    assert_eq "$RELEASES/v99.3.0" "$(realpath "$CURRENT")"
+    ! table_exists fourth_probe || fail 'the table of v99.4.0 is there'
     has_row three@example.org
+
+    echo '-- and then it works'
+    probe ''
+    follow 'Or try the upgrade again'
+    upgraded_to "$RELEASES/v99.4.0"
+    RELEASE_DIR=$RELEASES/v99.4.0
+    table_exists fourth_probe || fail 'the migration did not run'
+    has_row three@example.org
+    assert_eq 'enabled active' "$(states_of "$WORKER")"
+    assert_eq 'disabled inactive' "$(states_of "$DKIM_TIMER")"
+    systemctl enable -q --now "$DKIM_TIMER"
     changes_nothing run_setup --yes
 }
 

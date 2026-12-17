@@ -62,6 +62,8 @@ AGAIN=''
 SAFE_PATH='^/[A-Za-z0-9._/-]+$'
 # Whether this run may start the old version again if it fails before it changes the database.
 CAN_RETURN=no
+# yes if this upgrade begins where an open one ended, see upgrade_from_open.
+STARTS_OVER=no
 
 # ---------------------------------------------------------------------------------------------------
 # Versions and the state
@@ -209,7 +211,11 @@ look_at_unfinished() {
     if [[ -L "$MAINTENANCE" || ( -e "$MAINTENANCE" && ! -f "$MAINTENANCE" ) ]]; then
         refuse "$MAINTENANCE is not a file that setup has made. Look at what it is, and remove it when nobody needs it."
     elif [[ "$OPEN" == yes && "$RELEASE_DIR" != "$TO" ]]; then
-        refuse "$(unfinished_upgrade)"
+        # The way back of the new upgrade leads there, so it has to be there.
+        if [[ ! -d "$TO" ]] || is_older_than "$TO" || [[ "$(version_of "$RELEASE_DIR")" == "$(version_of "$TO")" ]]; then
+            refuse "$(unfinished_upgrade)"
+        fi
+        upgrade_from_open
     elif [[ "$OPEN" == yes ]]; then
         :
     elif [[ "$RELEASE_DIR" == "$FROM" && "$FROM" != "$TO" ]]; then
@@ -243,6 +249,13 @@ If it has run, the copy of the database from before the upgrade lacks what was w
         refuse "The last run was stopped while it changed the tables of the database $APP_SCHEMA, so they may be incomplete, and $(dump_file), the copy from before the upgrade, is missing or not complete. Put it back there from your own backups, then run the upgrade again."
     fi
     NOTHING_CHANGED+=$'\n'"$(how_to_go_on)"
+}
+# The upgrade to TO is open: its version may have written to the database, so the copy from before it is of no use any more,
+# and no way back may lead further back than TO. A newer release begins an upgrade of its own there, with a new stop and a
+# new copy, as if the open one had finished. What ran before that one, and what its owner has turned off since, still counts.
+upgrade_from_open() {
+    FROM="$TO" FROM_VERSION="$(version_of "$TO")" TO="$RELEASE_DIR" DUMP="$BACKUP_ROOT/upgrade-$(version_of "$RELEASE_DIR")"
+    WAS=tarball OLD_MIGRATION='done' MIGRATION=none FILES='' OPEN='' ID='' OFF='' STARTS_OVER=yes
 }
 # The second line says that what has run until now may be lost. Otherwise setup would refuse again.
 put_marker_back() { echo "(echo upgrade_id=$ID; echo upgrade_accepted=$(date +%s)) > $MAINTENANCE"; }
@@ -314,6 +327,9 @@ show_upgrade_plan() {
         if [[ -n "$FROM_VERSION" && "$FROM_VERSION" != "$version" ]]; then from="from $FROM_VERSION "; fi
         say "Plan: upgrade EmailSquire ${from}to $version."
         say "  Installed release:  ${FROM:-none that could be found}" "  New release:        $RELEASE_DIR"
+        if [[ "$STARTS_OVER" == yes ]]; then
+            say "  The upgrade to $FROM_VERSION has not finished, but that version may have written to the database. This upgrade begins there, with a new copy, and a way back leads to $FROM_VERSION."
+        fi
         if needs_copy; then
             say "  The last run was stopped while it changed the database, so that is saved as it is now, and becomes again what it was before: $(dump_file)"
         elif ((${#MISSING_MIGRATIONS[@]} > 0)); then
@@ -467,7 +483,7 @@ how_to_go_on() {
         echo "$again, the new release, is not there any more. Extract its archive there again, then run $again/$SETUP --upgrade"
     fi
     if [[ "$OPEN" == yes ]]; then
-        echo "There is no way back to $(from_name) any more: the new version may have written to the database."
+        echo "There is no way back to $(from_name) any more: the new version may have written to the database. A newer release can take over: extract it beside this one and run its --upgrade."
     elif [[ -z "$FROM" || "$FROM" == "$TO" ]]; then
         echo 'There is no older release to go back to.'
         if [[ -n "$ID" ]] && is_complete "$copy"; then echo "The database as it was before is in $copy"; fi
@@ -712,13 +728,17 @@ judge_blocking() {
 
 # From here on a later run knows about this upgrade.
 begin_upgrade() {
+    local opened=()
     RUN="$(new_number)"
-    if [[ "$(state_get state)" != upgrading ]]; then
-        RAN=() RAN_AS=()
+    if [[ "$(state_get state)" != upgrading || "$STARTS_OVER" == yes ]]; then
+        # Until these lines are written, a run that is stopped leaves the open upgrade as it was. The version that it has
+        # opened is the installed one from then on.
+        if [[ "$STARTS_OVER" == yes ]]; then opened=(version "$FROM_VERSION"); else RAN=() RAN_AS=(); fi
         note_running
         state_set state upgrading migration none upgrade_was "$WAS" upgrade_migration "$OLD_MIGRATION" upgrade_from "$FROM" \
             upgrade_version "$FROM_VERSION" upgrade_to "$TO" upgrade_dump "$DUMP" upgrade_ran "$(units_that_ran)" \
-            upgrade_files '' upgrade_open '' upgrade_id '' upgrade_off '' upgrade_run "$RUN"
+            upgrade_files '' upgrade_open '' upgrade_id '' upgrade_off '' upgrade_run "$RUN" "${opened[@]}"
+        STARTS_OVER=no
     elif [[ "$WAY" == on && "$RELEASE_DIR" != "$TO" ]]; then
         # The tables of that one are not those of this one.
         if [[ "$MIGRATION" != none ]]; then MIGRATION=running; fi
