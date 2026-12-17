@@ -16,7 +16,6 @@ GENERATED=/var/lib/emailsquire/generated
 MAINTENANCE=/var/lib/emailsquire/maintenance
 # In MariaDB, and quoted in .env.
 PASSWORD="pa ss#'w\"1"
-ADMIN_PASSWORD='A long one for mary, 4711'
 # What the owner has written into files that setup shows the differences of. No run may print it.
 OWNERS_SECRET=owners-secret-5f1c
 # What every run of setup printed.
@@ -49,10 +48,6 @@ app_answers() { [[ "$(status_of /api/v1/portal/me)" == 401 ]]; }
 answers_within() {
     within_seconds "$1" app_answers
     assert_answers
-}
-signs_in() {
-    rm -f "$STATE_DIR/cookies"
-    assert_eq 200 "$(post /api/v1/auth/login "{\"email\": \"$ADMIN_EMAIL\", \"password\": \"$ADMIN_PASSWORD\"}")"
 }
 
 # The files of the owner that setup has to keep.
@@ -98,12 +93,8 @@ stop_asking() {
 
 installed_by_hand() {
     delete_john
-    # The app asks haveibeenpwned.com about a new password. The tests must not.
-    echo '127.0.0.1 api.pwnedpasswords.com' >> /etc/hosts
     hand_install
-    OUT="$(< "$ADMIN_LINK")"
-    [[ "$(links)" =~ /setup/([A-Za-z0-9]+)\? ]] || fail 'there is no link for the administrator'
-    assert_eq 200 "$(post /api/v1/auth/setup "{\"token\": \"${BASH_REMATCH[1]}\", \"email\": \"$ADMIN_EMAIL\", \"password\": \"$ADMIN_PASSWORD\", \"password_confirmation\": \"$ADMIN_PASSWORD\"}")"
+    set_admin_password
 
     echo '-- what the owner has changed since'
     # The guide's own list of addresses, in the site for HTTPS.

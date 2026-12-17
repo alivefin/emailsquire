@@ -50,8 +50,8 @@ wrong_usage() {
 
     unchanged 0 raw_setup --help
     says '--dry-run' '--doveadm-port='
-    unchanged 1 raw_setup --upgrade
-    says 'not available yet'
+    unchanged 3 raw_setup --upgrade
+    says 'run emailsquire-setup without --upgrade'
     unchanged 3 other_user
     says 'root'
 }

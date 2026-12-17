@@ -64,9 +64,7 @@ detect_install() {
     state="$(state_get state)"
     case "$state" in
         '' | setup-started | tarball) ;;
-        upgrading)
-            refuse "An upgrade of EmailSquire was started and has not finished ($STATE_FILE says so). Run emailsquire-setup --upgrade to continue it."
-            ;;
+        upgrading) [[ "$UPGRADE" == yes ]] || refuse "$(unfinished_upgrade)" ;;
         package | adopting)
             refuse "EmailSquire on this server belongs to its Debian package ($STATE_FILE says so). Use apt to change or upgrade it."
             ;;
@@ -206,7 +204,7 @@ refuse_another_release() {
     mv -T $CURRENT_LINK $place && ln -sT $place $CURRENT_LINK
 Then run the setup of that release, or upgrade to this one. $(how_to_upgrade)"
     fi
-    if [[ ! -L "$CURRENT_LINK" || "$TAKES_OVER" == no ]]; then return 0; fi
+    if [[ ! -L "$CURRENT_LINK" || "$TAKES_OVER" == no || "$UPGRADE" == yes ]]; then return 0; fi
     installed="$(realpath -m "$CURRENT_LINK")"
     if [[ "$installed" == "$RELEASE_DIR" ]]; then return 0; fi
     if [[ -x "$installed/scripts/emailsquire-setup" ]]; then
@@ -394,6 +392,8 @@ Extract the archive as root into a new directory there, such as /opt/emailsquire
 }
 
 check_maintenance() {
+    # Our own, from the last run.
+    if [[ "$UPGRADE" == yes && "$(state_get state)" == upgrading ]]; then return 0; fi
     if [[ -e "$MAINTENANCE" || -L "$MAINTENANCE" ]]; then
         problem "EmailSquire is stopped for maintenance: $MAINTENANCE exists, and its services do not start while it is there. When the maintenance is over, remove that file."
     fi
@@ -484,6 +484,10 @@ If an installation is running now, such as an unattended upgrade, wait until it 
 check_packages() {
     local names
     find_missing_packages
+    if [[ "$UPGRADE" == yes ]] && ((${#MISSING_PACKAGES[@]} > 0)); then
+        problem "These packages are missing. An upgrade does not install any. Do it yourself:
+    apt-get install ${MISSING_PACKAGES[*]}"
+    fi
     if ! find_unfinished_packages; then
         unchecked 'Whether all packages are completely installed' dpkg-query
         return 0
@@ -1560,22 +1564,30 @@ $copy"
 # Setup may create tables, but only an upgrade changes those that have data in them, because it makes a copy first. What
 # the schema has and this release does not know can be a module's.
 check_migrations() {
-    local tables done_before='' file name missing=()
     # step_database says what to do about tables that a run was stopped in.
-    if [[ "$TAKES_OVER" == no || "$(state_get migration)" == running ]]; then return 0; fi
-    query tables "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$APP_SCHEMA'" || return 0
+    if [[ "$TAKES_OVER" == no || "$UPGRADE" == yes || "$(state_get migration)" == running ]]; then return 0; fi
+    find_missing_migrations || return 0
+    if ((${#MISSING_MIGRATIONS[@]} > 0)); then
+        problem "The tables in the database $APP_SCHEMA are older than this release. These changes are missing:
+$(excerpt "$(printf '%s\n' "${MISSING_MIGRATIONS[@]}")")
+Only an upgrade makes them, because it first makes a copy of the database. $(how_to_upgrade)"
+    fi
+}
+
+# Sets MISSING_MIGRATIONS to those of this release that the tables do not have, without those of modules. Without any
+# tables there are none.
+MISSING_MIGRATIONS=()
+find_missing_migrations() {
+    local tables done_before='' file name
+    MISSING_MIGRATIONS=()
+    query tables "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$APP_SCHEMA'" || return 1
     [[ -n "$tables" ]] || return 0
-    if grep -qx migrations <<< "$tables"; then query done_before "SELECT migration FROM $APP_SCHEMA.migrations" || return 0; fi
+    if grep -qx migrations <<< "$tables"; then query done_before "SELECT migration FROM $APP_SCHEMA.migrations" || return 1; fi
     for file in "$RELEASE_DIR"/database/migrations/*.php; do
         # Without a match this is the pattern itself, which the schema does not have either.
         name="${file##*/}"
-        if ! grep -qxF "${name%.php}" <<< "$done_before"; then missing+=("${name%.php}"); fi
+        if ! grep -qxF "${name%.php}" <<< "$done_before"; then MISSING_MIGRATIONS+=("${name%.php}"); fi
     done
-    if ((${#missing[@]} > 0)); then
-        problem "The tables in the database $APP_SCHEMA are older than this release. These changes are missing:
-$(excerpt "$(printf '%s\n' "${missing[@]}")")
-Only an upgrade makes them, because it first makes a copy of the database. $(how_to_upgrade)"
-    fi
 }
 
 check_accounts() {
@@ -1911,7 +1923,7 @@ check_fpm_unit() {
             id="$(show_unit Id "$unit")" || id=''
             problem "$unit is only another name for $(plain "${id:-another unit}"), which systemd cannot enable under this name. Setup has a unit of its own for it. Disable yours and remove the link /etc/systemd/system/$unit, then run setup again soon: meanwhile the console does not work."
             ;;
-        disabled) if [[ "$TAKES_OVER" == yes ]]; then note "$unit is disabled. Setup enables it, because the console does not work without it."; fi ;;
+        disabled) if [[ "$TAKES_OVER" == yes && "$UPGRADE" == no ]]; then note "$unit is disabled. Setup enables it, because the console does not work without it."; fi ;;
         *) note "$unit does not start with the server ($(plain "$1")). Setup makes it do so, because the console does not work without it." ;;
     esac
 }

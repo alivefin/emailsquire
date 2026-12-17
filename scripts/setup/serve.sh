@@ -6,7 +6,10 @@
 
 # What visitors get now, for a message about a failure.
 console_state() {
-    if [[ -e "$(console_site)" ]]; then
+    # What state the console is in then is said at the end, by leave_upgrade.
+    if [[ "$UPGRADE" == yes ]]; then
+        echo 'Nothing was changed in Apache.'
+    elif [[ -e "$(console_site)" ]]; then
         ADDRESSES="${ADDRESSES:-$(own_addresses || true)}"
         if ! console_answers; then
             echo "Setup has changed nothing in Apache, but the console does not answer now. $VERIFY_PROBLEM"
@@ -58,17 +61,22 @@ copy_effective() {
 #
 # All files are checked before the first one is put in place, so a release with a mistake leaves nothing behind.
 
-step_units() {
-    local file ini pool missing
+# Sets INI and POOL to this release's settings for PHP.
+INI='' POOL=''
+check_files() {
     check_units
     # Debian's own settings first: the last one counts.
-    ini="$(cat /etc/php/8.4/fpm/php.ini "$RELEASE_DIR/deploy/php/php.ini.append")" || die "$PHP_INI could not be written."
-    pool="$(< "$RELEASE_DIR/deploy/php/php-fpm.conf")"
-    check_fpm "$ini" "$pool"
+    INI="$(cat /etc/php/8.4/fpm/php.ini "$RELEASE_DIR/deploy/php/php.ini.append")" || die "$PHP_INI could not be written."
+    POOL="$(< "$RELEASE_DIR/deploy/php/php-fpm.conf")"
+    check_fpm "$INI" "$POOL"
+}
 
+step_units() {
+    local file missing
+    check_files
     say "Installing EmailSquire's units and its settings for PHP"
-    install_generated "$PHP_INI" 0640 root:emailsquire < <(printf '%s\n' "$ini")
-    install_generated "$FPM_CONF" 0640 root:emailsquire < <(printf '%s\n' "$pool")
+    install_generated "$PHP_INI" 0640 root:emailsquire < <(printf '%s\n' "$INI")
+    install_generated "$FPM_CONF" 0640 root:emailsquire < <(printf '%s\n' "$POOL")
     # Before the first one is there.
     missing=("${UNITS_MISSING[@]}")
     if keeps_purge_off; then missing+=("${PURGE_MISSING[@]}"); fi
@@ -225,13 +233,40 @@ reload_systemd() {
 
 FAIL2BAN_FILES=(filter.d/emailsquire.conf jail.d/emailsquire.conf)
 
-# The state "fail2ban=changed" stays until a reload is proven, so that a run that was stopped is made up for.
-step_fail2ban() {
-    local name content out code=0 changed=no before='' jail jails=''
+# Whether setup will write one of its files for fail2ban.
+changes_fail2ban() {
+    local name content
     for name in "${FAIL2BAN_FILES[@]}"; do
         content="$(< "$RELEASE_DIR/deploy/fail2ban/$name")"
-        if [[ "$(will_be "/etc/fail2ban/$name" "$content")" != "$(file_state "/etc/fail2ban/$name")" ]]; then changed=yes; fi
+        if [[ "$(will_be "/etc/fail2ban/$name" "$content")" != "$(file_state "/etc/fail2ban/$name")" ]]; then return 0; fi
     done
+    return 1
+}
+
+# fail2ban reads a copy of its configuration with EmailSquire's files. Sets JAILS to the number of our jails in it.
+JAILS=0
+check_fail2ban() {
+    local name out code=0
+    make_work_dir
+    copy_config /etc/fail2ban "$WORK_DIR/fail2ban" filter.d jail.d 2>> "$LOG_FILE" \
+        || die "The settings of fail2ban could not be copied for a check, so nothing was changed there. See the end of $LOG_FILE. $(console_state) When the cause is fixed, run setup again."
+    for name in "${FAIL2BAN_FILES[@]}"; do
+        copy_effective "/etc/fail2ban/$name" "$(< "$RELEASE_DIR/deploy/fail2ban/$name")" "$WORK_DIR/fail2ban/$name"
+    done
+    out="$(limited fail2ban-client -c "$WORK_DIR/fail2ban" -t 2>&1)" || code=$?
+    JAILS="$(planned_jails "$WORK_DIR/fail2ban")"
+    remove_work_dir
+    if ((code != 0)); then
+        die "fail2ban would not accept its configuration with EmailSquire's jail, so nothing was changed there:
+$(excerpt "${out//"$WORK_DIR/fail2ban"//etc/fail2ban}")
+$(console_state) When the cause is fixed, run setup again."
+    fi
+}
+
+# The state "fail2ban=changed" stays until a reload is proven, so that a run that was stopped is made up for.
+step_fail2ban() {
+    local name code=0 changed=no before='' jails=''
+    if changes_fail2ban; then changed=yes; fi
     if [[ "$changed" == no && "$(state_get fail2ban)" != changed ]]; then
         # Says which ones are kept.
         install_fail2ban_files
@@ -244,21 +279,7 @@ step_fail2ban() {
         fi
     fi
 
-    make_work_dir
-    copy_config /etc/fail2ban "$WORK_DIR/fail2ban" filter.d jail.d 2>> "$LOG_FILE" \
-        || die "The settings of fail2ban could not be copied for a check, so nothing was changed there. See the end of $LOG_FILE. $(console_state) When the cause is fixed, run setup again."
-    for name in "${FAIL2BAN_FILES[@]}"; do
-        copy_effective "/etc/fail2ban/$name" "$(< "$RELEASE_DIR/deploy/fail2ban/$name")" "$WORK_DIR/fail2ban/$name"
-    done
-    out="$(limited fail2ban-client -c "$WORK_DIR/fail2ban" -t 2>&1)" || code=$?
-    jail="$(planned_jails "$WORK_DIR/fail2ban")"
-    remove_work_dir
-    if ((code != 0)); then
-        die "fail2ban would not accept its configuration with EmailSquire's jail, so nothing was changed there:
-$(excerpt "${out//"$WORK_DIR/fail2ban"//etc/fail2ban}")
-$(console_state) When the cause is fixed, run setup again."
-    fi
-
+    check_fail2ban
     if is_running fail2ban; then jails="$(fail2ban_jails)"; fi
     state_set fail2ban changed
     make_work_dir
@@ -274,10 +295,10 @@ $(console_state) When the cause is fixed, run setup again."
     fi
     say 'Reloading fail2ban'
     (limited systemctl reload fail2ban) >> "$LOG_FILE" 2>&1 || code=$?
-    if ((code == 0)) && within 15 has_jails "$jails" "$jail"; then
+    if ((code == 0)) && within 15 has_jails "$jails" "$JAILS"; then
         remove_work_dir
         state_set fail2ban 'done'
-        if [[ "$jail" == 0 ]]; then todo_fail2ban; fi
+        if [[ "$JAILS" == 0 ]]; then todo_fail2ban; fi
         return 0
     fi
     # With them fail2ban might not even start again.
@@ -429,7 +450,7 @@ has_certbot_account() {
 # Both print doctor's JSON. Its exit code is 1 if a check failed. The app user's is the one that counts, because
 # the console runs as that user. But it cannot read everything that is checked, so root looks as well.
 doctor_app() {
-    as_app env COLUMNS=120 LINES=40 timeout --kill-after=5 120 \
+    as_app env COLUMNS=120 LINES=40 "${APP_CACHES[@]}" timeout --kill-after=5 120 \
         /usr/bin/php "$RELEASE_DIR/artisan" emailsquire:doctor --require-server --json
 }
 doctor_root() {
@@ -489,29 +510,41 @@ judge_doctor() {
     ' -- "$RELEASE_DIR" "$1" "$2" 2> /dev/null
 }
 
-# Stops setup unless doctor finds the server as it has to be. Only a complete answer counts as one.
-WARNINGS=''
-doctor_gate() {
-    local who out code verdict failures=''
-    say 'Checking the installation with doctor, as the user emailsquire and as root'
+# Sets FAILURES and WARNINGS to what doctor finds, as the user emailsquire and as root. Only a complete answer counts as
+# one: without it, DOCTOR_PROBLEM says so and this returns 1.
+FAILURES='' WARNINGS='' DOCTOR_PROBLEM=''
+ask_doctor() {
+    local who out code verdict
+    FAILURES='' WARNINGS='' DOCTOR_PROBLEM=''
     for who in app root; do
         code=0
         out="$("doctor_$who" 2>> "$LOG_FILE")" || code=$?
         to_log "doctor as $who, exit code $code:" "$(plain_lines <<< "$out")"
         if ! verdict="$(printf '%s' "$out" | judge_doctor "$who" "$code")"; then
-            die "doctor gave no complete answer (exit code $code), so setup does not know whether the installation works. Its output is at the end of $LOG_FILE. $(console_state)
-When the cause is fixed, run setup again."
+            DOCTOR_PROBLEM="doctor gave no complete answer (exit code $code), so setup does not know whether the installation works. Its output is at the end of $LOG_FILE."
+            return 1
         fi
         verdict="$(plain_lines <<< "$verdict")"
-        failures+="$(sed -n 's/^fail: /    /p' <<< "$verdict")"
+        FAILURES+="$(sed -n 's/^fail: /    /p' <<< "$verdict")"
         if [[ "$who" == app ]]; then WARNINGS="$(sed -n 's/^warn: /    /p' <<< "$verdict")"; else continue; fi
-        failures+="${failures:+$'\n'}"
+        FAILURES+="${FAILURES:+$'\n'}"
     done
+    FAILURES="${FAILURES%$'\n'}"
+}
+
+# Stops setup unless doctor finds the server as it has to be.
+doctor_gate() {
+    local unit
+    say 'Checking the installation with doctor, as the user emailsquire and as root'
+    if ! ask_doctor; then
+        die "$DOCTOR_PROBLEM $(console_state)
+When the cause is fixed, run setup again."
+    fi
     if [[ -n "$WARNINGS" ]]; then say 'doctor warns of this, which does not stop setup:' "$WARNINGS"; fi
-    if [[ -n "$failures" ]]; then
-        for who in "${!UNITS_OFF[@]}"; do failures+=$'\n'"    Perhaps because of this: $(about_unit_off "$who")"; done
+    if [[ -n "$FAILURES" ]]; then
+        for unit in "${!UNITS_OFF[@]}"; do FAILURES+=$'\n'"    Perhaps because of this: $(about_unit_off "$unit")"; done
         die "doctor found something that has to be fixed first:
-${failures%$'\n'}
+$FAILURES
 $(console_state) The install guide explains each check: $INSTALL_GUIDE
 When the cause is fixed, run setup again: it continues here."
     fi
@@ -881,8 +914,16 @@ When the cause is fixed, run setup again, or run: $command $ADMIN_EMAIL"
     LINK_SHOWN=yes
 }
 
+todo_kept() {
+    local text
+    if ((${#KEPT[@]} == 0)); then return 0; fi
+    text="$(printf '%s\n' "${KEPT[@]}" | sort -u)"
+    TODO+=("These files are yours or were changed, so setup kept them. Compare them with those in $RELEASE_DIR/deploy:
+    ${text//$'\n'/$'\n    '}")
+}
+
 say_finished() {
-    local text code=0
+    local code=0
     if [[ -n "$CONSOLE_ADDRESS" ]]; then ask_console "$CONSOLE_ADDRESS" /api/v1/me > /dev/null 2>&1 || code=$?; fi
     # curl's code for a certificate that it does not trust.
     if ((code == 60)); then
@@ -891,11 +932,7 @@ say_finished() {
     if [[ "$DNS_DOUBT" == yes ]]; then
         TODO+=("From this server $ADMIN_HOST does not seem to lead here. Open https://$ADMIN_HOST from another computer to see whether it does.")
     fi
-    if ((${#KEPT[@]} > 0)); then
-        text="$(printf '%s\n' "${KEPT[@]}" | sort -u)"
-        TODO+=("These files are yours or were changed, so setup kept them. Compare them with those in $RELEASE_DIR/deploy:
-    ${text//$'\n'/$'\n    '}")
-    fi
+    todo_kept
     if [[ -n "$WARNINGS" ]]; then TODO+=("doctor warns of this:"$'\n'"$WARNINGS"); fi
 
     if [[ -z "$CONSOLE_UNSEEN" ]]; then

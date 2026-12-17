@@ -196,7 +196,7 @@ reload_normally() {
 library() {
     RC=0
     OUT="$(bash -c "set -Eeuo pipefail; shopt -s inherit_errexit; RELEASE_DIR=$RELEASE_DIR; DRY_RUN=no ASSUME_YES=yes
-        for part in lib preflight steps serve; do . $RELEASE_DIR/scripts/setup/\$part.sh; done
+        for part in lib preflight steps serve upgrade; do . $RELEASE_DIR/scripts/setup/\$part.sh; done
         ADMIN_HOST=$ADMIN_HOST MAIL_HOST=$MAIL_HOST ADMIN_EMAIL=$ADMIN_EMAIL; trap leave EXIT
         $1" 2>&1)" || RC=$?
     indent <<< "$OUT"

@@ -8,6 +8,7 @@ STATE_FILE=/var/lib/emailsquire/state
 LOCK_FILE=/run/lock/emailsquire-setup.lock
 # A release does not contain docs/.
 INSTALL_GUIDE=https://github.com/alivefin/emailsquire/blob/main/docs/install.md
+UPGRADE=no # yes with --upgrade
 
 # ---------------------------------------------------------------------------------------------------
 # Output
@@ -44,12 +45,21 @@ say() {
 }
 
 complain() {
+    # An upgrade uses many steps of an installation, and after one that failed an installation is the wrong advice.
+    if [[ "$UPGRADE" == yes ]]; then
+        set -- "${@//run setup again/run the upgrade again}"
+        set -- "${@//Run setup again/Run the upgrade again}"
+        set -- "${@//run emailsquire-setup again/run the upgrade again}"
+        # leave_upgrade says more exactly how to go on.
+        if [[ "$UPGRADE_PHASE" == off ]]; then set -- "${@//$'\n'When the cause is fixed, run the upgrade again: it continues where it stopped./}"; fi
+    fi
     printf '%s\n' "$@" >&2
     to_log "$@"
 }
 
-# A step failed.
+# A step failed. While an upgrade has not stopped anything yet, that is a refusal.
 die() {
+    if [[ "$UPGRADE" == yes && "$UPGRADE_PHASE" == checking ]]; then refuse "error: $1"; fi
     complain "error: $1"
     exit 1
 }
@@ -86,6 +96,7 @@ RELOADING_SITE=no
 leave() {
     trap - ERR
     set +e
+    if { : >&7 >&8; } 2> /dev/null; then exec >&7 2>&8; fi
     # First, because the terminal may be gone, and with it everything that writes to it.
     if [[ "$WORK_DIR_MADE" == yes ]]; then rm -rf "$WORK_DIR"; fi
     # Without the record nothing was replaced yet, or everything is done.
@@ -96,6 +107,7 @@ leave() {
     if [[ "$RELOADING_SITE" == yes ]]; then
         complain "Setup was stopped while Apache read the console's new certificate. Run setup again. If Apache does not run by then (systemctl status apache2), that says how to get it running again."
     fi
+    if [[ "$UPGRADE" == yes ]]; then leave_upgrade; fi
 }
 
 # Starts the log. Called once the run is confirmed, or before that when an interrupted change is undone.
@@ -136,15 +148,15 @@ When the cause is fixed, run setup again: it continues where it stopped."
 
 # as_user USER CMD...: as another user, in / and without the caller's environment. What CMD creates is
 # closed to everyone else. CMD gets nothing of root's that it could use, because the app could be under
-# somebody else's control: a session of its own without the terminal, no input, not the lock (descriptor 9),
-# and pipes for its output, which COPY_OUTPUT writes to where it belongs. With the log itself as its output
+# somebody else's control: a session of its own without the terminal, no input, not the lock (descriptor 9) nor
+# setup's own output (7 and 8), and pipes for its output, which COPY_OUTPUT writes to where it belongs. With the log itself as its output
 # it could empty the log. The exit code is CMD's.
 as_user() {
     (
         umask 077
         cd / && exec perl -e "$COPY_OUTPUT" -- setsid runuser -u "$1" -- \
             env -i PATH="$PATH" HOME=/ LANG=C.UTF-8 TERM="${TERM:-dumb}" "${@:2}"
-    ) < /dev/null 9>&-
+    ) < /dev/null 7>&- 8>&- 9>&-
 }
 # Runs a command with pipes as its stdout and stderr and copies what comes out of them. A pipe through cat
 # would not do: it ends only when every process that CMD left behind has closed its end. Here it is over
@@ -203,7 +215,9 @@ COPY_OUTPUT='
 as_app() { as_user emailsquire "$@"; }
 # Artisan puts the secrets of .env in its environment, and every program that it starts gets them. Without a
 # size of the terminal it would start stty to ask for one.
-artisan_app() { as_app env COLUMNS=120 LINES=40 /usr/bin/php "$RELEASE_DIR/artisan" "$@"; }
+artisan_app() { as_app env COLUMNS=120 LINES=40 "${APP_CACHES[@]}" /usr/bin/php "$RELEASE_DIR/artisan" "$@"; }
+# Other places for the app's caches, as NAME=FILE.
+APP_CACHES=()
 # Without the caller's environment, because root-artisan takes the database to change from it if it is there.
 # A run that is killed leaves root-artisan's directory in /tmp. It stays until the next restart or until
 # systemd-tmpfiles removes it: it holds no secret, and deleting by name in a directory that everyone can
@@ -242,7 +256,7 @@ value_in() {
 }
 
 # Keys: state, version, packages, schema_created, migration, fail2ban, running, units, takes_over,
-# old_trash.
+# old_trash, and those of an upgrade, see upgrade.sh.
 state_get() { value_in "$STATE_FILE" "$1"; }
 
 # save_own FILE CONTENT: replaces a file of setup's own in one step, so that a power cut leaves the old or
@@ -257,17 +271,29 @@ save_own() {
     sync "$dir"
 }
 
-# state_set KEY VALUE: the other lines stay as and where they are, so a run that changes no value leaves
-# the same file.
+# state_set KEY VALUE [KEY VALUE...]: all of them in one step. The other lines stay as and where they are, so a run
+# that changes no value leaves the same file.
 state_set() {
-    local content file="$STATE_FILE"
-    [[ -f "$file" ]] || file=/dev/null
-    content="$(awk -v key="$1" -v value="$2" '
-        index($0, key "=") == 1 { if (!done) print key "=" value; done = 1; next }
-        { print }
-        END { if (!done) print key "=" value }
-    ' "$file")"
+    local content
+    content="$(changed_state "$@")"
     save_own "$STATE_FILE" "$content"
+}
+# The same, but only prints what would be in the file.
+changed_state() {
+    local file="$STATE_FILE"
+    [[ -f "$file" ]] || file=/dev/null
+    changes="$(printf '%s=%s\n' "$@")" awk '
+        BEGIN {
+            count = split(ENVIRON["changes"], lines, "\n")
+            for (i = 1; i <= count; i++) { key[i] = substr(lines[i], 1, index(lines[i], "=") - 1); line[key[i]] = lines[i] }
+        }
+        {
+            name = substr($0, 1, index($0, "=") - 1)
+            if (name in line) { if (!(name in done)) print line[name]; done[name] = 1; next }
+            print
+        }
+        END { for (i = 1; i <= count; i++) if (!(key[i] in done)) { print line[key[i]]; done[key[i]] = 1 } }
+    ' "$file"
 }
 
 # env_get KEY: prints a value of .env, read as the app reads it: Laravel takes away one more pair of quotes after

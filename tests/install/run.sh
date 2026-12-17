@@ -134,16 +134,17 @@ build_archive() (
     say "Testing $(basename "$work_dir"/release/*.tar.gz)"
 )
 
-# What v0.2.0 had for an installation by hand: its guide and its units. hand-install.sh follows them.
+# The sources of v0.2.0, which people installed by hand: hand-install.sh follows its guide, and old_archive in that
+# file makes an archive of it. That one takes vendor/ from the release that is tested.
 old_tag=v0.2.0
-export_old_guide() {
+export_old_release() {
     if ! git rev-parse --verify --quiet "$old_tag^{commit}" > /dev/null; then
-        error "the tag $old_tag is missing, and hand-install.sh needs the guide of that release. Get it with: git fetch origin tag $old_tag"
+        error "the tag $old_tag is missing, and hand-install.sh needs that release. Get it with: git fetch origin tag $old_tag"
         return 1
     fi
     rm -rf "${work_dir:?}/$old_tag"
     mkdir "$work_dir/$old_tag"
-    git archive "$old_tag" docs/install.md deploy | tar -xf - -C "$work_dir/$old_tag"
+    git archive "$old_tag" | tar -xf - -C "$work_dir/$old_tag"
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -323,7 +324,7 @@ for scenario in "$@"; do
 done
 
 mkdir -p "$logs_dir"
-export_old_guide
+export_old_release
 build_image
 build_archive
 
