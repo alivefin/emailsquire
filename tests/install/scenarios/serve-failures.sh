@@ -1,78 +1,18 @@
 #!/usr/bin/env bash
-# What can go wrong while emailsquire-setup gets the console to its visitors: certificates, the services' own
-# files, doctor, and the change to Apache, which also serves the webmail. After every failure the webmail works,
-# the console is not served, and the next run goes on. certbot is always a stand-in: no test asks Let's Encrypt.
+# What can go wrong while emailsquire-setup gets the console to its visitors: its first certificate, the services'
+# own files, doctor, and the change to Apache, which also serves the webmail. After every failure the webmail works,
+# the console is not served, and the next run goes on. What happens to the certificate later is in certificates.sh.
 # shellcheck source=tests/install/lib.sh
 . "$(dirname "$0")/../lib.sh"
 # shellcheck source=tests/install/serve-lib.sh
 . "$(dirname "$0")/../serve-lib.sh"
 
-# Without --cert and --key.
-CERTBOT_OPTIONS=("${SETUP_OPTIONS[@]:0:4}")
-LIVE_DIR=/etc/letsencrypt/live/$ADMIN_HOST
-CERTS=$STATE_DIR/certs
 CA_FILE=$STATE_DIR/ca.crt
 MODULES=$STATE_DIR/modules-before
 CREATE_ADMIN='/opt/emailsquire/current/scripts/root-artisan emailsquire:create-admin'
 
 # ---------------------------------------------------------------------------------------------------
 # Helpers
-
-# run_setup ARG...: without a terminal and with only these ARGs.
-run_setup() {
-    RC=0
-    OUT="$("$RELEASE_DIR/scripts/emailsquire-setup" "$@" < /dev/null 2>&1)" || RC=$?
-    printf 'emailsquire-setup %s: exit code %s\n' "$*" "$RC"
-    indent <<< "$OUT"
-    assert_not_contains "$OUT" 'stopped unexpectedly'
-}
-# stops CODE COMMAND...: the run ends with this exit code and does not say that it has finished.
-stops() {
-    "${@:2}"
-    assert_eq "$1" "$RC"
-    assert_not_contains "$OUT" "$DONE"
-}
-completes() {
-    "$@"
-    assert_eq 0 "$RC"
-    says "$DONE"
-    [[ ! -e "$PENDING" ]] || fail 'there is a pending change'
-    assert_console_works
-}
-
-# make_cert FILE NAME [OPTION...]: FILE.crt and FILE.key, self-signed.
-make_cert() {
-    openssl req -x509 -newkey rsa:2048 -noenc -subj "/CN=$2" -addext "subjectAltName=DNS:$2" \
-        -keyout "$CERTS/$1.key" -out "$CERTS/$1.crt" "${@:3}" 2> /dev/null
-}
-in_days() { date -u -d "$1" +%Y%m%d%H%M%SZ; }
-
-# certbot_does WHAT: the stand-in notes how it was called, and whether it has the terminal and setup's lock.
-certbot_does() {
-    echo "$1" > "$STATE_DIR/certbot-does"
-    [[ " ${STUBS[*]} " != *' /usr/bin/certbot '* ]] || return 0
-    # shellcheck disable=SC2016 # the stand-in expands them
-    stub /usr/bin/certbot "S=$STATE_DIR LIVE=$LIVE_DIR" 'echo "$*" >> $S/certbot-calls' \
-        'ls -l /proc/$$/fd > $S/certbot-files; [[ -t 0 && -t 1 ]] && echo yes > $S/certbot-terminal || echo no > $S/certbot-terminal' \
-        'what=" $(cat $S/certbot-does) "' \
-        'if [[ "$what" == *" asks "* ]]; then read -rp "Do you agree to the terms? " answer; echo "$answer" > $S/certbot-answer; fi' \
-        'if [[ "$what" == *" fails "* ]]; then echo "Some challenges have failed." >&2; exit 1; fi' \
-        'apache2ctl -t || exit 1' \
-        'mkdir -p $LIVE; cp $S/certs/good.crt $LIVE/fullchain.pem; cp $S/certs/good.key $LIVE/privkey.pem' \
-        'if [[ "$what" == *" stops-postfix "* ]]; then postfix stop; fi'
-}
-certbot_calls() { if [[ -e "$STATE_DIR/certbot-calls" ]]; then wc -l < "$STATE_DIR/certbot-calls"; else echo 0; fi; }
-
-# reload_with COMMAND: what `systemctl reload apache2` does from now on, also after a restart.
-reload_with() {
-    install -d /etc/systemd/system/apache2.service.d
-    printf '[Service]\nExecReload=\nExecReload=%s\n' "$1" > /etc/systemd/system/apache2.service.d/test.conf
-    systemctl daemon-reload
-}
-reload_normally() {
-    rm -r /etc/systemd/system/apache2.service.d
-    systemctl daemon-reload
-}
 
 # Apache is as it was before setup, also on the disk.
 apache_is_as_before() {
@@ -91,15 +31,6 @@ no_unit_is_on() {
     done
 }
 
-# library COMMANDS: runs them in a shell that has the functions of setup. Sets OUT and RC.
-library() {
-    RC=0
-    OUT="$(bash -c "set -Eeuo pipefail; shopt -s inherit_errexit; RELEASE_DIR=$RELEASE_DIR; DRY_RUN=no ASSUME_YES=yes
-        for part in lib preflight steps serve; do . $RELEASE_DIR/scripts/setup/\$part.sh; done
-        ADMIN_HOST=$ADMIN_HOST MAIL_HOST=$MAIL_HOST ADMIN_EMAIL=$ADMIN_EMAIL; trap leave EXIT
-        $1" 2>&1)" || RC=$?
-    indent <<< "$OUT"
-}
 # apache_step CERT: only the change to Apache, with $CERTS/CERT.
 apache_step() { library "take_lock; recover_pending; open_log; CERT_FILE=$CERTS/$1.crt KEY_FILE=$CERTS/$1.key; step_certificate; step_apache"; }
 
@@ -204,6 +135,11 @@ broken_files() {
     echo 'x[' >> "$deploy/fail2ban/jail.d/emailsquire.conf"
     broken fail2ban/jail.d/emailsquire.conf fail2ban
     assert_eq '' "$(find /etc/fail2ban -name 'emailsquire*')"
+    # fail2ban-client -t accepts this, and then the jail does not start.
+    echo 'failregex = ^(<HOST>' >> "$deploy/fail2ban/jail.d/emailsquire.conf"
+    broken fail2ban/jail.d/emailsquire.conf 'did not start' 'are removed again: /etc/fail2ban/filter.d/emailsquire.conf /etc/fail2ban/jail.d/emailsquire.conf'
+    assert_not_contains "$OUT" 'put back'
+    assert_eq '' "$(find /etc/fail2ban -name 'emailsquire*')"
 }
 
 certificates_and_doctor() {
@@ -270,6 +206,14 @@ answers_of_doctor() {
     ROOT_CODE=1 refused_gate root "by['postfix.sender_login_maps'].update(status='fail')" 'Postfix sender login maps'
     refused_gate root "rows.remove(by['fs.dkim_dir'])" doctor
     refused_gate app "rows.remove(by['mail.smtp'])" doctor
+    # What modules add cannot make up for a check of the core, whatever it calls itself.
+    local module="{'id': 'acme.check', 'title': 'x', 'status': 'ok', 'detail': None, 'items': []}"
+    refused_gate app "rows.remove(by['mail.smtp']); rows.append($module)" doctor
+    refused_gate app "rows.remove(by['mail.smtp']); rows.append({**$module, 'id': 'mail.smtp'})" doctor
+    refused_gate root "rows.remove(by['modules.loaded']); rows.insert(0, $module)" doctor
+    # One that crashed before it could say its id has the name of its class.
+    APP_CODE=1 refused_gate app "by['mail.smtp'].update(id='MailSmtp', title='MailSmtp', status='fail', detail='It crashed')" 'MailSmtp: It crashed'
+    APP_CODE=1 refused_gate app "by['mail.smtp'].update(id='MailSmtp', status='ok')" 'no complete answer'
     refused_gate app "by['mail.smtp'].update(status='fine')" doctor
     refused_gate app "by['mail.smtp'].update(id='database.connection')" doctor
     refused_gate app 'rows.clear()' doctor
@@ -288,7 +232,7 @@ answers_of_doctor() {
     # Accepted: root's caches are its own, and a warning is only shown.
     good
     change root "by['runtime.caches'].update(status='warn')"
-    change app "by['mail.webmail_url'].update(status='warn', title='A warning', detail='about this')"
+    change app "by['mail.webmail_url'].update(status='warn', title='A warning', detail='about this'); rows.append($module)"
     gate
     assert_eq 0 "$RC"
     says 'A warning' 'about this' passed
@@ -498,35 +442,47 @@ owners_changes() {
     changes_nothing completes run_setup "${CERTBOT_OPTIONS[@]}"
 }
 
-later_certificates() {
-    local calls
-    echo '-- a certificate that is valid is used as it is, and one that expires soon is not'
-    calls="$(certbot_calls)"
-    cp "$CERTS/soon.crt" "$LIVE_DIR/fullchain.pem"
-    cp "$CERTS/soon.key" "$LIVE_DIR/privkey.pem"
-    certbot_does works
+# A newer release has a jail that does not start. The one that worked comes back.
+fail2ban_fails() {
+    local deploy="$RELEASE_DIR/deploy/fail2ban" jail=/etc/fail2ban/jail.d/emailsquire.conf filter=/etc/fail2ban/filter.d/emailsquire.conf
+    local before
+    echo '-- a newer jail does not start'
+    # owners_changes has switched it off.
+    rm "$jail"
     completes run_setup "${CERTBOT_OPTIONS[@]}"
-    assert_eq $((calls + 1)) "$(certbot_calls)"
-    completes run_setup "${CERTBOT_OPTIONS[@]}"
-    assert_eq $((calls + 1)) "$(certbot_calls)"
+    fail2ban-client status emailsquire
+    before="$(stat -c '%n %a %U:%G' "$jail" "$filter"; sha256sum "$jail" "$filter")"
+    cp -p "$deploy/jail.d/emailsquire.conf" "$STATE_DIR/jail"
+    cp -p "$deploy/filter.d/emailsquire.conf" "$STATE_DIR/filter"
+    echo 'failregex = ^(<HOST>' >> "$deploy/jail.d/emailsquire.conf"
+    echo '# newer' >> "$deploy/filter.d/emailsquire.conf"
+    stops 1 run_setup "${CERTBOT_OPTIONS[@]}"
+    says 'did not start' "put back: $filter $jail"
+    assert_not_contains "$OUT" 'removed again'
+    assert_eq "$before" "$(stat -c '%n %a %U:%G' "$jail" "$filter"; sha256sum "$jail" "$filter")"
+    fail2ban-client status emailsquire
+    # They are still setup's own, so it tries again and does not keep them as the owner's.
+    stops 1 run_setup "${CERTBOT_OPTIONS[@]}"
+    says "put back: $filter $jail"
+    systemctl restart fail2ban
+    within_seconds 15 fail2ban-client status emailsquire
 
-    echo '-- the files of --cert and --key are gone'
-    install -m 0600 "$CERT_DIR/$ADMIN_HOST.crt" /root/own.crt
-    install -m 0600 "$CERT_DIR/$ADMIN_HOST.key" /root/own.key
-    completes run_setup "${CERTBOT_OPTIONS[@]}" --cert=/root/own.crt --key=/root/own.key
-    rm /root/own.crt
-    stops 3 run_setup "${CERTBOT_OPTIONS[@]}"
-    says /root/own.crt '--cert= --key=' 'a2dissite emailsquire.conf' 'Nothing was changed.'
-    completes run_setup "${CERTBOT_OPTIONS[@]}" --cert= --key=
-    assert_contains "$(< "$SITE_CONF")" "$LIVE_DIR/fullchain.pem"
-    apache2ctl -t
+    echo '-- one of them is the owner'"'"'s, and the other one is new'
+    echo '# by the owner' >> "$filter"
+    rm "$jail"
+    systemctl reload fail2ban
+    stops 1 run_setup "${CERTBOT_OPTIONS[@]}"
+    says "removed again: $jail"
+    assert_not_contains "$OUT" 'put back'
+    assert_contains "$(< "$filter")" 'by the owner'
+    [[ ! -e "$jail" ]] || fail "$jail is there"
+    assert_contains "$(fail2ban-client status)" sshd
 
-    echo '-- the certificate of certbot is gone'
-    calls="$(certbot_calls)"
-    rm -r "$LIVE_DIR"
+    cp -p "$STATE_DIR/jail" "$deploy/jail.d/emailsquire.conf"
+    cp -p "$STATE_DIR/filter" "$deploy/filter.d/emailsquire.conf"
+    rm "$filter"
     completes run_setup "${CERTBOT_OPTIONS[@]}"
-    assert_eq $((calls + 1)) "$(certbot_calls)"
-    completes run_setup "${SETUP_OPTIONS[@]}"
+    fail2ban-client status emailsquire
 }
 
 # An installation that was done by hand has no saved answers.
@@ -559,7 +515,7 @@ first_admin() {
 
 after_restart() {
     local step
-    for step in after_the_kill addresses owners_changes later_certificates first_admin; do
+    for step in after_the_kill addresses owners_changes fail2ban_fails first_admin; do
         printf -- '--- %s\n' "$step"
         "$step"
     done

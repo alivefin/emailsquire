@@ -136,6 +136,10 @@ if [[ "$ASSUME_YES" == no ]]; then
     if [[ "$DNS_DOUBT" == yes ]] && ! confirm "$ADMIN_HOST does not lead to this server. Continue anyway?"; then
         refuse 'Stopped.'
     fi
+    if ((${#DEFAULT_LOST[@]} > 0)) \
+        && ! confirm "The console will take the place of $(joined "${DEFAULT_LOST[@]}") for visitors who use an IP address or an unknown name; see the note above. Continue anyway?"; then
+        refuse 'Stopped.'
+    fi
     confirm 'Apply this plan?' || refuse 'Stopped.'
 fi
 

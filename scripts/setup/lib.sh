@@ -59,11 +59,13 @@ NOTHING_CHANGED='Nothing was changed.'
 
 # Refused before anything was changed.
 refuse() {
+    rescue_advice
     complain "$1" "$NOTHING_CHANGED"
     exit 3
 }
 
 usage_error() {
+    rescue_advice
     complain "error: $1" "Run emailsquire-setup --help to see the options. $NOTHING_CHANGED"
     exit 2
 }
@@ -80,6 +82,7 @@ unexpected_failure() {
 # The last thing that setup does, also when a signal ends it.
 WORK_DIR_MADE=no
 CHANGING=''
+RELOADING_SITE=no
 leave() {
     trap - ERR
     set +e
@@ -89,6 +92,9 @@ leave() {
     if [[ -n "$CHANGING" && -e "$PENDING_FILE" ]]; then
         to_log "Setup was stopped while it changed $CHANGING. The next run undoes that change first."
         printf '%s\n' "Setup was stopped while it changed $CHANGING. Run it again: it undoes that change first." >&2
+    fi
+    if [[ "$RELOADING_SITE" == yes ]]; then
+        complain "Setup was stopped while Apache read the console's new certificate. Run setup again. If Apache does not run by then (systemctl status apache2), that says how to get it running again."
     fi
 }
 
@@ -215,6 +221,7 @@ DB_CLIENT=(
 )
 db() { "${DB_CLIENT[@]}" "$@"; }
 
+LOCKED=no
 # Keeps two runs apart until this one ends. /run/lock is open to everyone, hence the look at the file first.
 take_lock() {
     if [[ -L "$LOCK_FILE" ]] || { [[ -e "$LOCK_FILE" ]] && [[ ! -f "$LOCK_FILE" || ! -O "$LOCK_FILE" ]]; }; then
@@ -222,6 +229,7 @@ take_lock() {
     fi
     exec 9>> "$LOCK_FILE"
     flock -n 9 || refuse 'emailsquire-setup is already running. Wait until that run has ended.'
+    LOCKED=yes
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -530,6 +538,26 @@ pid_file_names() {
     [[ "$pid" == "${1%%:*}" ]]
 }
 
+# Sets PID_FILE to the name that Apache's configuration has.
+find_pid_file() {
+    PID_FILE="$(limited apache2ctl -t -D DUMP_RUN_CFG 2> /dev/null | sed -n 's/^PidFile: "\(.*\)"$/\1/p')" || PID_FILE=''
+}
+
+# Starts Apache, which has ended, and fails unless it runs then and a second later.
+start_apache() {
+    # systemd refuses to start what has failed several times within a few seconds.
+    (limited systemctl reset-failed apache2) >> "$LOG_FILE" 2>&1 || true
+    (limited systemctl start apache2) >> "$LOG_FILE" 2>&1 || return 1
+    find_pid_file
+    within 15 apache_stays_up
+}
+apache_stays_up() { apache_is_up && sleep 1 && apache_is_up; }
+apache_is_up() {
+    local main
+    if apache_has_ended; then return "$GONE"; fi
+    main="$(apache_main)" && pid_file_names "$main"
+}
+
 logs_to_journal() { [[ "$1" == syslog || "$1" == /dev/stderr ]]; }
 
 # What to do if Dovecot does not log to the journal.
@@ -580,7 +608,7 @@ mark_reload() {
             fi
             ;;
         apache2)
-            PID_FILE="$(limited apache2ctl -t -D DUMP_RUN_CFG 2> /dev/null | sed -n 's/^PidFile: "\(.*\)"$/\1/p')" || PID_FILE=''
+            find_pid_file
             MAIN_BEFORE="$(apache_main)" || MAIN_BEFORE=''
             PID_FILE_BEFORE="$(pid_file_state)"
             if [[ -z "$MAIN_BEFORE" ]] || ! pid_file_names "$MAIN_BEFORE"; then
@@ -757,7 +785,7 @@ disable_modules() {
     sync "$dir/mods-enabled"
 }
 
-copy_apache() { cp -a "$APACHE_DIR" "$WORK_DIR/apache2" 2>> "$LOG_FILE"; }
+copy_apache() { cp -a "$APACHE_DIR" "$WORK_DIR/apache2" 2>> "${LOG_FILE:-/dev/null}"; }
 # Whether Apache accepts the copy in WORK_DIR. Prints what it says.
 test_apache_copy() { limited env -i PATH="$PATH" APACHE_CONFDIR="$WORK_DIR/apache2" apache2ctl -t 2>&1; }
 
@@ -1032,6 +1060,7 @@ Look at $DOVECOT_CONF, $DKIM_CONF and $SITE_CONF; older versions are in $BACKUP_
     CHANGING="$file"
     undo_change || code=$?
     if ((code == 1)); then
+        rescue_advice
         complain "$UNDO_TEXT
 If you want to keep the file as it is now, reload ${PENDING[service]}, delete $PENDING_FILE and run setup again." "$NOTHING_CHANGED"
         CHANGING=''

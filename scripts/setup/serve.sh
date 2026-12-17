@@ -119,11 +119,10 @@ FAIL2BAN_FILES=(filter.d/emailsquire.conf jail.d/emailsquire.conf)
 
 # The state "fail2ban=changed" stays until a reload is proven, so that a run that was stopped is made up for.
 step_fail2ban() {
-    local name content out code=0 changed=no before='' jail jails='' fresh=()
+    local name content out code=0 changed=no before='' jail jails=''
     for name in "${FAIL2BAN_FILES[@]}"; do
         content="$(< "$RELEASE_DIR/deploy/fail2ban/$name")"
         if [[ "$(will_be "/etc/fail2ban/$name" "$content")" != "$(file_state "/etc/fail2ban/$name")" ]]; then changed=yes; fi
-        if [[ ! -e "/etc/fail2ban/$name" ]]; then fresh+=("/etc/fail2ban/$name"); fi
     done
     if [[ "$changed" == no && "$(state_get fail2ban)" != changed ]]; then
         # Says which ones are kept.
@@ -148,8 +147,13 @@ $(console_state) When the cause is fixed, run setup again."
 
     if is_running fail2ban; then jails="$(fail2ban_jails)"; fi
     state_set fail2ban changed
+    make_work_dir
+    for name in "${FAIL2BAN_FILES[@]}"; do
+        if [[ -e "/etc/fail2ban/$name" || -L "/etc/fail2ban/$name" ]]; then (cd /etc/fail2ban && cp -a --parents "$name" "$WORK_DIR/"); fi
+    done
     install_fail2ban_files
     if [[ -z "$jails" ]] && ! is_running fail2ban; then
+        remove_work_dir
         TODO+=('fail2ban does not run, so nobody is kept from guessing passwords. Start it: systemctl enable --now fail2ban')
         state_set fail2ban 'done'
         return 0
@@ -157,17 +161,19 @@ $(console_state) When the cause is fixed, run setup again."
     say 'Reloading fail2ban'
     (limited systemctl reload fail2ban) >> "$LOG_FILE" 2>&1 || code=$?
     if ((code == 0)) && within 15 has_jails "$jails" "$jail"; then
+        remove_work_dir
         state_set fail2ban 'done'
         if [[ "$jail" == 0 ]]; then todo_fail2ban; fi
         return 0
     fi
-    # Only those that were not there before: an older version was accepted once, and is in the backup.
-    if ((${#fresh[@]} > 0)); then rm -f "${fresh[@]}"; fi
+    # With them fail2ban might not even start again.
+    undo_fail2ban_files
+    remove_work_dir
     (limited systemctl reload-or-restart fail2ban) >> "$LOG_FILE" 2>&1 || true
     if ! within 15 has_jails "$jails" 0; then
         before=' It does not have all the jails now that it had before: look at fail2ban-client status and systemctl status fail2ban.'
     fi
-    die "fail2ban did not start EmailSquire's jail. The files that setup had added for it are removed again.$before
+    die "fail2ban did not start EmailSquire's jail.$UNDO_TEXT$before
 Look at the end of /var/log/fail2ban.log. $(console_state) When the cause is fixed, run setup again."
 }
 
@@ -177,6 +183,32 @@ install_fail2ban_files() {
     for name in "${FAIL2BAN_FILES[@]}"; do
         install_generated "/etc/fail2ban/$name" 0644 root:root < "$RELEASE_DIR/deploy/fail2ban/$name"
     done
+}
+
+# Makes the files what they were before install_fail2ban_files, from the copies in WORK_DIR, and says in UNDO_TEXT
+# what it did.
+undo_fail2ban_files() {
+    local name file old new restored=() removed=()
+    for name in "${FAIL2BAN_FILES[@]}"; do
+        file="/etc/fail2ban/$name"
+        old="$(file_state "$WORK_DIR/$name")" new="$(file_state "$file")"
+        if [[ "$old" == "$new" ]]; then continue; fi
+        if [[ "$old" == - ]]; then
+            rm -f "$file"
+            removed+=("$file")
+        else
+            # It is still one of setup's own, or it would not have been replaced.
+            record_generated "$file" "$old" "$new"
+            cp -aT "$WORK_DIR/$name" "$file.emailsquire-new"
+            mv -fT "$file.emailsquire-new" "$file"
+            record_generated "$file" "$old"
+            restored+=("$file")
+        fi
+        sync "${file%/*}"
+    done
+    UNDO_TEXT=''
+    if ((${#restored[@]} > 0)); then UNDO_TEXT+=" The versions that were there before are put back: ${restored[*]}."; fi
+    if ((${#removed[@]} > 0)); then UNDO_TEXT+=" The files that setup had added are removed again: ${removed[*]}."; fi
 }
 
 todo_fail2ban() {
@@ -199,10 +231,18 @@ has_jails() {
 
 # Before all other steps: Apache cannot be started with that site, and installing packages or certbot may try it.
 # No record is needed for this. Without the site Apache's configuration is valid, and step_apache enables it again.
+# The webmail may be down, so nothing else comes before it either.
 disable_broken_site() {
     if [[ "$SITE_BROKEN" == no ]]; then return 0; fi
-    say "Disabling the site $SITE_LINK, because Apache would not start again with it"
+    say "Disabling the site $SITE_LINK, because Apache cannot start with it"
     disable_site || die "$SITE_LINK could not be disabled. See the end of $LOG_FILE, then run setup again."
+    if is_running apache2; then return 0; fi
+    say 'Starting Apache'
+    if ! start_apache; then
+        die "Apache does not start without EmailSquire's site either, so the webmail is still down. That site stays disabled. $(where_to_look apache2)
+When the cause is fixed, start Apache, then run setup again: systemctl start apache2"
+    fi
+    say "Apache runs again with its other sites. The console is not served until setup has finished."
 }
 
 step_certificate() {
@@ -215,6 +255,7 @@ step_certificate() {
     reason="$(wrong_certificate "$LIVE_CERT" "$LIVE_KEY")"
     if [[ -z "$reason" ]]; then
         say "Using the certificate in ${LIVE_CERT%/*}"
+        check_renewal
         return 0
     fi
 
@@ -244,9 +285,17 @@ What to look at:
 When the cause is fixed, run setup again. Let's Encrypt allows only a few failed attempts in an hour.
 Or use a certificate that you have: --cert=FILE --key=FILE"
     fi
-    if ! grep -rqsE '^[^#]*apache' /etc/letsencrypt/cli.ini /etc/letsencrypt/renewal-hooks/deploy; then
-        TODO+=("certbot renews the certificate by itself, but setup found no hook in /etc/letsencrypt/cli.ini or /etc/letsencrypt/renewal-hooks/deploy that reloads Apache afterwards. Add one, or Apache may go on with the old certificate until it expires.")
-    fi
+    check_renewal
+}
+
+# Apache reads a certificate only when it is started or reloaded.
+check_renewal() {
+    local dir=/etc/letsencrypt end
+    if grep -qsE '^[^#]*hook.*apache' "$dir/cli.ini" "$dir/renewal/$ADMIN_HOST.conf" \
+        || grep -rqsE '^[^#]*apache' "$dir/renewal-hooks/deploy" "$dir/renewal-hooks/post"; then return 0; fi
+    end="$(limited openssl x509 -in "$LIVE_CERT" -noout -enddate)" && end="$(date -u -d "${end#notAfter=}" +%F)" || end='its last day'
+    TODO+=("certbot renews the console's certificate by itself, but Apache goes on with the old one until it is reloaded, and setup found no hook of certbot that does that. If nobody does it, browsers refuse the console from $end on. This command makes certbot reload Apache after every renewal:
+    printf '#!/bin/sh\nsystemctl reload apache2\n' | install -D -m 0755 /dev/stdin $dir/renewal-hooks/deploy/reload-apache")
 }
 
 # One of Let's Encrypt's staging server does not count: no browser trusts its certificates.
@@ -281,6 +330,14 @@ judge_doctor() {
         $required = $user === "root" ? ["postfix.sender_login_maps", "fs.dkim_dir", "fs.dkim_selector_map"] : [];
         $rows = json_decode(stream_get_contents(STDIN), true);
         if (! is_array($rows) || ! array_is_list($rows)) { exit(2); }
+        // The checks of the core come first and in this order, and after them those of modules, which can call
+        // themselves anything. A check that crashed before it could say its id has the name of its class.
+        foreach (App\Doctor\Doctor::CHECKS as $i => $class) {
+            $class = new ReflectionClass($class);
+            $id = $rows[$i]["id"] ?? null;
+            if ($id !== $class->newInstanceWithoutConstructor()->id()
+                && ! ($id === $class->getShortName() && ($rows[$i]["status"] ?? null) === "fail")) { exit(2); }
+        }
         $seen = [];
         $failed = false;
         foreach ($rows as $row) {
@@ -290,10 +347,6 @@ judge_doctor() {
                 || ! is_string($row["title"] ?? null) || ! (is_string($row["detail"] ?? "")) || ! is_array($row["items"] ?? [])) { exit(2); }
             $seen[$id] = $row;
             $failed = $failed || $status === "fail";
-        }
-        if (count($seen) < count(App\Doctor\Doctor::CHECKS)) { exit(2); }
-        foreach (["postfix.sender_login_maps", "fs.dkim_dir", "fs.dkim_selector_map"] as $id) {
-            if (! isset($seen[$id])) { exit(2); }
         }
         // doctor itself says with its exit code whether a check failed.
         if ((int) $code !== ($failed ? 1 : 0)) { exit(2); }
@@ -502,6 +555,89 @@ step_apache() {
         die "Apache does not serve the console. $VERIFY_PROBLEM
 Compare $SITE_LINK with $RELEASE_DIR/deploy/apache/emailsquire.conf.in. If it is right, reload Apache: systemctl reload apache2. $(where_to_look apache2)
 When the cause is fixed, run setup again."
+    fi
+    serve_new_certificate
+}
+
+# Prints the certificates in stdin, each one on a line, however the file breaks its lines.
+certificates() {
+    awk '/-----BEGIN [A-Z0-9 ]*CERTIFICATE-----/ { on = 1; text = ""; next }
+        /-----END [A-Z0-9 ]*CERTIFICATE-----/ { if (on) print text; on = 0 }
+        on { gsub(/[ \t\r]/, ""); text = text $0 }'
+}
+# serves_certificate FILE: visitors of the console get what is in FILE, with its chain.
+serves_certificate() {
+    local address="$CONSOLE_ADDRESS" served
+    if [[ "$address" == *:* ]]; then address="[$address]"; fi
+    served="$(limited openssl s_client -connect "$address:443" -servername "$ADMIN_HOST" -showcerts < /dev/null 2> /dev/null | certificates)" || true
+    [[ -n "$served" && "$served" == "$(certificates < "$1")" ]]
+}
+certificate_was_reloaded() {
+    # With its exit code, which can say that Apache has ended.
+    was_reloaded apache2 || return "$?"
+    serves_certificate "$LIVE_CERT"
+}
+
+# A renewed certificate has the same path, so our site stays the same and nobody else may have reloaded Apache.
+serve_new_certificate() {
+    local out code=0
+    # Setup does not know what the owner wants there, and could not repair it if Apache ended.
+    if site_is_kept; then
+        compare_owners_certificate
+        return 0
+    fi
+    if serves_certificate "$LIVE_CERT"; then return 0; fi
+    say "Apache does not serve the certificate that is in $LIVE_CERT now. Reloading apache2"
+    if ! out="$(test_config apache2 2>&1 > /dev/null)"; then
+        die "Apache goes on serving the console with an old certificate. It was not reloaded, because its configuration has an error:
+$(excerpt "$out")
+When that is fixed, run setup again."
+    fi
+    mark_reload apache2 || die "Apache goes on serving the console with an old certificate, and was not reloaded. $MARK_PROBLEM"
+    # There is no old file to go back to: the certificate itself was replaced before this run.
+    RELOADING_SITE=yes
+    note_swap apache2
+    (limited systemctl reload apache2) >> "$LOG_FILE" 2>&1 || code=$?
+    if ((code == 0)); then
+        within 15 certificate_was_reloaded || code=$?
+        out="Apache did not show within 15 seconds that it serves the certificate in $LIVE_CERT"
+    else
+        out="Apache could not be reloaded for the new certificate in $LIVE_CERT (exit code $code of systemctl reload apache2)"
+    fi
+    if ((code == 0)); then
+        RELOADING_SITE=no
+        return 0
+    fi
+    if ! apache_has_ended; then
+        RELOADING_SITE=no
+        die "$out, so visitors of the console may still get the old certificate. Reload Apache yourself: systemctl reload apache2
+$(where_to_look apache2) When the cause is fixed, run setup again."
+    fi
+    if disable_site && start_apache; then
+        out="Setup has disabled the console's site and started Apache, which runs again with its other sites. The console is not served."
+    else
+        out="Setup could not start it again, so the webmail is down as well. Try it yourself:
+    a2dissite ${SITE_CONF##*/}
+    systemctl start apache2"
+    fi
+    RELOADING_SITE=no
+    die "Apache ended when it read the new certificate in $LIVE_CERT.
+$out
+$(where_to_look apache2) The reason is probably at the end of /var/log/apache2/emailsquire-error.log. When it is fixed, run setup again."
+}
+
+# The same for a site that setup does not touch: it only says what it sees.
+compare_owners_certificate() {
+    local file files=()
+    while IFS= read -r file; do
+        valid_file "$file" > /dev/null || continue
+        if serves_certificate "$file"; then return 0; fi
+        files+=("$file")
+    done < <(sed -nE 's/^[[:space:]]*SSLCertificateFile[[:space:]]+"?([^"]*[^"[:space:]])"?[[:space:]]*$/\1/Ip' "$SITE_LINK" | sort -u)
+    if ((${#files[@]} > 0)); then
+        TODO+=("Apache serves the console with another certificate than $(joined "${files[@]}"), which your $SITE_LINK names. Setup does not reload Apache for a site that is yours. If the one in the file is right, do it yourself: systemctl reload apache2")
+    else
+        TODO+=("Setup could not see which certificate your $SITE_LINK names, so it did not check whether Apache serves the newest one. After a renewal Apache has to be reloaded: systemctl reload apache2")
     fi
 }
 
