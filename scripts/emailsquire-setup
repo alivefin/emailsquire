@@ -153,5 +153,8 @@ step_database
 step_caches
 step_dovecot
 step_rspamd
-die "This version of emailsquire-setup cannot finish the installation yet. The app, its settings and its database are in place, and Dovecot and rspamd work with it, but nothing serves the console and its background work has not started.
+if [[ -n "$UNREAD_SERVICE" ]]; then
+    say "$UNREAD_SERVICE may still use its old configuration, because the file that was kept was not read again. Reload it: systemctl reload $UNREAD_SERVICE"
+fi
+die "This version of emailsquire-setup cannot finish the installation yet. The app, its settings and its database are in place, and Dovecot and rspamd are configured for it, but nothing serves the console and its background work has not started.
 Continue with step 7 of the quick install in the install guide, and leave out steps 9 and 10: $INSTALL_GUIDE"

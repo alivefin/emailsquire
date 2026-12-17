@@ -55,6 +55,19 @@ refused_server() {
     assert_not_contains "$OUT" not-ours-secret
     rm /etc/dovecot/conf.d/10-local.conf
 
+    # Only the journal shows whether Dovecot accepts a change. A file that is not ours is never changed. Whether one
+    # of ours is, is tested in live-files.
+    local ours=/etc/dovecot/conf.d/99-emailsquire.conf
+    echo 'log_path = /var/log/dovecot.log' > /etc/dovecot/conf.d/98-log.conf
+    unchanged 3 setup
+    says /var/log/dovecot.log 'log_path = syslog' 'systemctl restart dovecot' "$ours" 'useradd --system' DOVEADM_API_KEY
+    echo '# by the owner' > "$ours"
+    unchanged 0 setup --dry-run
+    rm "$ours"
+    ln -s /dev/null "$ours"
+    unchanged 0 setup --dry-run
+    rm "$ours" /etc/dovecot/conf.d/98-log.conf
+
     mariadb -e 'CREATE DATABASE emailsquire; CREATE TABLE emailsquire.users (id INT)'
     unchanged 3 setup
     says APP_KEY

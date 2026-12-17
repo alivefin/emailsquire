@@ -81,7 +81,8 @@ leave() {
     set +e
     # First, because the terminal may be gone, and with it everything that writes to it.
     if [[ "$WORK_DIR_MADE" == yes ]]; then rm -rf "$WORK_DIR"; fi
-    if [[ -n "$CHANGING" ]]; then
+    # Without the record nothing was replaced yet, or everything is done.
+    if [[ -n "$CHANGING" && -e "$PENDING_FILE" ]]; then
         to_log "Setup was stopped while it changed $CHANGING. The next run undoes that change first."
         printf '%s\n' "Setup was stopped while it changed $CHANGING. Run it again: it undoes that change first." >&2
     fi
@@ -492,7 +493,25 @@ rspamd_processes() {
     done
 }
 
-# mark_reload SERVICE: if it fails, a reload could not be proven, and MARK_PROBLEM says why.
+logs_to_journal() { [[ "$1" == syslog || "$1" == /dev/stderr ]]; }
+
+# What to do if Dovecot does not log to the journal.
+dovecot_log_advice() {
+    local user='' key="DOVEADM_API_KEY from $ENV_FILE"
+    if ! getent passwd emailsquire > /dev/null; then
+        user="
+  Create the user that it names first, or Dovecot will not start again: useradd --system --user-group --no-create-home --shell /usr/sbin/nologin emailsquire"
+    fi
+    if ! has_env; then
+        key="any random key for now. Setup will write $ENV_FILE with another one and stop at Dovecot. Copy DOVEADM_API_KEY from there into your file, reload Dovecot and run setup again"
+    fi
+    printf '%s\n' "There are two ways to go on:
+- Let Dovecot log to the journal. Set log_path = syslog in the file that sets it now, which grep -rn log_path /etc/dovecot shows. Then restart Dovecot, because a reload does not change where it logs: systemctl restart dovecot
+- Or keep log_path and write $DOVECOT_CONF yourself; setup does not change your file.$user
+  Follow section 9 of the install guide, with port ${DOVEADM_PORT:-8080} and $key."
+}
+
+# mark_reload SERVICE: if it fails, a reload could not be proven, and MARK_PROBLEM says why and what to do.
 MARK_PROBLEM=''
 mark_reload() {
     local processes log
@@ -500,14 +519,17 @@ mark_reload() {
     case "$1" in
         dovecot)
             log="$(limited doveconf -h log_path 2> /dev/null)" || log=''
-            if [[ "$log" != syslog && "$log" != /dev/stderr ]]; then
-                MARK_PROBLEM="Setup could not check whether Dovecot accepts the change, because Dovecot does not log to the journal (log_path = $(plain "${log:-unknown}"))."
+            if [[ -z "$log" ]]; then
+                MARK_PROBLEM='Setup could not check whether Dovecot accepts the change, because doveconf -h log_path gave no answer. Run it yourself to see why, then run setup again.'
+                return 1
+            elif ! logs_to_journal "$log"; then
+                MARK_PROBLEM="Setup could not check whether Dovecot accepts the change, because Dovecot does not log to the journal (log_path = $(plain "$log")). $(dovecot_log_advice)"
                 return 1
             fi
             limited journalctl --sync || true
             JOURNAL_CURSOR="$(limited journalctl -q -n 0 --show-cursor | sed -n 's/^-- cursor: //p')" || JOURNAL_CURSOR=''
             if [[ -z "$JOURNAL_CURSOR" ]]; then
-                MARK_PROBLEM='Setup could not check whether Dovecot accepts the change, because journalctl gave no answer.'
+                MARK_PROBLEM='Setup could not check whether Dovecot accepts the change, because journalctl gave no answer. Look at systemctl status systemd-journald. When journalctl -n 1 shows a message again, run setup again.'
                 return 1
             fi
             ;;
@@ -516,7 +538,7 @@ mark_reload() {
             MAIN_BEFORE="$(sed -n 's/^main //p' <<< "$processes")"
             WORKER_TYPES="$(awk 'NF && $1 != "main" { print $1 }' <<< "$processes" | sort -u)"
             if [[ -z "$MAIN_BEFORE" || -z "$WORKER_TYPES" ]]; then
-                MARK_PROBLEM='Setup could not check whether rspamd accepts the change, because it found no processes of it.'
+                MARK_PROBLEM='Setup could not check whether rspamd accepts the change, because it found no processes of it. Look at systemctl status rspamd and restart it: systemctl restart rspamd. Then run setup again.'
                 return 1
             fi
             ;;
@@ -663,7 +685,7 @@ When the cause is fixed, run setup again."
     fi
     if ! mark_reload "$service"; then
         rm -f "$new"
-        die "$MARK_PROBLEM $file was not changed, and $service was not reloaded."
+        die "$file was not changed, and $service was not reloaded. $MARK_PROBLEM"
     fi
     BACKUP=-
     if [[ "$OLD_HASH" != - ]]; then backup "$file"; fi
@@ -671,6 +693,7 @@ When the cause is fixed, run setup again."
 
     # From here until drop_pending nothing is printed: if the terminal is gone, that would end the script.
     PENDING=([file]="$file" [service]="$service" [backup]="$BACKUP" [old]="$OLD_HASH" [new]="$NEW_HASH")
+    # `leave` speaks of it only while the record is there, so it is right at every moment.
     CHANGING="$file"
     save_own "$PENDING_FILE" "file=$file
 service=$service
@@ -680,7 +703,9 @@ new=$NEW_HASH"
     mv -fT "$new" "$file"
     sync "${file%/*}"
     SWAPPED_AT="$(process_clock)" || SWAPPED_AT=''
-    limited systemctl reload "$service" >> "$LOG_FILE" 2>&1 || code=$?
+    # In a subshell, here and in undo_change: otherwise the output of this shell would go to the log meanwhile, and
+    # with it what `leave` says on the terminal if a signal arrives.
+    (limited systemctl reload "$service") >> "$LOG_FILE" 2>&1 || code=$?
     if ((code != 0)); then
         reason="systemctl reload $service failed with exit code $code."
         if ((code == 124 || code == 137)); then reason="systemctl reload $service did not end within 30 seconds."; fi
@@ -688,15 +713,20 @@ new=$NEW_HASH"
         drop_pending
         CHANGING=''
         if [[ "$own" == yes ]]; then record_generated "$file" "$NEW_HASH"; fi
+        if [[ "$UNREAD_SERVICE" == "$service" ]]; then UNREAD_SERVICE=''; fi
         return 0
     else
         reason="$service did not show within 15 seconds that it uses the new file."
+        if [[ "$service" == dovecot ]]; then
+            reason+=" If log_path was changed since Dovecot was started, it still logs to the old place. Then restart it: systemctl restart dovecot"
+        fi
     fi
     undo_change || true
-    CHANGING=''
-    die "The change of $file failed: $reason
+    complain "error: The change of $file failed: $reason
 $UNDO_TEXT
 $(where_to_look "$service") When the cause is fixed, run setup again."
+    CHANGING=''
+    exit 1
 }
 
 # Undoes the change in PENDING and reloads the service, and says in UNDO_TEXT how that went. Returns 1 if the old
@@ -704,6 +734,8 @@ $(where_to_look "$service") When the cause is fixed, run setup again."
 # show that it has read it. The record is not needed any more then: whenever the service reads its files again
 # it gets the old one, and the record could not do more than that. It must not print anything, see above.
 UNDO_TEXT=''
+# The service whose file somebody else has changed after an interrupted run. It may not have read that file.
+UNREAD_SERVICE=''
 undo_change() {
     local file="${PENDING[file]}" service="${PENDING[service]}" backup="${PENDING[backup]}" old="${PENDING[old]}"
     local live copy="${PENDING[file]}.emailsquire-new"
@@ -716,6 +748,9 @@ undo_change() {
         drop_pending
         UNDO_TEXT="$file was changed after setup had changed it, so it is kept as it is. Its backup is $backup."
         if [[ "$backup" == - ]]; then UNDO_TEXT="${UNDO_TEXT% Its*}"; fi
+        UNDO_TEXT+="
+Setup did not reload $service for it. When the file is right, do that yourself: systemctl reload $service"
+        UNREAD_SERVICE="$service"
         return 0
     elif [[ "$live" == "${PENDING[new]}" && "$old" == - ]]; then
         if ! rm -f "$file"; then
@@ -724,8 +759,8 @@ undo_change() {
         fi
     elif [[ "$live" == "${PENDING[new]}" ]]; then
         # Never from a backup that is not what it was, and never half of it.
-        if ! { cp -aT "$backup" "$copy" && [[ "$(file_state "$copy")" == "$old" ]] && sync "$copy" \
-            && mv -fT "$copy" "$file"; } 2>> "${LOG_FILE:-/dev/null}"; then
+        if ! (cp -aT "$backup" "$copy" && [[ "$(file_state "$copy")" == "$old" ]] && sync "$copy" \
+            && mv -fT "$copy" "$file") 2>> "${LOG_FILE:-/dev/null}"; then
             rm -f "$copy"
             UNDO_TEXT="The old version of $file could not be put back, because its backup $backup is missing, damaged or could not be copied. The new version, which setup had checked, is still there."
             return 1
@@ -741,7 +776,7 @@ undo_change() {
     # It may be down because of that file.
     mark_reload "$service" || true
     SWAPPED_AT="$(process_clock)" || SWAPPED_AT=''
-    if limited systemctl reload-or-restart "$service" >> "${LOG_FILE:-/dev/null}" 2>&1 && within 15 was_reloaded "$service"; then
+    if (limited systemctl reload-or-restart "$service") >> "${LOG_FILE:-/dev/null}" 2>&1 && within 15 was_reloaded "$service"; then
         drop_pending
         return 0
     fi
@@ -787,11 +822,15 @@ Look at $DOVECOT_CONF and $DKIM_CONF; older versions are in $BACKUP_ROOT. When b
     fi
     open_log
     say "The last run was stopped while it changed $file. Undoing that change first."
+    CHANGING="$file"
     undo_change || code=$?
     if ((code == 1)); then
-        refuse "$UNDO_TEXT
-If you want to keep the file as it is now, reload ${PENDING[service]}, delete $PENDING_FILE and run setup again."
+        complain "$UNDO_TEXT
+If you want to keep the file as it is now, reload ${PENDING[service]}, delete $PENDING_FILE and run setup again." "$NOTHING_CHANGED"
+        CHANGING=''
+        exit 3
     fi
+    CHANGING=''
     NOTHING_CHANGED='Apart from what is described above, nothing was changed.'
     if ((code != 0)); then
         die "$UNDO_TEXT

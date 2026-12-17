@@ -361,21 +361,27 @@ step_caches() {
 # ---------------------------------------------------------------------------------------------------
 # Dovecot
 
-# Only while step_dovecot runs, and never exported.
+# Only for as long as it is needed, and never exported.
 DOVEADM_KEY=''
+# Sets DOVEADM_KEY. Fails if .env has none, or one with characters that could mean something in Dovecot's
+# configuration.
+read_doveadm_key() {
+    DOVEADM_KEY="$(env_get DOVEADM_API_KEY)" || return 1
+    [[ "$DOVEADM_KEY" =~ ^[A-Za-z0-9._~+/=-]+$ && "$DOVEADM_KEY" != CHANGE-ME ]]
+}
+
+# Prints our file for Dovecot, with DOVEADM_KEY in it. Only for $(...): VALUES would keep the key otherwise.
+dovecot_conf() {
+    VALUES=([DOVEADM_API_KEY]="$DOVEADM_KEY" [DOVEADM_PORT]="$DOVEADM_PORT")
+    render "$RELEASE_DIR/deploy/dovecot/99-emailsquire.conf.in"
+}
 
 step_dovecot() {
-    local content code=0
-    DOVEADM_KEY="$(env_get DOVEADM_API_KEY)" || code=$?
-    # Other characters could mean something in Dovecot's configuration.
-    if ((code != 0)) || [[ ! "$DOVEADM_KEY" =~ ^[A-Za-z0-9._~+/=-]+$ || "$DOVEADM_KEY" == CHANGE-ME ]]; then
+    local content
+    if ! read_doveadm_key; then
         die "DOVEADM_API_KEY in $ENV_FILE is missing, or it has characters other than letters, digits and . _ ~ + / = -. Enter a new random key, such as the output of openssl rand -hex 32, then run setup again."
     fi
-    VALUES=()
-    VALUES[DOVEADM_API_KEY]="$DOVEADM_KEY"
-    VALUES[DOVEADM_PORT]="$DOVEADM_PORT"
-    content="$(render "$RELEASE_DIR/deploy/dovecot/99-emailsquire.conf.in")" || die "$DOVECOT_CONF could not be written."
-    VALUES=()
+    content="$(dovecot_conf)" || die "$DOVECOT_CONF could not be written."
     replace_live "$DOVECOT_CONF" 0600 root:root dovecot check_dovecot dovecot_is_ready < <(printf '%s\n' "$content")
     # Not always what was just proven: the operator may have changed the file, and then it is kept.
     if ! dovecot_answers; then

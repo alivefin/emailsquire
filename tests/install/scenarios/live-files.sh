@@ -12,6 +12,7 @@ GUIDE_MAP=/etc/rspamd/dkim_selectors.map
 OUR_MAP=/etc/rspamd/emailsquire/dkim_selectors.map
 PENDING=/var/lib/emailsquire/pending
 BACKUPS=/var/backups/emailsquire
+LOG_CONF=/etc/dovecot/conf.d/98-log.conf
 WORK_DIR=/run/emailsquire-setup
 LOG_FILE=/var/log/emailsquire-setup.log
 PRINTED=$STATE_DIR/printed
@@ -64,6 +65,13 @@ reload_with() {
     printf '[Service]\nExecReload=\nExecReload=%s\n' "$2" > "/etc/systemd/system/$1.service.d/test.conf"
     systemctl daemon-reload
 }
+# Reloads for real, but with a mistake that is there only while the service reads its files. So the check of
+# setup cannot see it, systemctl succeeds, and the service goes on with its old configuration.
+reload_refused() {
+    local broken=/etc/dovecot/conf.d/98-test.conf process="\$MAINPID"
+    if [[ "$1" == rspamd ]]; then broken=/etc/rspamd/local.d/actions.conf; fi
+    reload_with "$1" "+/bin/sh -c 'echo \"broken {\" > $broken; kill -HUP $process; sleep 2; rm $broken'"
+}
 reload_normally() {
     rm -r "/etc/systemd/system/$1.service.d"
     systemctl daemon-reload
@@ -76,9 +84,11 @@ reloads_since() {
     journalctl -q -o cat --after-cursor="$1" | grep -cE '^(Reloaded|Started|Stopped) (dovecot|rspamd)\.service' || true
 }
 
-# stopped_in_reload SERVICE SIGNAL CODE: setup gets the signal while the reload of its change hangs.
+# stopped_in_reload SERVICE SIGNAL CODE: setup gets the signal while the reload of its change hangs, or that of
+# its undo if there is a pending change already.
 stopped_in_reload() {
     local pid deadline=$((SECONDS + 120)) code=0
+    ! pgrep -f '^/bin/sleep 600' > /dev/null || fail 'a reload hangs already'
     reload_with "$1" '/bin/sleep 600'
     setsid "$RELEASE_DIR/scripts/emailsquire-setup" "${SETUP_OPTIONS[@]}" < /dev/null &> "$STATE_DIR/stopped-run" &
     pid=$!
@@ -94,6 +104,23 @@ stopped_in_reload() {
     cat "$STATE_DIR/stopped-run" >> "$PRINTED"
     [[ -s "$PENDING" ]] || fail 'the pending change is not recorded'
     assert_eq 'root:root 644' "$(stat -c '%U:%G %a' "$PENDING")"
+}
+
+# The last message of a stopped run, on the terminal and in the log.
+announces_undo() {
+    local text="Setup was stopped while it changed $1."
+    assert_contains "$(tail -n 1 "$STATE_DIR/stopped-run")" "$text"
+    assert_contains "$(tail -n 1 "$LOG_FILE")" "$text"
+}
+end_hanging_reload() {
+    pkill -f '^/bin/sleep 600'
+    while pgrep -f '^/bin/sleep 600' > /dev/null; do sleep 0.05; done
+}
+# library COMMANDS: runs them in a shell that has the functions of setup. Sets OUT.
+library() {
+    OUT="$(bash -c "set -Eeuo pipefail; RELEASE_DIR=$RELEASE_DIR; DRY_RUN=no
+        for part in lib preflight steps; do . $RELEASE_DIR/scripts/setup/\$part.sh; done; $1" 2>&1)"
+    indent <<< "$OUT"
 }
 
 # The directories are closed to everyone but root, and nothing in them is more open than the original.
@@ -126,11 +153,8 @@ failing_changes() {
     stops 1 "$service did not" "$file is as it was before" "systemctl status $service"
     undone
 
-    # The check of setup cannot see this one: the mistake is there only while the service reads its files.
     echo "-- $service: the service refuses its configuration"
-    local broken=/etc/dovecot/conf.d/98-test.conf process="\$MAINPID"
-    if [[ "$service" == rspamd ]]; then broken=/etc/rspamd/local.d/actions.conf; fi
-    reload_with "$service" "+/bin/sh -c 'echo \"broken {\" > $broken; kill -HUP $process; sleep 2; rm $broken'"
+    reload_refused "$service"
     stops 1 "$service did not" "$file is as it was before"
     undone
     reload_normally "$service"
@@ -178,15 +202,37 @@ dovecot_fails() {
     for signal in 'TERM 143' 'HUP 129'; do
         # shellcheck disable=SC2086 # two arguments
         stopped_in_reload dovecot $signal
-        assert_contains "$(< "$LOG_FILE")" "Setup was stopped while it changed $DOVECOT_CONF"
+        [[ -e "$DOVECOT_CONF" ]] || fail 'it was not stopped after the swap'
+        announces_undo "$DOVECOT_CONF"
         [[ ! -e "$WORK_DIR" ]] || fail "$WORK_DIR was left behind"
+        assert_mail_works
+        end_hanging_reload
+        # And again while the next run undoes it.
+        # shellcheck disable=SC2086
+        stopped_in_reload dovecot $signal
+        [[ ! -e "$DOVECOT_CONF" ]] || fail 'it was not stopped in the undo'
+        announces_undo "$DOVECOT_CONF"
         reload_normally dovecot
         systemctl restart dovecot
         assert_mail_works
+        library recover_pending
+        [[ ! -e "$PENDING" ]] || fail 'there still is a pending change'
     done
+
+    echo '-- dovecot: the change cannot be recorded, so it is not made'
+    end="$(journal_end)"
+    mkdir "$PENDING.new"
+    setup
+    assert_eq 1 "$RC"
+    assert_not_contains "$OUT" 'undoes that change'
+    assert_not_contains "$OUT" 'Setup was stopped while'
+    [[ ! -e "$DOVECOT_CONF" && ! -e "$PENDING" ]] || fail 'the change was made'
+    assert_eq 0 "$(reloads_since "$end")"
+    rmdir "$PENDING.new"
 
     echo '-- dovecot: setup is killed'
     stopped_in_reload dovecot KILL 137
+    [[ -e "$DOVECOT_CONF" ]] || fail 'it was not killed after the swap'
     reload_normally dovecot
     systemctl restart dovecot
     assert_mail_works
@@ -249,7 +295,7 @@ rspamd_fails() {
     end="$(journal_end)"
     cp /usr/bin/systemctl "$STATE_DIR/systemctl"
     stub /usr/bin/systemctl "if [[ \"\$*\" == *MainPID* ]]; then echo 0; exit; fi; exec $STATE_DIR/systemctl \"\$@\""
-    stops 1 'could not' "$DKIM_CONF"
+    stops 1 'could not' "$DKIM_CONF" 'systemctl restart rspamd'
     unstub
     assert_eq "$before" "$(state_of "$DKIM_CONF")"
     assert_eq 0 "$(reloads_since "$end")"
@@ -264,6 +310,20 @@ rspamd_fails() {
     run_setup
     says 'Undoing that change' "$DKIM_CONF is as it was before" "$DONE"
     changed
+
+    echo '-- rspamd: the owner changes the file after an interruption'
+    cp -p "$STATE_DIR/dkim-before" "$DKIM_CONF"
+    systemctl reload rspamd
+    stopped_in_reload rspamd KILL 137
+    end_hanging_reload
+    reload_normally rspamd
+    echo '# by the owner' >> "$DKIM_CONF"
+    before="$(state_of "$DKIM_CONF")"
+    completes
+    # rspamd still has the old map, and nothing that setup says may hide that.
+    says "$DKIM_CONF was changed" kept 'systemctl reload rspamd' 'rspamd may still use its old configuration'
+    assert_not_contains "$OUT" 'work with it'
+    assert_eq "$before" "$(state_of "$DKIM_CONF")"
 
     echo '-- rspamd: the server restarts in the middle'
     cp -p "$STATE_DIR/dkim-before" "$DKIM_CONF"
@@ -382,6 +442,11 @@ finished() {
     assert_same_snapshot "$before" "$(snapshot)"
     assert_eq "$backups" "$(find "$BACKUPS")"
     assert_eq 0 "$(reloads_since "$end")"
+    # Reloads would have been counted.
+    systemctl reload dovecot
+    assert_eq 1 "$(reloads_since "$end")"
+    systemctl reload rspamd
+    assert_eq 2 "$(reloads_since "$end")"
 
     echo '-- a new version of our own file replaces the old one, which is backed up'
     local old template="$RELEASE_DIR/deploy/dovecot/99-emailsquire.conf.in"
@@ -391,12 +456,18 @@ finished() {
     stops 1 'dovecot did not' "$DOVECOT_CONF is as it was before"
     assert_eq "$old" "$(sha256sum < "$DOVECOT_CONF")"
     assert_eq 'root:root 600' "$(stat -c '%U:%G %a' "$DOVECOT_CONF")"
+    # Socket and API work with the old file too. Only Dovecot's own message shows that it has refused the new one.
+    reload_refused dovecot
+    stops 1 'dovecot did not' "$DOVECOT_CONF is as it was before"
+    assert_eq "$old" "$(sha256sum < "$DOVECOT_CONF")"
     reload_normally dovecot
     completes
     assert_contains "$(< "$DOVECOT_CONF")" '# A newer release.'
-    assert_eq 2 "$(find "$BACKUPS" -name 99-emailsquire.conf | wc -l)"
+    assert_eq 3 "$(find "$BACKUPS" -name 99-emailsquire.conf | wc -l)"
     assert_eq "$old" "$(find "$BACKUPS" -name 99-emailsquire.conf -exec sha256sum {} + | sed 's/ .*/  -/' | sort -u)"
     changed
+
+    log_to_a_file
 
     echo '-- the owner changes the file after an interruption'
     echo '# An even newer release.' >> "$template"
@@ -407,7 +478,7 @@ finished() {
     old="$(state_of "$DOVECOT_CONF")"
     end="$(journal_end)"
     completes
-    says "$DOVECOT_CONF was changed" kept
+    says "$DOVECOT_CONF was changed" kept 'systemctl reload dovecot' 'dovecot may still use its old configuration'
     assert_eq "$old" "$(state_of "$DOVECOT_CONF")"
     assert_eq 0 "$(reloads_since "$end")"
     changed
@@ -423,4 +494,46 @@ finished() {
     assert_contains "$(tr -d '\0' < "$STATE_DIR/processes")" 'systemctl reload'
     assert_no_secrets "$PRINTED" "$LOG_FILE" "$STATE_DIR"/processes*
 }
+
+# Setup proves a change of Dovecot with the journal. Without that it changes nothing, and it goes on only if it
+# does not have to change Dovecot's file.
+log_to_a_file() {
+    local before template="$RELEASE_DIR/deploy/dovecot/99-emailsquire.conf.in"
+    echo '-- dovecot logs to a file, and our file is up to date'
+    echo 'log_path = /var/log/dovecot.log' > "$LOG_CONF"
+    systemctl restart dovecot
+    before="$(state_of "$DOVECOT_CONF")"
+    completes
+    assert_eq "$before" "$(state_of "$DOVECOT_CONF")"
+
+    echo '-- dovecot logs to a file, and our file is of an older release'
+    cp -p "$DOVECOT_CONF" "$STATE_DIR/our-file"
+    echo '# A release for the log.' >> "$template"
+    before="$(snapshot)"
+    stops 3 'log_path = syslog' 'systemctl restart dovecot' "$DOVECOT_CONF" 'Nothing was changed.'
+    # The user is there already.
+    assert_not_contains "$OUT" useradd
+    assert_same_snapshot "$before" "$(snapshot)"
+
+    echo '-- dovecot logs to a file, and the owner has changed our file'
+    echo '# by the owner' >> "$DOVECOT_CONF"
+    completes
+    says "$DOVECOT_CONF was changed on this server and is kept"
+    cp -p "$STATE_DIR/our-file" "$DOVECOT_CONF"
+
+    echo '-- dovecot logs to a file: the step itself stops too'
+    # shellcheck disable=SC2016 # the inner shell expands it
+    library 'mark_reload dovecot || echo "$MARK_PROBLEM"'
+    says 'log_path = syslog' 'systemctl restart dovecot' "$DOVECOT_CONF"
+
+    echo '-- dovecot logs to a file until it is restarted'
+    rm "$LOG_CONF"
+    systemctl reload dovecot
+    stops 1 'dovecot did not' log_path 'systemctl restart dovecot' "$DOVECOT_CONF is as it was before"
+    systemctl restart dovecot
+    completes
+    assert_contains "$(< "$DOVECOT_CONF")" '# A release for the log.'
+    changed
+}
+
 run_parts dovecot_fails rspamd_fails finished
