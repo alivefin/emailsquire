@@ -148,6 +148,12 @@ upgraded() {
     # Nobody had changed them, so they are those of this release now. The guide of v0.2.0 had another php-fpm.conf.
     cmp "$RELEASE_DIR/deploy/systemd/emailsquire-queue.service" "$UNITS/emailsquire-queue.service"
     says '/etc/emailsquire/php-fpm.conf was changed on this server and is kept'
+    echo '-- fail2ban starts without the directory of the log'
+    rm -r /var/lib/emailsquire/storage/logs
+    systemctl restart fail2ban
+    within_seconds 30 fail2ban-client status emailsquire
+    assert_contains "$(fail2ban-client status)" sshd
+    assert_eq emailsquire "$(stat -c %U /var/lib/emailsquire/storage/logs/laravel.log)"
     signs_in
     assert_mail_works
     assert_modphp_works

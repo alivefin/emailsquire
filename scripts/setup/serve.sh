@@ -79,6 +79,7 @@ step_units() {
     install_generated "$FPM_CONF" 0640 root:emailsquire < <(printf '%s\n' "$POOL")
     # Before the first one is there.
     missing=("${UNITS_MISSING[@]}")
+    if [[ "$ENABLE_LOG_UNIT" == yes ]]; then missing+=("$LOG_UNIT"); fi
     if keeps_purge_off; then missing+=("${PURGE_MISSING[@]}"); fi
     if ((${#missing[@]} > 0)); then state_set units "${missing[*]}"; fi
     if keeps_purge_off; then forget_purge_timer; fi
@@ -92,7 +93,8 @@ step_units() {
         reload_systemd
     fi
     add_conditions
-    # The app would make it at the first message, but fail2ban does not start a jail without its log.
+    # fail2ban starts it from now on, and does not start at all without the log.
+    if [[ "$ENABLE_LOG_UNIT" == yes ]]; then run "Enabling $LOG_UNIT" limited systemctl enable --quiet "$LOG_UNIT"; fi
     if ! as_app test -e "$LARAVEL_LOG"; then run "Creating $LARAVEL_LOG" as_app touch "$LARAVEL_LOG"; fi
     step_fail2ban
 }
@@ -171,15 +173,23 @@ $(console_state)"
 # Each unit has to stay off during maintenance, also one that the owner has written. systemd has read them all by now.
 add_conditions() {
     local unit units=()
-    for unit in "$RELEASE_DIR"/deploy/systemd/*; do
-        unit="${unit##*/}"
-        if [[ -e "/etc/systemd/system/$unit" && "$(show_unit LoadState "$unit")" != masked ]]; then units+=("$unit"); fi
-    done
+    mapfile -t units < <(stopping_units)
     for unit in "${units[@]}"; do ensure_maintenance_condition "$unit"; done
     reload_systemd
     for unit in "${units[@]}"; do
         if ! stops_for_maintenance "$unit"; then
             TODO+=("The unit $unit would also start during an upgrade, because something takes back ConditionPathExists=!$MAINTENANCE. Look at: systemctl cat $unit")
+        fi
+    done
+}
+
+# stopping_units: prints this release's units that are installed and not masked, apart from LOG_UNIT.
+stopping_units() {
+    local unit
+    for unit in "$RELEASE_DIR"/deploy/systemd/*; do
+        unit="${unit##*/}"
+        if [[ "$unit" != "$LOG_UNIT" && -e "/etc/systemd/system/$unit" && "$(show_unit LoadState "$unit")" != masked ]]; then
+            printf '%s\n' "$unit"
         fi
     done
 }

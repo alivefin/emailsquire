@@ -776,10 +776,7 @@ stop_emailsquire() {
         ensure_maintenance_condition "$unit"
     done
     if ((${#units[@]} > 0)); then run 'Telling systemd about the units' limited systemctl daemon-reload; fi
-    for unit in "$RELEASE_DIR"/deploy/systemd/*; do
-        unit="${unit##*/}"
-        if [[ -e "/etc/systemd/system/$unit" && "$(show_unit LoadState "$unit")" != masked ]]; then units+=("$unit"); fi
-    done
+    mapfile -t -O "${#units[@]}" units < <(stopping_units)
     for unit in "${units[@]}"; do
         if ! stops_for_maintenance "$unit"; then
             die "The unit $unit would also start during the upgrade, because something takes back ConditionPathExists=!$MAINTENANCE. Look at: systemctl cat $unit"
