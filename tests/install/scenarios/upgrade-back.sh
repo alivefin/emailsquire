@@ -104,7 +104,7 @@ no_way_back() {
     systemctl daemon-reload
     upgrade
     assert_eq 1 "$RC"
-    says "did not start, or did not go on running: $WORKER" 'is complete, but not all of EmailSquire runs' 'There is no way back to v99.2.0'
+    says "did not start, or did not go on running: $WORKER" 'is complete. Not all of EmailSquire runs. These are off: ' 'There is no way back to v99.2.0'
     [[ ! -e "$MAINTENANCE" ]] || fail 'the marker is still there'
     assert_console_works
     add_row three@example.org
