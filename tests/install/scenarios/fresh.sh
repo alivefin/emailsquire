@@ -24,8 +24,8 @@ installs() {
     says "$DONE" "https://$ADMIN_HOST" 'authenticator app'
     assert_not_contains "$OUT" 'stopped unexpectedly'
     assert_eq "$others" "$(running_state | grep -A 3 -E '^Id=(mariadb|postfix)' || true)"
-    assert_eq "state=tarball version=$(< "$RELEASE_DIR/VERSION") schema_created=0" \
-        "$(for key in state version schema_created; do grep "^$key=" "$STATE_FILE"; done | paste -s -d ' ')"
+    assert_eq "state=tarball version=$(< "$RELEASE_DIR/VERSION") schema_created=0 takes_over=yes" \
+        "$(for key in state version schema_created takes_over; do grep "^$key=" "$STATE_FILE"; done | paste -s -d ' ')"
     [[ ! -e "$PENDING" ]] || fail 'there is a pending change'
 
     echo '-- the link is on the terminal and nowhere else'

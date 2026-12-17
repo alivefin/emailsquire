@@ -247,6 +247,9 @@ services_fail() {
     stops 1 run_setup "${CERTBOT_OPTIONS[@]}"
     says emailsquire-fpm.service 'journalctl' 'run setup again'
     no_unit_is_on
+    # All unit files are there and off now. The next run still has to take this for a new installation, not for one whose
+    # owner has turned them off.
+    grep -qx takes_over=no "$STATE_FILE" || fail 'the state file does not say that this is a new installation'
     apache_is_as_before
     assert_eq active "$(systemctl is-active php8.4-fpm)"
     rm -r /etc/systemd/system/emailsquire-fpm.service.d
@@ -351,6 +354,8 @@ after_the_kill() {
     echo '-- the next run completes, without a terminal and so without a link'
     certbot_does 'fails'
     completes run_setup "${CERTBOT_OPTIONS[@]}"
+    assert_eq enabled "$(systemctl is-enabled "${OUR_UNITS[@]}" | sort -u)"
+    assert_eq active "$(systemctl is-active "${OUR_UNITS[@]}" | sort -u)"
     says "$CREATE_ADMIN $ADMIN_EMAIL"
     assert_eq '' "$(links)"
     assert_eq 0 "$(mariadb -NBe 'SELECT COUNT(*) FROM emailsquire.users')"

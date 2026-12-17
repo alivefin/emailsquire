@@ -241,7 +241,7 @@ value_in() {
     sed -n "s/^$2=//p" "$1" | tail -n 1
 }
 
-# Keys: state, version, packages, schema_created, migration, fail2ban, running, units.
+# Keys: state, version, packages, schema_created, migration, fail2ban, running, units, takes_over.
 state_get() { value_in "$STATE_FILE" "$1"; }
 
 # save_own FILE CONTENT: replaces a file of setup's own in one step, so that a power cut leaves the old or
@@ -478,7 +478,9 @@ list_harmless() {
     )
 }
 is_harmless() {
-    local line="${1,,}" pattern
+    local line pattern
+    if ((${#1} > LONGEST_LINE)); then return 1; fi
+    line="${1,,}"
     if ((${#HARMLESS[@]} == 0)); then list_harmless; fi
     line="${line//$'\t'/ }"
     while [[ "$line" == *'  '* ]]; do line="${line//  / }"; done
@@ -490,45 +492,73 @@ is_harmless() {
     return 1
 }
 
-# quote_after QUOTE LINE ESCAPES SINGLE COMMENTS: prints the quote that is open at the end of LINE, if QUOTE is open before
-# it. The programs do not agree on the rest: whether a backslash takes away the meaning of a quote (ESCAPES), whether '
-# is one (SINGLE), and whether ; or # begins a comment after a value (COMMENTS).
+# quote_after QUOTE LINE ESCAPES SINGLE COMMENTS: sets QUOTE_OPEN to the quote that is open at the end of LINE, if QUOTE is
+# open before it. The programs do not agree on the rest: whether a backslash takes away the meaning of a quote (ESCAPES),
+# whether ' is one (SINGLE), and whether ; or # begins a comment after a value (COMMENTS).
+QUOTE_OPEN=''
 quote_after() {
-    local quote="$1" line="$2" i character before=' '
+    local line="$2" i character before=' '
+    QUOTE_OPEN="$1"
     for ((i = 0; i < ${#line}; i++)); do
         character="${line:i:1}"
         if [[ "$character" == \\ && "$3" == yes ]]; then
             i=$((i + 1))
-        elif [[ -n "$quote" ]]; then
-            if [[ "$character" == "$quote" ]]; then quote=''; fi
+        elif [[ -n "$QUOTE_OPEN" ]]; then
+            if [[ "$character" == "$QUOTE_OPEN" ]]; then QUOTE_OPEN=''; fi
         elif [[ "$character" == '"' || ( "$character" == "'" && "$4" == yes ) ]]; then
-            quote="$character"
+            QUOTE_OPEN="$character"
         elif [[ "$5" == yes && "$character" == [\;#] && "$before" == [[:space:]] ]]; then
             break
         fi
         before="$character"
     done
-    printf '%s' "$quote"
 }
+
+# A file can be of any size, and Bash is slow with long texts. Beyond these limits nothing is read, and so nothing shown:
+# the characters of a line, all the characters in lines with a quote, the lines of a file, and the lines of a difference.
+LONGEST_LINE=500
+MOST_QUOTED=40000
+MOST_LINES=10000
+MOST_DIFFERENCES=400
 
 # continued_lines FILE: prints the number of each line that can belong to the value before it, because that one ends with a
 # backslash or a quote is open. Comments and empty lines do not end a value that goes on after a backslash. Where
-# programs read quotes in different ways, one that would see an open quote is enough.
+# programs read quotes in different ways, one that would see an open quote is enough. Prints "from N" if this is not known
+# for line N and those after it.
 continued_lines() {
-    local line text number=0 more=no goes_on ways=() open=() way i
+    local line end number=0 quoted=0 more=no comment inside ways=() open=() way i
     for i in yes\ {yes,no}\ {yes,no} no\ {yes,no}\ {yes,no}; do ways+=("$i") open+=(''); done
     while IFS= read -r line || [[ -n "$line" ]]; do
         number=$((number + 1))
-        goes_on="$more"
-        for i in "${!open[@]}"; do if [[ -n "${open[i]}" ]]; then goes_on=yes; fi; done
-        if [[ "$goes_on" == yes ]]; then echo "$number"; fi
-        text="${line#"${line%%[![:space:]]*}"}"
-        if [[ "$line" =~ \\[[:space:]]*$ ]]; then more=yes; elif [[ -n "$text" && "$text" != [\;#]* ]]; then more=no; fi
+        inside=no
+        for i in "${!open[@]}"; do if [[ -n "${open[i]}" ]]; then inside=yes; fi; done
+        if [[ "$more" == yes || "$inside" == yes ]]; then echo "$number"; fi
+        if ((number > MOST_LINES)); then
+            echo "from $number"
+            return 0
+        fi
+        # Its last part is enough to see whether it goes on. Nothing but spaces there leaves that open.
+        end="$line"
+        if ((${#line} > LONGEST_LINE)); then end="${line: -LONGEST_LINE}"; fi
+        comment=no
+        if [[ "${line:0:LONGEST_LINE}" =~ ^[[:space:]]*[\;#] ]]; then comment=yes; fi
+        if [[ "$end" =~ \\[[:space:]]*$ || ( "${#line}" -gt "$LONGEST_LINE" && "$end" =~ ^[[:space:]]*$ ) ]]; then
+            more=yes
+        elif [[ "$comment" == no && ! "$end" =~ ^[[:space:]]*$ ]]; then
+            more=no
+        fi
         if [[ "$line" != *[\"\']* ]]; then continue; fi
+        if [[ "$comment" == yes && "$inside" == no ]]; then continue; fi
+        quoted=$((quoted + ${#line}))
+        if ((${#line} > LONGEST_LINE || quoted > MOST_QUOTED)); then
+            echo "from $((number + 1))"
+            return 0
+        fi
         for i in "${!ways[@]}"; do
-            if [[ -z "${open[i]}" && "$text" == [\;#]* ]]; then continue; fi
+            if [[ -z "${open[i]}" && "$comment" == yes ]]; then continue; fi
             read -ra way <<< "${ways[i]}"
-            open[i]="$(quote_after "${open[i]}" "$line" "${way[@]}")"
+            quote_after "${open[i]}" "$line" "${way[@]}"
+            open[i]="$QUOTE_OPEN"
         done
     done < "$1"
 }
@@ -537,18 +567,23 @@ continued_lines() {
 # without any secret. A line that only their file has is shown only if it is harmless in itself and does not belong to
 # a value that began before it. Those of the release have no secret but the key for Dovecot's API.
 say_kept() {
-    local difference line='' shown='' number=0 count=0 hidden='(a line that is not shown here, because it could have a secret)'
+    local difference line='' shown='' number=0 count=0 unknown=0 rest hidden='(a line that is not shown here, because it could have a secret)'
     local -A continued=()
-    while IFS= read -r line; do continued[$line]=1; done < <(continued_lines "$1")
+    while IFS= read -r line; do
+        if [[ "$line" == 'from '* ]]; then unknown="${line#from }"; else continued[$line]=1; fi
+    done < <(continued_lines "$1")
     # diff exits 1 when there is a difference.
     difference="$(diff -u --label "$1 (kept)" --label "$1 (of this release)" "$1" "$2")" || true
+    rest="$(($(wc -l <<< "$difference") - MOST_DIFFERENCES))"
     while IFS= read -r line; do
         count=$((count + 1))
         if ((count > 2)); then
             case "$line" in
                 '@@ -'*) if [[ "$line" =~ ^@@\ -([0-9]+) ]]; then number="${BASH_REMATCH[1]}"; fi ;;
                 -*)
-                    if [[ -v "continued[$number]" ]] || ! is_harmless "${line:1}"; then line="-$hidden"; fi
+                    if [[ -v "continued[$number]" ]] || ((unknown > 0 && number >= unknown)) || ! is_harmless "${line:1}"; then
+                        line="-$hidden"
+                    fi
                     number=$((number + 1))
                     ;;
                 ' '* | +*)
@@ -561,7 +596,8 @@ say_kept() {
             esac
         fi
         shown+="$line"$'\n'
-    done <<< "$difference"
+    done < <(head -n "$MOST_DIFFERENCES" <<< "$difference")
+    if ((rest > 0)); then shown+="($rest more lines of the difference are not shown)"$'\n'; fi
     say "$1 was changed on this server and is kept. The difference to the one of this release:" "$(plain_lines <<< "${shown%$'\n'}")"
     KEPT+=("$1")
 }

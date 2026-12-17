@@ -194,7 +194,7 @@ confirmed() {
     unstub
     assert_eq 1 "$RC"
     says 'E: no network' 'run setup again'
-    assert_eq state=setup-started "$(< "$STATE_FILE")"
+    assert_eq $'takes_over=no\nstate=setup-started' "$(< "$STATE_FILE")"
     # Other packages of a mail server are neither removed nor upgraded.
     local line
     for line in 'Remv postfix [3.10.5-1]' 'Inst postfix [3.10.5-1] (3.10.6-1 Debian:13/stable [arm64])'; do

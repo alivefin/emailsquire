@@ -101,7 +101,7 @@ installing() {
 
 # What the owner has written is shown only where it cannot be a secret.
 showing_differences() {
-    local line hidden='-(a line that is not shown here, because it could have a secret)'
+    local line long i hidden='-(a line that is not shown here, because it could have a secret)'
     while IFS= read -r line; do
         printf '%s\n' "$line" > "$DEST"
         install_text new
@@ -232,7 +232,32 @@ TEXT
     assert_not_contains "$OUT" www-data
     assert_not_contains "$OUT" line1
 
+    # Neither a line nor a file of any length may hold setup up. After a quote in a line that is too long to read, nothing
+    # is known about the next ones.
+    quickly() {
+        local before=$SECONDS
+        install_text new
+        assert_eq 0 "$RC"
+        ((SECONDS - before <= 5)) || fail "$1 took $((SECONDS - before)) seconds"
+        assert_not_contains "$OUT" hush
+    }
+    long="$(head -c 300000 /dev/zero | tr '\0' 'x')"
+    printf '%s\n' "env[A] = \"$long hush" 'pm = static' 'user = www-data' > "$DEST"
+    quickly 'a long value'
+    assert_eq "3 0" "$(grep -cF -- "$hidden" <<< "$OUT") $(grep -cE 'static|www-data' <<< "$OUT" || true)"
+    printf '%s\n' "env[A] = $long hush" 'pm = static' > "$DEST"
+    quickly 'a long line without a quote'
+    assert_contains "$OUT" '-pm = static'
+    printf '%s\n' "env[A] = $long hush \\" 'pm = static' > "$DEST"
+    quickly 'a long line that goes on'
+    assert_not_contains "$OUT" '-pm = static'
+    for ((i = 0; i < 6000; i++)); do printf '%s\n' "env[A$i] = \"a 'b' \\\" hush\"" 'pm.max_children = 8' '; a comment'; done > "$DEST"
+    quickly 'a long file'
+    assert_contains "$OUT" '-pm.max_children = 8'
+    assert_contains "$OUT" 'more lines'
+
     # The release's own line with the key.
+    echo 'pm = static' > "$DEST"
     library "printf '%s\n' ' doveadm_api_key = hush' | install_generated $DEST 0640 root:mail"
     assert_contains "$OUT" '+(a line that is not shown here'
     assert_not_contains "$OUT" hush
