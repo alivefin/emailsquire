@@ -36,6 +36,19 @@ installed_by_setup() {
     setup
     assert_eq 0 "$RC"
     assert_console_works
+
+    echo '-- the own certificate expires soon, which an upgrade does not change'
+    local cert="$CERT_DIR/$ADMIN_HOST.crt" before
+    cp -p "$cert" "$STATE_DIR/console.crt"
+    openssl req -x509 -new -key "$CERT_DIR/$ADMIN_HOST.key" -subj "/CN=$ADMIN_HOST" -addext "subjectAltName=DNS:$ADMIN_HOST" \
+        -not_after "$(in_days '+20 hours')" -out "$cert" 2> /dev/null
+    release v99.1.0 "$FIRST_PROBE"
+    before="$(snapshot)"
+    run_setup --upgrade --dry-run
+    assert_eq 0 "$RC"
+    says 'will expire within a day' '/opt/emailsquire/current/scripts/emailsquire-setup --cert=FILE --key=FILE'
+    assert_same_snapshot "$before" "$(snapshot)"
+    cp -p "$STATE_DIR/console.crt" "$cert"
 }
 
 old_release_goes_back() {
@@ -91,6 +104,7 @@ another_release_takes_over() {
     probe ''
     upgrade
     upgraded_to "$RELEASE_DIR"
+    assert_not_contains "$OUT" 'leaves alone'
     table_exists second_probe || fail 'the migration did not run'
     ! table_exists upgrade_probe || fail 'there is something of v99.1.0'
     has_row one@example.org
@@ -190,9 +204,14 @@ old_copies() {
         touch -d "$number years ago" "$BACKUPS/upgrade-v1.$number/emailsquire.sql"
     done
     echo mine > "$BACKUPS/upgrade-v1.6/note"
-    release v99.5.0
+    release v99.5.0 "$SECOND_PROBE" "$FIRST_PROBE" "$FOURTH_PROBE"
+    echo '# newer' >> "$RELEASE_DIR/deploy/apache/emailsquire.conf.in"
     upgrade
     upgraded_to "$RELEASE_DIR"
+    says "This release would change $SITE_CONF, which an upgrade leaves alone" "$RELEASE_DIR/scripts/emailsquire-setup"
+    run_setup --yes
+    assert_eq 0 "$RC"
+    assert_contains "$(< "$SITE_CONF")" '# newer'
     assert_eq 5 "$(find "$BACKUPS" -name emailsquire.sql | wc -l)"
     [[ -e "$BACKUPS/upgrade-v99.5.0/emailsquire.sql" ]] || fail 'the newest copy is gone'
     [[ ! -e "$BACKUPS/upgrade-v1.5" && -e "$BACKUPS/upgrade-v1.6/note" ]] || fail 'not what was to be removed'
