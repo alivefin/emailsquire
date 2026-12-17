@@ -357,3 +357,136 @@ step_caches() {
         run "Building the $cache cache" artisan_app "$cache:cache"
     done
 }
+
+# ---------------------------------------------------------------------------------------------------
+# Dovecot
+
+# Only while step_dovecot runs, and never exported.
+DOVEADM_KEY=''
+
+step_dovecot() {
+    local content code=0
+    DOVEADM_KEY="$(env_get DOVEADM_API_KEY)" || code=$?
+    # Other characters could mean something in Dovecot's configuration.
+    if ((code != 0)) || [[ ! "$DOVEADM_KEY" =~ ^[A-Za-z0-9._~+/=-]+$ || "$DOVEADM_KEY" == CHANGE-ME ]]; then
+        die "DOVEADM_API_KEY in $ENV_FILE is missing, or it has characters other than letters, digits and . _ ~ + / = -. Enter a new random key, such as the output of openssl rand -hex 32, then run setup again."
+    fi
+    VALUES=()
+    VALUES[DOVEADM_API_KEY]="$DOVEADM_KEY"
+    VALUES[DOVEADM_PORT]="$DOVEADM_PORT"
+    content="$(render "$RELEASE_DIR/deploy/dovecot/99-emailsquire.conf.in")" || die "$DOVECOT_CONF could not be written."
+    VALUES=()
+    replace_live "$DOVECOT_CONF" 0600 root:root dovecot check_dovecot dovecot_is_ready < <(printf '%s\n' "$content")
+    # Not always what was just proven: the operator may have changed the file, and then it is kept.
+    if ! dovecot_answers; then
+        die "Dovecot does not offer what EmailSquire needs: the socket $AUTH_SOCKET for the user emailsquire, and its API on 127.0.0.1, port $DOVEADM_PORT, with DOVEADM_API_KEY from $ENV_FILE.
+Compare $DOVECOT_CONF with $RELEASE_DIR/deploy/dovecot/99-emailsquire.conf.in. If it is right, reload Dovecot: systemctl reload dovecot. Then run setup again."
+    fi
+    DOVEADM_KEY=''
+}
+
+# check_dovecot NEW: doveconf reads a copy of /etc/dovecot with the new file in it.
+check_dovecot() {
+    local copy="$WORK_DIR/dovecot" target out key
+    target="$copy/${DOVECOT_CONF#/etc/dovecot/}"
+    if ! { mkdir "$copy" && cp -a /etc/dovecot/. "$copy" && rm -f "$target" && cp "$1" "$target"; } 2>> "$LOG_FILE"; then
+        echo "Dovecot's configuration could not be copied for a check. See the end of $LOG_FILE."
+        return 1
+    fi
+    if ! out="$(limited doveconf -c "$copy/dovecot.conf" -n 2>&1 > /dev/null)"; then
+        out="${out//"$copy"//etc/dovecot}"
+        printf 'Dovecot would not accept it:\n%s\n' "$(excerpt "${out//"$DOVEADM_KEY"/(the key)}")"
+        return 1
+    fi
+    # Another file could win over this one.
+    key="$(limited doveconf -c "$copy/dovecot.conf" -h doveadm_api_key 2> /dev/null)" || key=''
+    if [[ "$key" != "$DOVEADM_KEY" ]]; then
+        echo "Dovecot would not use the API key in it. Look for doveadm_api_key in the other files of /etc/dovecot."
+        return 1
+    fi
+}
+
+AUTH_SOCKET=/run/dovecot/emailsquire-auth
+
+# The running Dovecot has the socket for the app, and its API accepts the key.
+dovecot_answers() {
+    local owner code
+    [[ -S "$AUTH_SOCKET" ]] || return 1
+    owner="$(stat -c %U "$AUTH_SOCKET")" || return 1
+    [[ "$owner" == emailsquire ]] || return 1
+    # The key only goes through pipes: an argument would be in the process list.
+    code="$(printf 'header = "Authorization: X-Dovecot-API %s"\n' "$(printf '%s' "$DOVEADM_KEY" | base64 -w 0)" \
+        | curl -q --silent --noproxy '*' --max-time 5 --output /dev/null --write-out '%{http_code}' --config - \
+            "http://127.0.0.1:$DOVEADM_PORT/doveadm/v1")" || return 1
+    [[ "$code" == 200 ]]
+}
+
+dovecot_is_ready() { dovecot_answers && was_reloaded dovecot; }
+
+# ---------------------------------------------------------------------------------------------------
+# rspamd
+
+step_rspamd() {
+    local content mode=0644 owner=root:root
+    if has_map_to_copy; then
+        # As _rspamd, because the directory belongs to it. Never half a file.
+        # shellcheck disable=SC2016 # the variables of the inner shell
+        run "Copying the DKIM selectors to $OUR_MAP" as_user _rspamd bash -c '
+            set -euo pipefail
+            rm -f -- "$2.new"
+            cp -T -- "$1" "$2.new"
+            chmod 0644 -- "$2.new"
+            sync -- "$2.new"
+            mv -T -- "$2.new" "$2"
+        ' - "$GUIDE_MAP" "$OUR_MAP"
+    fi
+    # What the preflight found out. It has stopped if rspamd uses any other map than the guide's, ours or none.
+    if [[ "$MAP_IN_USE" == "$OUR_MAP" ]]; then return 0; fi
+    if [[ -e "$DKIM_CONF" ]]; then
+        mode="$(stat -c %a "$DKIM_CONF")"
+        owner="$(stat -c %u:%g "$DKIM_CONF")"
+    fi
+    # The x keeps empty lines at the end.
+    content="$(edited_dkim_conf && echo x)" || die "$DKIM_CONF could not be read."
+    replace_live "$DKIM_CONF" "$mode" "$owner" rspamd check_rspamd rspamd_is_ready < <(printf '%s' "${content%x}")
+}
+
+# names_our_map [OPTION...]: rspamd's configuration, read with these options of configdump, has our map and no
+# other.
+names_our_map() {
+    local dump
+    dump="$(limited rspamadm "$@" dkim_signing 2> /dev/null)" || return 1
+    [[ "$(grep -E '^[[:space:]]*selector_map[^A-Za-z0-9_]' <<< "$dump")" == "selector_map = \"$OUR_MAP\";" ]]
+}
+
+milter_answers() { (exec 3<> /dev/tcp/127.0.0.1/11332) 2> /dev/null; }
+
+# check_rspamd NEW: rspamadm reads a copy of /etc/rspamd with the new file in it.
+check_rspamd() {
+    local copy="$WORK_DIR/rspamd" target out options
+    target="$copy/${DKIM_CONF#/etc/rspamd/}"
+    if [[ "$MAP_IN_USE" == "$GUIDE_MAP" && -e "$GUIDE_MAP" ]] && ! limited cmp -s "$GUIDE_MAP" "$OUR_MAP"; then
+        echo "$OUR_MAP is not the same as $GUIDE_MAP, so mail could be signed with a wrong key. Compare them with diff."
+        return 1
+    fi
+    # What cannot be seen now would not prove anything later.
+    if ! milter_answers; then
+        echo 'rspamd does not answer on 127.0.0.1, port 11332, where Postfix of the ISPmail guide expects it.'
+        return 1
+    fi
+    if ! { mkdir "$copy" && cp -a /etc/rspamd/. "$copy" && rm -f "$target" && cp "$1" "$target"; } 2>> "$LOG_FILE"; then
+        echo "rspamd's configuration could not be copied for a check. See the end of $LOG_FILE."
+        return 1
+    fi
+    options=(--var=CONFDIR="$copy" --var=LOCAL_CONFDIR="$copy")
+    if ! out="$(limited rspamadm "${options[@]}" configtest -c "$copy/rspamd.conf" 2>&1)"; then
+        printf 'rspamd would not accept it:\n%s\n' "$(excerpt "${out//"$copy"//etc/rspamd}")"
+        return 1
+    fi
+    if ! names_our_map "${options[@]}" configdump -c "$copy/rspamd.conf"; then
+        echo "rspamd would not read $OUR_MAP then, because something else sets selector_map as well. Look for it in /etc/rspamd/override.d/dkim_signing.conf."
+        return 1
+    fi
+}
+
+rspamd_is_ready() { milter_answers && names_our_map configdump && was_reloaded rspamd; }

@@ -473,7 +473,7 @@ check_doveadm() {
 }
 
 check_doveadm_port() {
-    local port="$1" listeners line address process advice
+    local port="$1" listeners line address process advice=''
     # The heading shows that a list without listeners is an answer too. Anything else in it is not.
     if ! listeners="$(limited ss -ltnp 2> /dev/null)" || ! awk '
         NR == 1 { if ($1 != "State" || !/Local Address:Port/) bad = 1; next }
@@ -495,10 +495,13 @@ check_doveadm_port() {
         return
     fi
     address="$(awk '{ print $4 }' <<< "$line")"
+    if [[ "$process" == dovecot && ! -e "$DOVECOT_CONF" ]]; then
+        advice="If that is left from a change that setup has undone, reload Dovecot: systemctl reload dovecot. If not, "
+    fi
     if has_env; then
-        advice="DOVEADM_URL in $ENV_FILE names that port. Stop the other program, or change the port there to a free one."
+        advice+="DOVEADM_URL in $ENV_FILE names that port. Stop the other program, or change the port there to a free one."
     else
-        advice="Pick a free port with --doveadm-port, for example --doveadm-port=$((port < 65535 ? port + 1 : 8080))."
+        advice+="Pick a free port with --doveadm-port, for example --doveadm-port=$((port < 65535 ? port + 1 : 8080))."
     fi
     problem "Dovecot's API needs port $port on 127.0.0.1, but $(plain "${process:-another program}") already listens on $(plain "$address").
 $advice"
@@ -550,6 +553,9 @@ Compare them with diff. Make the second one like the first, or remove it: setup 
         passed 'DKIM selector map'
     fi
 }
+
+# The guide's list is copied only if rspamd uses it. Otherwise its lines would choose keys that are not in use.
+has_map_to_copy() { [[ "$MAP_IN_USE" == "$GUIDE_MAP" && -e "$GUIDE_MAP" && ! -e "$OUR_MAP" && ! -L "$OUR_MAP" ]]; }
 
 # Prints the address, the kind (name, alias or wild), the name and the file of every name in Apache's
 # list of sites, with tabs between them. Reads the list from stdin:
@@ -1006,7 +1012,7 @@ planned_files() {
     local unit
     printf '%s\n' "$ENV_FILE" "$CONF_FILE" /etc/emailsquire/php.ini /etc/emailsquire/php-fpm.conf "$DOVECOT_CONF"
     # Without a map to copy, the first key that is activated in the console creates ours.
-    if [[ -e "$GUIDE_MAP" || -e "$OUR_MAP" ]]; then echo "$OUR_MAP"; fi
+    if [[ -e "$OUR_MAP" ]] || has_map_to_copy; then echo "$OUR_MAP"; fi
     printf '%s\n' "$SITE_CONF" "$SITE_LINK"
     for unit in "$RELEASE_DIR"/deploy/systemd/*; do echo "/etc/systemd/system/${unit##*/}"; done
     printf '%s\n' /etc/fail2ban/filter.d/emailsquire.conf /etc/fail2ban/jail.d/emailsquire.conf \

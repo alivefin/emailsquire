@@ -34,12 +34,16 @@ for name in DB_MIGRATOR_SOCKET DB_MIGRATOR_USERNAME DB_MIGRATOR_PASSWORD; do
 done
 
 cd -- "$release_dir"
+# Without a size of the terminal Artisan starts stty to ask for one, and every program that it starts gets the
+# secrets of .env in its environment.
 # Keep the parent alive for the EXIT cleanup; the child replaces itself with PHP.
 (exec env -i \
     PATH="$PATH" \
     HOME=/root \
     LANG=C.UTF-8 \
     TERM="${TERM:-dumb}" \
+    COLUMNS=120 \
+    LINES=40 \
     APP_CONFIG_CACHE="$cache_dir/config.php" \
     APP_SERVICES_CACHE="$cache_dir/services.php" \
     APP_PACKAGES_CACHE="$cache_dir/packages.php" \

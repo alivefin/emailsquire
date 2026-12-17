@@ -50,14 +50,17 @@ die() {
     exit 1
 }
 
+# Another text once recover_pending has undone something.
+NOTHING_CHANGED='Nothing was changed.'
+
 # Refused before anything was changed.
 refuse() {
-    complain "$1" 'Nothing was changed.'
+    complain "$1" "$NOTHING_CHANGED"
     exit 3
 }
 
 usage_error() {
-    complain "error: $1" 'Run emailsquire-setup --help to see the options. Nothing was changed.'
+    complain "error: $1" "Run emailsquire-setup --help to see the options. $NOTHING_CHANGED"
     exit 2
 }
 
@@ -67,12 +70,27 @@ unexpected_failure() {
     if [[ -n "$LOG_FILE" ]]; then
         die "setup stopped unexpectedly at $2 (exit code $1). See $LOG_FILE, then run setup again."
     fi
-    die "setup stopped unexpectedly at $2 (exit code $1). Nothing was changed."
+    die "setup stopped unexpectedly at $2 (exit code $1). $NOTHING_CHANGED"
 }
 
-# Starts the log. Called once the run is confirmed.
+# The last thing that setup does, also when a signal ends it.
+WORK_DIR_MADE=no
+CHANGING=''
+leave() {
+    trap - ERR
+    set +e
+    # First, because the terminal may be gone, and with it everything that writes to it.
+    if [[ "$WORK_DIR_MADE" == yes ]]; then rm -rf "$WORK_DIR"; fi
+    if [[ -n "$CHANGING" ]]; then
+        to_log "Setup was stopped while it changed $CHANGING. The next run undoes that change first."
+        printf '%s\n' "Setup was stopped while it changed $CHANGING. Run it again: it undoes that change first." >&2
+    fi
+}
+
+# Starts the log. Called once the run is confirmed, or before that when an interrupted change is undone.
 open_log() {
     local file=/var/log/emailsquire-setup.log
+    [[ -z "$LOG_FILE" ]] || return 0
     (umask 077 && touch "$file")
     chmod 0600 "$file"
     LOG_FILE="$file"
@@ -172,7 +190,9 @@ COPY_OUTPUT='
 # Everything inside the service user's own directories is done with this. That user could put a link there,
 # and root would follow it.
 as_app() { as_user emailsquire "$@"; }
-artisan_app() { as_app /usr/bin/php "$RELEASE_DIR/artisan" "$@"; }
+# Artisan puts the secrets of .env in its environment, and every program that it starts gets them. Without a
+# size of the terminal it would start stty to ask for one.
+artisan_app() { as_app env COLUMNS=120 LINES=40 /usr/bin/php "$RELEASE_DIR/artisan" "$@"; }
 # Without the caller's environment, because root-artisan takes the database to change from it if it is there.
 # A run that is killed leaves root-artisan's directory in /tmp. It stays until the next restart or until
 # systemd-tmpfiles removes it: it holds no secret, and deleting by name in a directory that everyone can
@@ -310,44 +330,474 @@ record_generated() {
     save_own "$GENERATED_FILE" "$content"
 }
 
+# stage DEST MODE OWNER:GROUP: writes stdin to DEST.emailsquire-new, with its mode and owner from the first byte
+# on, and looks at what DEST is now. Sets OLD_HASH and NEW_HASH (see file_state) and STAGED: "same" if DEST has
+# this content, "link" if it is a link or not a file, "changed" if setup did not write what is in it, or else
+# "replace".
+STAGED='' OLD_HASH='' NEW_HASH=''
+stage() {
+    local dest="$1" new="$1.emailsquire-new"
+    install -o "${3%:*}" -g "${3#*:}" -m "$2" /dev/null "$new"
+    cat > "$new"
+    [[ -s "$new" ]] || die "there is no content for $dest. This is a bug in setup."
+    NEW_HASH="$(hash_of "$new")"
+    OLD_HASH="$(file_state "$dest")"
+    if [[ "$OLD_HASH" == other ]]; then
+        STAGED='link'
+    elif [[ "$OLD_HASH" == "$NEW_HASH" ]]; then
+        STAGED=same
+    elif [[ "$OLD_HASH" == - ]] || grep -qxF "$OLD_HASH" <<< "$(generated_hashes "$dest")"; then
+        STAGED=replace
+    else
+        STAGED=changed
+    fi
+}
+
+# file_state FILE: prints the hash of a file, "-" if nothing is there, and "other" for a link or anything else.
+file_state() {
+    if [[ -L "$1" || ( -e "$1" && ! -f "$1" ) ]]; then
+        printf other
+    elif [[ -e "$1" ]]; then
+        hash_of "$1"
+    else
+        printf -- -
+    fi
+}
+
+# keep_same DEST MODE OWNER:GROUP: DEST has the content that was staged already.
+keep_same() {
+    rm -f "$1.emailsquire-new"
+    chown "$3" "$1"
+    chmod "$2" "$1"
+    record_generated "$1" "$NEW_HASH"
+}
+
+# Notes what DEST may be until it is replaced and what it is then: if this run is stopped in between, a later
+# one must not take either of them for the operator's.
+record_both() {
+    if [[ "$OLD_HASH" == - ]]; then
+        record_generated "$1" "$NEW_HASH"
+    else
+        record_generated "$1" "$OLD_HASH" "$NEW_HASH"
+    fi
+}
+
 # install_generated DEST MODE OWNER:GROUP: writes stdin to DEST, for a file that no running service reads
 # yet. A DEST that the operator has changed is kept and the difference is shown, so never use it for a file
 # with a secret. Do not pipe render into it: half a file would be installed before render's failure counts.
 install_generated() {
-    local dest="$1" mode="$2" owner="$3" new="$1.emailsquire-new" hash old difference
-    install -o "${owner%:*}" -g "${owner#*:}" -m "$mode" /dev/null "$new"
-    cat > "$new"
-    [[ -s "$new" ]] || die "there is no content for $dest. This is a bug in setup."
-    if [[ -L "$dest" ]] || [[ -e "$dest" && ! -f "$dest" ]]; then
-        rm -f "$new"
-        say "$dest is a link or not a file, so it is left as it is."
-        return 0
-    fi
-    hash="$(hash_of "$new")" old=''
-    if [[ -f "$dest" ]]; then
-        old="$(hash_of "$dest")"
-        if [[ "$old" == "$hash" ]]; then
+    local dest="$1" new="$1.emailsquire-new" difference
+    stage "$@"
+    case "$STAGED" in
+        link)
             rm -f "$new"
-            chown "$owner" "$dest"
-            chmod "$mode" "$dest"
-            record_generated "$dest" "$hash"
+            say "$dest is a link or not a file, so it is left as it is."
             return 0
-        fi
-        if ! grep -qxF "$old" <<< "$(generated_hashes "$dest")"; then
+            ;;
+        same)
+            keep_same "$@"
+            return 0
+            ;;
+        changed)
             # diff exits 1 when there is a difference.
             difference="$(diff -u --label "$dest (kept)" --label "$dest (of this release)" "$dest" "$new" | plain_lines)" || true
             rm -f "$new"
             say "$dest was changed on this server and is kept. The difference to the one of this release:" "$difference"
             return 0
-        fi
-    fi
-    # Before the file is there, and with the old one until it is replaced: if this run is stopped here, a
-    # later one must not take either of them for the operator's.
-    record_generated "$dest" ${old:+"$old"} "$hash"
+            ;;
+    esac
+    if [[ "$OLD_HASH" != - ]]; then backup "$dest"; fi
+    record_both "$dest"
     sync "$new"
     mv -fT "$new" "$dest"
     sync "${dest%/*}"
-    record_generated "$dest" "$hash"
+    record_generated "$dest" "$NEW_HASH"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Backups
+
+BACKUP_ROOT=/var/backups/emailsquire
+# The directory of this run. There is none until something is backed up.
+BACKUP_DIR=''
+
+# backup FILE: copies the file OLD_HASH belongs to, with its mode and owner, into a directory that only root can
+# open. Sets BACKUP to the copy, which no later backup overwrites.
+BACKUP=''
+backup() {
+    local base dir number=1
+    if [[ -z "$BACKUP_DIR" || -e "$BACKUP_DIR$1" ]]; then
+        [[ -d "$BACKUP_ROOT" ]] || install -d -o root -g root -m 0700 "$BACKUP_ROOT"
+        base="$BACKUP_ROOT/setup-$(date +%Y%m%d-%H%M%S)"
+        BACKUP_DIR="$base"
+        while [[ -e "$BACKUP_DIR" ]]; do
+            number=$((number + 1))
+            BACKUP_DIR="$base-$number"
+        done
+        # Fails if it exists after all.
+        mkdir -m 0700 "$BACKUP_DIR"
+    fi
+    BACKUP="$BACKUP_DIR$1"
+    dir="${BACKUP%/*}"
+    (umask 077 && mkdir -p "$dir")
+    cp -aT "$1" "$BACKUP"
+    if [[ "$(file_state "$BACKUP")" != "$OLD_HASH" ]]; then
+        die "$1 was changed by somebody else just now, or it could not be copied to $BACKUP. It was not replaced. Run setup again."
+    fi
+    sync "$BACKUP"
+    while [[ "$dir" != / ]]; do
+        sync "$dir"
+        dir="${dir%/*}"
+        dir="${dir:-/}"
+    done
+    say "The old $1 is kept as $BACKUP"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Proof that a service has read its files again
+#
+# `systemctl reload` also succeeds if Dovecot or rspamd refuses the new configuration and goes on with the old
+# one, and it can hang. So mark_reload notes how the service is before its file is replaced, and was_reloaded
+# looks for what only a reload after that can have caused. Both know only the services in known_change.
+
+# What was there before the swap: the end of the journal, rspamd's main process, the types of its workers.
+JOURNAL_CURSOR='' MAIN_BEFORE='' WORKER_TYPES=''
+# When the file was replaced, in the unit of /proc/PID/stat.
+SWAPPED_AT=''
+
+# Prints when a process that is started now started. Not /proc/uptime: in some containers that is not the clock
+# that the processes have.
+process_clock() { awk '{ sub(/.*\) /, ""); print $20 }' /proc/self/stat; }
+
+# Prints rspamd's main process as "main PID:START", and each worker as "TYPE PID:START". With the start time,
+# because a PID can be used again. Not hs_helper, which ends and starts by itself.
+rspamd_processes() {
+    local main dir pid stat title fields
+    main="$(limited systemctl show --property=MainPID --value rspamd)" || return 1
+    [[ "$main" =~ ^[1-9][0-9]*$ ]] || return 1
+    for dir in /proc/[0-9]*; do
+        pid="${dir#/proc/}"
+        # Any of them can end meanwhile.
+        { read -r stat < "$dir/stat"; } 2> /dev/null || continue
+        read -ra fields <<< "${stat##*) }" # from the third field on
+        if [[ "$pid" == "$main" ]]; then echo "main $pid:${fields[19]}"; fi
+        [[ "${fields[1]:-}" == "$main" ]] || continue
+        { IFS= read -r -d '' title < "$dir/cmdline"; } 2> /dev/null || continue
+        # A worker that was forked just now still has the title of the main process.
+        [[ "$title" =~ ^rspamd:\ ([A-Za-z0-9_]+)\ process ]] || continue
+        case "${BASH_REMATCH[1]}" in
+            main | hs_helper) ;;
+            *) echo "${BASH_REMATCH[1]} $pid:${fields[19]}" ;;
+        esac
+    done
+}
+
+# mark_reload SERVICE: if it fails, a reload could not be proven, and MARK_PROBLEM says why.
+MARK_PROBLEM=''
+mark_reload() {
+    local processes log
+    JOURNAL_CURSOR='' MAIN_BEFORE='' WORKER_TYPES='' SWAPPED_AT=''
+    case "$1" in
+        dovecot)
+            log="$(limited doveconf -h log_path 2> /dev/null)" || log=''
+            if [[ "$log" != syslog && "$log" != /dev/stderr ]]; then
+                MARK_PROBLEM="Setup could not check whether Dovecot accepts the change, because Dovecot does not log to the journal (log_path = $(plain "${log:-unknown}"))."
+                return 1
+            fi
+            limited journalctl --sync || true
+            JOURNAL_CURSOR="$(limited journalctl -q -n 0 --show-cursor | sed -n 's/^-- cursor: //p')" || JOURNAL_CURSOR=''
+            if [[ -z "$JOURNAL_CURSOR" ]]; then
+                MARK_PROBLEM='Setup could not check whether Dovecot accepts the change, because journalctl gave no answer.'
+                return 1
+            fi
+            ;;
+        rspamd)
+            processes="$(rspamd_processes)" || processes=''
+            MAIN_BEFORE="$(sed -n 's/^main //p' <<< "$processes")"
+            WORKER_TYPES="$(awk 'NF && $1 != "main" { print $1 }' <<< "$processes" | sort -u)"
+            if [[ -z "$MAIN_BEFORE" || -z "$WORKER_TYPES" ]]; then
+                MARK_PROBLEM='Setup could not check whether rspamd accepts the change, because it found no processes of it.'
+                return 1
+            fi
+            ;;
+        *) die "setup does not know how to prove a reload of $1. This is a bug in setup." ;;
+    esac
+}
+
+# was_reloaded SERVICE: looks twice, because a service can fail just after it has begun.
+was_reloaded() {
+    case "$1" in
+        dovecot) dovecot_took_over && sleep 1 && dovecot_took_over ;;
+        rspamd) rspamd_took_over ;;
+    esac
+}
+
+# Dovecot logs the first message before it reads the new configuration, and an error if it goes on with the old
+# one. That a child process failed says nothing about the configuration.
+dovecot_took_over() {
+    [[ -n "$JOURNAL_CURSOR" ]] || return 1
+    limited journalctl --sync || return 1
+    limited journalctl -q -o cat --after-cursor="$JOURNAL_CURSOR" _SYSTEMD_UNIT=dovecot.service | awk '
+        /master: .*(SIGHUP received - reloading configuration|Dovecot v.* starting up)/ { seen = 1; bad = 0; next }
+        /master: (Error|Fatal|Panic): / && !/ child [0-9]+ / { bad = 1 }
+        END { exit !(seen && !bad) }'
+}
+
+# rspamd logs a reload only to its own log file. But it starts new workers if it accepts the configuration, and
+# keeps the old ones if it does not. There has to be a new one of every type, because a single one can also
+# have crashed and been started again. They have to be there still after two seconds.
+rspamd_took_over() {
+    local first second type
+    first="$(new_rspamd_workers)" || return 1
+    for type in $WORKER_TYPES; do
+        grep -q "^$type " <<< "$first" || return 1
+    done
+    sleep 2
+    second="$(new_rspamd_workers)" || return 1
+    second="$(grep -xF -e "$first" <<< "$second")" || return 1
+    for type in $WORKER_TYPES; do
+        grep -q "^$type " <<< "$second" || return 1
+    done
+}
+
+# Prints the workers that were started after the swap, by the same main process or by one that is younger
+# than the swap itself. Fails if there are none.
+new_rspamd_workers() {
+    local processes
+    [[ -n "$SWAPPED_AT" ]] || return 1
+    processes="$(rspamd_processes)" || return 1
+    awk -v main="$MAIN_BEFORE" -v swapped="$SWAPPED_AT" '
+        { split($2, id, ":"); young = id[2] + 0 > swapped + 0 }
+        $1 == "main" { good = ($2 == main || young); next }
+        young { list = list $0 "\n"; n++ }
+        END { if (!good || !n) exit 1; printf "%s", list }' <<< "$processes"
+}
+
+# within SECONDS COMMAND...: tries until it succeeds.
+within() {
+    local deadline=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        ((SECONDS < deadline)) || return 1
+        sleep 0.5
+    done
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Changing a file that a running service reads
+
+# What replace_live is doing: the file, its service, its backup or "-", and the old and the new file_state.
+# It is there from just before the swap until the change is proven or undone.
+PENDING_FILE=/var/lib/emailsquire/pending
+declare -A PENDING=()
+
+# For private copies of a service's configuration, which has secrets. In /run, which is not on a disk and where
+# only root can make anything. Only the run that has the lock uses it.
+WORK_DIR=/run/emailsquire-setup
+make_work_dir() {
+    WORK_DIR_MADE=yes
+    rm -rf "$WORK_DIR"
+    mkdir -m 0700 "$WORK_DIR"
+}
+remove_work_dir() { rm -rf "$WORK_DIR"; }
+
+# known_change FILE SERVICE: replace_live changes these and no others, so recover_pending accepts no others.
+known_change() {
+    case "$2 $1" in
+        "dovecot $DOVECOT_CONF" | "rspamd $DKIM_CONF") return 0 ;;
+    esac
+    return 1
+}
+
+# where_to_look SERVICE
+where_to_look() {
+    case "$1" in
+        rspamd) echo 'Look at systemctl status rspamd and at the end of /var/log/rspamd/rspamd.log.' ;;
+        *) echo "Look at systemctl status $1 and journalctl -u $1." ;;
+    esac
+}
+
+drop_pending() {
+    rm -f "$PENDING_FILE"
+    sync "${PENDING_FILE%/*}"
+}
+
+# replace_live FILE MODE OWNER:GROUP SERVICE CHECK VERIFY: writes stdin to FILE, which the running SERVICE reads,
+# and reloads it. FILE is checked first, backed up, and put back if the service does not take the new one.
+# CHECK gets the path of the new file and checks a copy of the service's configuration with it, in WORK_DIR.
+# If it fails, what it prints is the reason. VERIFY returns 0 once the running service uses the file; it is
+# asked for up to 15 seconds and has to include was_reloaded.
+# Nothing is done if FILE has this content already, or if it is ours and the operator has changed it. Like
+# install_generated it must not be at the end of a pipe. No message shows the content, which may be secret.
+replace_live() {
+    local file="$1" service="$4" check="$5" verify="$6" new="$1.emailsquire-new" own=yes reason code=0
+    known_change "$file" "$service" || die "setup may not change $file. This is a bug in setup."
+    # The only file that setup edits although it belongs to the operator.
+    if [[ "$file" == "$DKIM_CONF" ]]; then own=no; fi
+    stage "$file" "$2" "$3"
+    if [[ "$STAGED" == link ]]; then
+        rm -f "$new"
+        if [[ "$own" == yes ]]; then
+            say "$file is a link or not a file, so it is left as it is."
+            return 0
+        fi
+        die "$file is a link or not a file, so setup does not change it. Make the change that the plan shows yourself and reload $service, then run setup again."
+    elif [[ "$STAGED" == same ]]; then
+        if [[ "$own" == yes ]]; then keep_same "$1" "$2" "$3"; else rm -f "$new"; fi
+        return 0
+    elif [[ "$STAGED" == changed && "$own" == yes ]]; then
+        rm -f "$new"
+        say "$file was changed on this server and is kept."
+        return 0
+    fi
+
+    say "Changing $file and reloading $service"
+    sync "$new"
+    make_work_dir
+    reason="$("$check" "$new")" || code=$?
+    remove_work_dir
+    if ((code != 0)); then
+        rm -f "$new"
+        die "The new $file was not put in place, and $service was not reloaded. ${reason:-It could not be checked.}
+When the cause is fixed, run setup again."
+    fi
+    if ! mark_reload "$service"; then
+        rm -f "$new"
+        die "$MARK_PROBLEM $file was not changed, and $service was not reloaded."
+    fi
+    BACKUP=-
+    if [[ "$OLD_HASH" != - ]]; then backup "$file"; fi
+    if [[ "$own" == yes ]]; then record_both "$file"; fi
+
+    # From here until drop_pending nothing is printed: if the terminal is gone, that would end the script.
+    PENDING=([file]="$file" [service]="$service" [backup]="$BACKUP" [old]="$OLD_HASH" [new]="$NEW_HASH")
+    CHANGING="$file"
+    save_own "$PENDING_FILE" "file=$file
+service=$service
+backup=$BACKUP
+old=$OLD_HASH
+new=$NEW_HASH"
+    mv -fT "$new" "$file"
+    sync "${file%/*}"
+    SWAPPED_AT="$(process_clock)" || SWAPPED_AT=''
+    limited systemctl reload "$service" >> "$LOG_FILE" 2>&1 || code=$?
+    if ((code != 0)); then
+        reason="systemctl reload $service failed with exit code $code."
+        if ((code == 124 || code == 137)); then reason="systemctl reload $service did not end within 30 seconds."; fi
+    elif within 15 "$verify"; then
+        drop_pending
+        CHANGING=''
+        if [[ "$own" == yes ]]; then record_generated "$file" "$NEW_HASH"; fi
+        return 0
+    else
+        reason="$service did not show within 15 seconds that it uses the new file."
+    fi
+    undo_change || true
+    CHANGING=''
+    die "The change of $file failed: $reason
+$UNDO_TEXT
+$(where_to_look "$service") When the cause is fixed, run setup again."
+}
+
+# Undoes the change in PENDING and reloads the service, and says in UNDO_TEXT how that went. Returns 1 if the old
+# file could not be put back; only then the record stays. Returns 2 if the file is right, but the service did not
+# show that it has read it. The record is not needed any more then: whenever the service reads its files again
+# it gets the old one, and the record could not do more than that. It must not print anything, see above.
+UNDO_TEXT=''
+undo_change() {
+    local file="${PENDING[file]}" service="${PENDING[service]}" backup="${PENDING[backup]}" old="${PENDING[old]}"
+    local live copy="${PENDING[file]}.emailsquire-new"
+    rm -f "$copy"
+    live="$(file_state "$file")" || live=''
+    if [[ -z "$live" ]]; then
+        UNDO_TEXT="$file could not be read, so the change could not be undone."
+        return 1
+    elif [[ "$live" != "${PENDING[new]}" && "$live" != "$old" ]]; then
+        drop_pending
+        UNDO_TEXT="$file was changed after setup had changed it, so it is kept as it is. Its backup is $backup."
+        if [[ "$backup" == - ]]; then UNDO_TEXT="${UNDO_TEXT% Its*}"; fi
+        return 0
+    elif [[ "$live" == "${PENDING[new]}" && "$old" == - ]]; then
+        if ! rm -f "$file"; then
+            UNDO_TEXT="$file could not be removed, so the change could not be undone."
+            return 1
+        fi
+    elif [[ "$live" == "${PENDING[new]}" ]]; then
+        # Never from a backup that is not what it was, and never half of it.
+        if ! { cp -aT "$backup" "$copy" && [[ "$(file_state "$copy")" == "$old" ]] && sync "$copy" \
+            && mv -fT "$copy" "$file"; } 2>> "${LOG_FILE:-/dev/null}"; then
+            rm -f "$copy"
+            UNDO_TEXT="The old version of $file could not be put back, because its backup $backup is missing, damaged or could not be copied. The new version, which setup had checked, is still there."
+            return 1
+        fi
+    fi
+    sync "${file%/*}"
+    if [[ "$old" == - ]]; then
+        UNDO_TEXT="$file is as it was before: it does not exist."
+    else
+        UNDO_TEXT="$file is as it was before."
+    fi
+
+    # It may be down because of that file.
+    mark_reload "$service" || true
+    SWAPPED_AT="$(process_clock)" || SWAPPED_AT=''
+    if limited systemctl reload-or-restart "$service" >> "${LOG_FILE:-/dev/null}" 2>&1 && within 15 was_reloaded "$service"; then
+        drop_pending
+        return 0
+    fi
+    drop_pending
+    UNDO_TEXT+=" But $service did not show that it has read it again, so it may go on with the new version until it does. Reload it before you run setup again: systemctl reload $service
+If that fails or hangs, restart it: systemctl restart $service"
+    return 2
+}
+
+# Reads PENDING_FILE into PENDING. Returns 1 if setup did not write it like that: root acts on what it says.
+read_pending() {
+    local key file
+    PENDING=()
+    [[ -f "$PENDING_FILE" && ! -L "$PENDING_FILE" && -O "$PENDING_FILE" ]] || return 1
+    for key in file service backup old new; do PENDING[$key]="$(value_in "$PENDING_FILE" "$key")"; done
+    file="${PENDING[file]}"
+    known_change "$file" "${PENDING[service]}" || return 1
+    [[ "${PENDING[new]}" =~ ^[0-9a-f]{64}$ && "${PENDING[old]}" != "${PENDING[new]}" ]] || return 1
+    if [[ "${PENDING[old]}" == - ]]; then
+        [[ "${PENDING[backup]}" == - ]]
+    else
+        [[ "${PENDING[old]}" =~ ^[0-9a-f]{64}$ && "${PENDING[backup]}" =~ ^"$BACKUP_ROOT"/setup-[0-9-]+"$file"$ ]]
+    fi
+}
+
+# Undoes what a run had begun that was stopped in the middle of replace_live. Before the preflight, because the
+# service may not even run with the file as it is. A dry run only says so.
+recover_pending() {
+    local code=0 file
+    if [[ ! -e "$PENDING_FILE" && ! -L "$PENDING_FILE" ]]; then return 0; fi
+    if ! read_pending; then
+        if [[ "$DRY_RUN" == yes ]]; then
+            say "A run of setup was stopped while it changed a file of Dovecot or rspamd, but $PENDING_FILE, which says how to undo that, is damaged. Setup will not continue before you have looked at it."
+            return 0
+        fi
+        refuse "A run of setup was stopped while it changed a file of Dovecot or rspamd, but $PENDING_FILE, which says how to undo that, is damaged. Setup does not guess.
+Look at $DOVECOT_CONF and $DKIM_CONF; older versions are in $BACKUP_ROOT. When both are right and both services are reloaded, delete $PENDING_FILE and run setup again."
+    fi
+    file="${PENDING[file]}"
+    if [[ "$DRY_RUN" == yes ]]; then
+        say "The last run was stopped while it changed $file. That change will be undone when setup runs without --dry-run. What follows is how the server is until then."
+        return 0
+    fi
+    open_log
+    say "The last run was stopped while it changed $file. Undoing that change first."
+    undo_change || code=$?
+    if ((code == 1)); then
+        refuse "$UNDO_TEXT
+If you want to keep the file as it is now, reload ${PENDING[service]}, delete $PENDING_FILE and run setup again."
+    fi
+    NOTHING_CHANGED='Apart from what is described above, nothing was changed.'
+    if ((code != 0)); then
+        die "$UNDO_TEXT
+$(where_to_look "${PENDING[service]}")"
+    fi
+    say "$UNDO_TEXT"
 }
 
 # ---------------------------------------------------------------------------------------------------
