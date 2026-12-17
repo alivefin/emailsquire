@@ -1123,10 +1123,11 @@ undo_modules() {
 # and reloads it. FILE is checked first, backed up, and put back if the service does not take the new one.
 # CHECK gets the path of the new file and checks a copy of the service's configuration with it, in WORK_DIR.
 # If it fails, what it prints is the reason. VERIFY returns 0 once the running service uses the file; it is
-# asked for up to 15 seconds and has to include was_reloaded.
+# asked for up to RELOAD_LIMIT seconds and has to include was_reloaded.
 # With Apache the change is also to enable the site and the modules that it needs, where they are not.
 # Nothing is done if FILE has this content already, or if it is ours and the operator has changed it. Like
 # install_generated it must not be at the end of a pipe. No message shows the content, which may be secret.
+RELOAD_LIMIT=60 # on a server that is busy, rspamd alone can need more than 15
 VERIFY_PROBLEM='' # what VERIFY has seen instead, if it knows
 replace_live() {
     local file="$1" service="$4" check="$5" verify="$6" new="$1.emailsquire-new" own=yes reason code=0 links=''
@@ -1216,7 +1217,7 @@ modules=${PENDING[modules]}"
         reason="systemctl reload $service failed with exit code $code."
         if ((code == 124 || code == 137)); then reason="systemctl reload $service did not end within 30 seconds."; fi
     else
-        within 15 "$verify" || code=$?
+        within "$RELOAD_LIMIT" "$verify" || code=$?
         if ((code == 0)); then
             drop_pending
             CHANGING=''
@@ -1224,7 +1225,7 @@ modules=${PENDING[modules]}"
             if [[ "$UNREAD_SERVICE" == "$service" ]]; then UNREAD_SERVICE=''; fi
             return 0
         fi
-        reason="$service did not show within 15 seconds that it uses the new file.${VERIFY_PROBLEM:+ $VERIFY_PROBLEM}"
+        reason="$service did not show within $RELOAD_LIMIT seconds that it uses the new file.${VERIFY_PROBLEM:+ $VERIFY_PROBLEM}"
         if ((code == GONE)); then reason="$service ended when it read the new file."; fi
         if [[ "$service" == dovecot ]]; then
             reason+=" If log_path was changed since Dovecot was started, it still logs to the old place. Then restart it: systemctl restart dovecot"
@@ -1298,7 +1299,7 @@ Setup did not reload $service for it. When the file is right, do that yourself: 
     # It may be down because of that file.
     mark_reload "$service" || true
     note_swap "$service"
-    if (limited systemctl reload-or-restart "$service") >> "${LOG_FILE:-/dev/null}" 2>&1 && within 15 was_reloaded "$service"; then
+    if (limited systemctl reload-or-restart "$service") >> "${LOG_FILE:-/dev/null}" 2>&1 && within "$RELOAD_LIMIT" was_reloaded "$service"; then
         drop_pending
         return 0
     fi

@@ -295,7 +295,7 @@ step_fail2ban() {
     fi
     say 'Reloading fail2ban'
     (limited systemctl reload fail2ban) >> "$LOG_FILE" 2>&1 || code=$?
-    if ((code == 0)) && within 15 has_jails "$jails" "$JAILS"; then
+    if ((code == 0)) && within "$RELOAD_LIMIT" has_jails "$jails" "$JAILS"; then
         remove_work_dir
         state_set fail2ban 'done'
         if [[ "$JAILS" == 0 ]]; then todo_fail2ban; fi
@@ -305,7 +305,7 @@ step_fail2ban() {
     undo_fail2ban_files
     remove_work_dir
     (limited systemctl reload-or-restart fail2ban) >> "$LOG_FILE" 2>&1 || true
-    if ! within 15 has_jails "$jails" 0; then
+    if ! within "$RELOAD_LIMIT" has_jails "$jails" 0; then
         before=' It does not have all the jails now that it had before: look at fail2ban-client status and systemctl status fail2ban.'
     fi
     die "fail2ban did not start EmailSquire's jail.$UNDO_TEXT$before
@@ -830,8 +830,8 @@ When that is fixed, run setup again."
     note_swap apache2
     (limited systemctl reload apache2) >> "$LOG_FILE" 2>&1 || code=$?
     if ((code == 0)); then
-        within 15 certificate_was_reloaded || code=$?
-        out="Apache did not show within 15 seconds that it serves the certificate in $LIVE_CERT"
+        within "$RELOAD_LIMIT" certificate_was_reloaded || code=$?
+        out="Apache did not show within $RELOAD_LIMIT seconds that it serves the certificate in $LIVE_CERT"
     else
         out="Apache could not be reloaded for the new certificate in $LIVE_CERT (exit code $code of systemctl reload apache2)"
     fi

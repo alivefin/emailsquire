@@ -150,6 +150,7 @@ failing_changes() {
     undone
 
     echo "-- $service: the reload does nothing"
+    reload_limit 15
     reload_with "$service" /bin/true
     stops 1 "$service did not" "$file is as it was before" "systemctl status $service"
     undone
@@ -159,6 +160,7 @@ failing_changes() {
     stops 1 "$service did not" "$file is as it was before"
     undone
     reload_normally "$service"
+    reload_limit 60
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -453,6 +455,7 @@ finished() {
     local old template="$RELEASE_DIR/deploy/dovecot/99-emailsquire.conf.in"
     old="$(sha256sum < "$DOVECOT_CONF")"
     echo '# A newer release.' >> "$template"
+    reload_limit 15
     reload_with dovecot /bin/true
     stops 1 'dovecot did not' "$DOVECOT_CONF is as it was before"
     assert_eq "$old" "$(sha256sum < "$DOVECOT_CONF")"
@@ -462,6 +465,7 @@ finished() {
     stops 1 'dovecot did not' "$DOVECOT_CONF is as it was before"
     assert_eq "$old" "$(sha256sum < "$DOVECOT_CONF")"
     reload_normally dovecot
+    reload_limit 60
     completes
     assert_contains "$(< "$DOVECOT_CONF")" '# A newer release.'
     assert_eq 3 "$(find "$BACKUPS" -name 99-emailsquire.conf | wc -l)"

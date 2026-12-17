@@ -329,10 +329,12 @@ failed_reloads() {
     local reads
     echo '-- the reload does nothing'
     put_own third
+    reload_limit 15
     reload_with /bin/true
     stops 1 run_setup "${CERTBOT_OPTIONS[@]}"
     says "$OWN.crt" 'old certificate' 'systemctl reload apache2'
     reload_normally
+    reload_limit 60
     assert_served second
     assert_console_works
 

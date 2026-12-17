@@ -137,7 +137,9 @@ broken_files() {
     assert_eq '' "$(find /etc/fail2ban -name 'emailsquire*')"
     # fail2ban-client -t accepts this, and then the jail does not start.
     echo 'failregex = ^(<HOST>' >> "$deploy/fail2ban/jail.d/emailsquire.conf"
+    reload_limit 15
     broken fail2ban/jail.d/emailsquire.conf 'did not start' 'are removed again: /etc/fail2ban/filter.d/emailsquire.conf /etc/fail2ban/jail.d/emailsquire.conf'
+    reload_limit 60
     assert_not_contains "$OUT" 'put back'
     assert_eq '' "$(find /etc/fail2ban -name 'emailsquire*')"
 }
@@ -267,11 +269,13 @@ apache_fails() {
     apache_is_as_before
 
     echo '-- the reload does nothing'
+    reload_limit 15
     reload_with /bin/true
     stops 1 apache_step good
     says 'apache2 did not show'
     apache_is_as_before
     reload_normally
+    reload_limit 60
 
     echo '-- Apache refuses the site'
     pid_file="$(stat -c '%i %Y' /run/apache2/apache2.pid)"
@@ -423,6 +427,7 @@ owners_changes() {
     echo '-- the reload of a newer site does nothing'
     before="$(sha256sum "$SITE_CONF")"
     echo '# A newer release.' >> "$template"
+    reload_limit 15
     reload_with /bin/true
     stops 1 run_setup "${CERTBOT_OPTIONS[@]}"
     says 'apache2 did not show' "$SITE_CONF is as it was before" 'systemctl reload apache2'
@@ -430,6 +435,7 @@ owners_changes() {
     [[ -e "$SITE_LINK" && ! -e "$PENDING" ]] || fail 'the site is not as it was before'
     assert_contains "$(enabled_modules)" proxy_fcgi
     reload_normally
+    reload_limit 60
     assert_console_works
 
     echo '-- the owner changes the site after an interruption'

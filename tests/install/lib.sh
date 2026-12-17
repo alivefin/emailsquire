@@ -216,6 +216,13 @@ setup() {
     indent <<< "$OUT"
 }
 
+# reload_limit SECONDS: how long setup in $RELEASE_DIR waits until a service has shown that a reload took effect. It is
+# a minute, which a scenario with a reload that does nothing need not wait for. Put the 60 back after it.
+reload_limit() {
+    sed -i "s/^RELOAD_LIMIT=[0-9]*/RELOAD_LIMIT=$1/" "$RELEASE_DIR/scripts/setup/lib.sh"
+    grep -q "^RELOAD_LIMIT=$1 " "$RELEASE_DIR/scripts/setup/lib.sh" || fail 'setup has no such limit'
+}
+
 # ---------------------------------------------------------------------------------------------------
 # Secrets
 

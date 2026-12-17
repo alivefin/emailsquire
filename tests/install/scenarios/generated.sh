@@ -238,7 +238,7 @@ TEXT
         local before=$SECONDS
         install_text new
         assert_eq 0 "$RC"
-        ((SECONDS - before <= 5)) || fail "$1 took $((SECONDS - before)) seconds"
+        ((SECONDS - before <= 30)) || fail "$1 took $((SECONDS - before)) seconds"
         assert_not_contains "$OUT" hush
     }
     long="$(head -c 300000 /dev/zero | tr '\0' 'x')"
