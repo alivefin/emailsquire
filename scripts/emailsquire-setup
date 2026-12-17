@@ -123,8 +123,10 @@ if [[ "$(id -u)" != 0 ]]; then
 fi
 
 take_lock
-recover_pending
 require_debian
+# Before any record of setup's is read or acted on.
+check_roots_directories
+recover_pending
 if [[ "$UPGRADE" == yes ]]; then
     detect_upgrade
     read_settings
