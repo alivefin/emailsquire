@@ -725,7 +725,15 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
        useradd --system --user-group --no-create-home --shell /usr/sbin/nologin emailsquire
    ```
 
-2. Create `/etc/dovecot/conf.d/99-emailsquire.conf` from the template of the release that you are installing. The second command makes it readable only to root before the key is in it:
+2. Choose the port for Dovecot's API, normally 8080. It must be free, so this must print only a heading:
+
+   ```sh
+   ss -ltnp 'sport = :8080'
+   ```
+
+   If it shows `dovecot`, another program probably uses Dovecot's API already: read the end of this step first. If it shows anything else, choose another port and use it instead of 8080 in all commands of this section. `DOVEADM_URL` in `/etc/emailsquire/.env` must have the same port. If that file does not exist yet, give setup the port with `--doveadm-port=`.
+
+   Create `/etc/dovecot/conf.d/99-emailsquire.conf` from the template of the release that you are installing. The second command makes it readable only to root before the key is in it:
 
    ```sh
    cd /opt/emailsquire/releases/REPLACE_WITH_RELEASE_ID
@@ -733,27 +741,30 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    sed 's/@DOVEADM_PORT@/8080/' deploy/dovecot/99-emailsquire.conf.in > /etc/dovecot/conf.d/99-emailsquire.conf
    ```
 
-   Then replace `@DOVEADM_API_KEY@` in it, in an editor, with the value of `DOVEADM_API_KEY` in `/etc/emailsquire/.env`. If that file does not exist yet, or has no key, use the output of `openssl rand -hex 32`. The port is the one in `DOVEADM_URL`, or the one that you give setup with `--doveadm-port=`, if that is not 8080.
+   Then replace `@DOVEADM_API_KEY@` in it, in an editor, with the value of `DOVEADM_API_KEY` in `/etc/emailsquire/.env`. If that file does not exist yet, or has no key, use the output of `openssl rand -hex 32`.
 
    The command allowlist limits the shared key to quota reads, session kicks and user lookups, refusing mail-reading commands such as `fetch`. Keep `"quota get"` quoted and space-separated from `kick user`; a comma-separated list blocks quota reads.
 
    The relative listener creates `/run/dovecot/emailsquire-auth` on the guide layout. Preserve existing Postfix auth/LMTP listeners.
 
-   Dovecot has one API key and one list of allowed commands for everything that uses its API. If another program uses a key already, install by hand: leave `doveadm_api_key` out of this file and put the existing key into `DOVEADM_API_KEY` in `.env`. That program can then use only the three commands as well, because doctor accepts no longer list.
+   **If another program uses Dovecot's API already,** there is only one key for both, and you have to install by hand. Remove the line `doveadm_api_key` and the whole block `service doveadm { … }` from the new file, or the other program loses its API. Put the existing key into `DOVEADM_API_KEY` and the existing port into `DOVEADM_URL` in `.env`. The existing API must answer plain HTTP on 127.0.0.1. Keep `doveadm_allowed_commands`: from then on, the other program can use only these three commands as well. If it needs more, the two cannot share a server, because EmailSquire's key must not open more than EmailSquire needs.
 
-3. Validate Dovecot and reload:
+   If you have changed `.env` in this step, rebuild the caches as in [section 5](#5-migrate-and-apply-grants), step 3, and run `systemctl try-restart emailsquire-fpm.service emailsquire-queue.service`.
+
+3. Validate Dovecot, reload it, and see whether it has taken the file:
 
    ```sh
    doveconf -n >/dev/null && doveadm reload
    sleep 2
    stat -c '%U %a %n' /run/dovecot/emailsquire-auth
+   ss -ltnp 'sport = :8080'
    ```
 
-   The last command must print `emailsquire 600 /run/dovecot/emailsquire-auth`. Neither `doveconf` nor the reload reports every mistake. **If it prints anything else, take the file away again before you do anything else.** Otherwise Dovecot goes on with its old settings now, but does not start the next time, and there is no mail:
+   `stat` must print `emailsquire 600 /run/dovecot/emailsquire-auth`, and `ss` a line with `127.0.0.1:8080` and `"dovecot"`. (With another program's API, the address can be `0.0.0.0` or `*`.) The reload itself does not report a missing user or a port that is in use. **If anything else is printed, take the file away again before you do anything else.** Otherwise Dovecot goes on now, but does not start the next time, and there is no mail:
 
    ```sh
    mv /etc/dovecot/conf.d/99-emailsquire.conf /root/
-   doveadm reload
+   doveadm reload || systemctl start dovecot
    ```
 
    Dovecot's log says what was wrong. Do not widen the socket mode. Portal password checks use Dovecot's auth-client protocol with the real client IP so penalties/logging remain per client. HTTP `authTest` is unavailable; the API serves usage/session kicks only. Keep the port on loopback. Unreachable doveadm makes usage unavailable; unreachable auth refuses portal sign-in.
@@ -1213,18 +1224,19 @@ The app now uses STARTTLS when the mail server offers it, and checks the certifi
    chmod -R go-rwx "/var/lib/emailsquire/cache/$EMAILSQUIRE_VERSION"
    ```
 
-2. Stop requests and background work before migrations. First write down which units are enabled, so that you start only those again. They are disabled meanwhile, because a restart of the server in the middle would otherwise start them between the old tables and the new ones. On the old release:
+2. Turn EmailSquire off before the migrations. This makes all its units wait for one file, so nothing starts between the old tables and the new ones, also if the server restarts. It does not matter if you run it twice:
 
    ```sh
-   cd /opt/emailsquire/current
-   systemctl list-unit-files 'emailsquire-*' --state=enabled --no-legend | awk '{print $1}' > /root/emailsquire-units
-   cat /root/emailsquire-units
-   runuser -u emailsquire -- php artisan down
-   systemctl disable --now $(cat /root/emailsquire-units)
+   install -d /etc/systemd/system/emailsquire-.service.d /etc/systemd/system/emailsquire-.timer.d
+   printf '[Unit]\nConditionPathExists=!/var/lib/emailsquire/maintenance\n' |
+       tee /etc/systemd/system/emailsquire-.service.d/maintenance.conf \
+           /etc/systemd/system/emailsquire-.timer.d/maintenance.conf
+   touch /var/lib/emailsquire/maintenance
+   systemctl daemon-reload
    systemctl stop 'emailsquire-*'
    ```
 
-   Write the list only once. After the units are disabled it would be empty.
+   The console answers 503 from here on. **If you give up before `migrate` in step 3,** go straight to step 6: `current` still leads to the old release, and that starts again.
 
    Postfix/Dovecot keep serving mail. Coordinate stopping helpers so you do not interrupt filesystem work unnecessarily. Their next run recovers running tasks; inspect errors after interruption.
 
@@ -1243,6 +1255,7 @@ The app now uses STARTTLS when the mail server offers it, and checks the certifi
    Use root's socket authentication, or the command-scoped administrator procedure in section 5. Keep privileged credentials out of `.env` and the rebuilt runtime cache. Applied grants only add rights. Old releases gave the helpers `UPDATE` on the whole task table. Take that back, then apply the grants again, because `REVOKE` also removes the rights on single columns that the helpers need:
 
    ```sh
+   cd /opt/emailsquire/releases/REPLACE_WITH_NEW_RELEASE_ID
    mariadb -e "REVOKE UPDATE ON emailsquire.helper_tasks FROM 'vmail'@'localhost'"
    mariadb -e "REVOKE UPDATE ON emailsquire.helper_tasks FROM '_rspamd'@'localhost'"
    scripts/root-artisan emailsquire:grants --database=migrator --apply
@@ -1252,26 +1265,46 @@ The app now uses STARTTLS when the mail server offers it, and checks the certifi
 
    Older transitions: phase 2b added `admin_setup_tokens`; 2c added invitation fields; 2d added an audit index; phase 3 added `sessions.mailbox_address` and **must migrate before new code serves requests**, because every session writes it; phase 4 added DKIM/DNS tables and task result fields; passkeys added credential storage. Current migrations/grants are authoritative; do not hand-create app tables from old plans.
 
-4. If the old release was installed before December 2026, its root commands may have left root-owned files in storage. Run `chown -R emailsquire:emailsquire /var/lib/emailsquire/storage` once; `root-artisan` no longer writes there. Build the new release's caches as `emailsquire` as in section 5, step 3, but in the new release's directory, with unchanged `APP_KEY`. Add needed mail/portal/DNS settings, match helper options, and install the new release's files from `deploy/` where they differ from yours: the units and fail2ban's files, `deploy/php/php-fpm.conf` and `deploy/php/php.ini.append` (section 6, steps 1 and 3), and Dovecot's file with its `doveadm_allowed_commands` (section 9). Ensure the rspamd map-directory move and DKIM timer are installed when upgrading from before phase 4.
-
-5. Switch `current` using a new temporary symlink and rename on this layout:
+4. If the old release was installed before December 2026, its root commands may have left root-owned files in storage. Run `chown -R emailsquire:emailsquire /var/lib/emailsquire/storage` once; `root-artisan` no longer writes there. Add needed mail/portal/DNS settings to `.env`, with `APP_KEY` unchanged. Then build the new release's caches and switch `current` to it:
 
    ```sh
-   ln -s /opt/emailsquire/releases/REPLACE_WITH_NEW_RELEASE_ID /opt/emailsquire/current.next
+   cd /opt/emailsquire/releases/REPLACE_WITH_NEW_RELEASE_ID
+   runuser -u emailsquire -- php artisan config:cache
+   runuser -u emailsquire -- php artisan route:cache
+   runuser -u emailsquire -- php artisan event:cache
+   runuser -u emailsquire -- php artisan view:cache
+   chmod -R go-rwx /var/lib/emailsquire/cache
+   ln -sfn /opt/emailsquire/releases/REPLACE_WITH_NEW_RELEASE_ID /opt/emailsquire/current.next
    mv -Tf /opt/emailsquire/current.next /opt/emailsquire/current
-   systemctl daemon-reload
-   cd /opt/emailsquire/current
-   runuser -u emailsquire -- php artisan up
-   grep -v '^emailsquire-maildir-purge.timer$' /root/emailsquire-units | xargs systemctl enable --now
    ```
 
-   Enable units that are new in the release in the same way. If `emailsquire-maildir-purge.timer` is in `/root/emailsquire-units`, look into `/var/vmail/.emailsquire-trash` before you start it: it deletes archives older than 30 days for good, and can do so at once if it was off over midnight. If it is not in the list, it was off before; leave it off.
+5. Install the new release's files. These commands replace yours; if you have changed one, compare it with `diff` first and put your changes into the new one:
 
    ```sh
-   systemctl enable --now emailsquire-maildir-purge.timer
+   cd /opt/emailsquire/current
+   install -m 0644 deploy/systemd/* /etc/systemd/system/
+   install -m 0644 deploy/fail2ban/filter.d/emailsquire.conf /etc/fail2ban/filter.d/
+   install -m 0644 deploy/fail2ban/jail.d/emailsquire.conf /etc/fail2ban/jail.d/
+   install -o root -g emailsquire -m 0640 deploy/php/php-fpm.conf /etc/emailsquire/php-fpm.conf
+   cat /etc/php/8.4/fpm/php.ini deploy/php/php.ini.append > /etc/emailsquire/php.ini
+   systemctl daemon-reload
+   runuser -u emailsquire -- touch /var/lib/emailsquire/storage/logs/laravel.log
+   fail2ban-client -t && systemctl restart fail2ban
    ```
 
-   FPM must restart with `opcache.validate_timestamps=0`; restarting the queue loads new code. Run both doctor views from section 13, check timers/HTTPS, and test console/portal sign-in, outgoing mail and DKIM signing. Keep queue retry-after above 100 seconds.
+   `/etc/dovecot/conf.d/99-emailsquire.conf` must have the line `doveadm_allowed_commands` of `deploy/dovecot/99-emailsquire.conf.in`; run `doveadm reload` if you add it. When upgrading from before phase 4, also move rspamd's map as in section 10 and enable `emailsquire-dkim.timer`.
+
+6. Start EmailSquire: all units that are enabled, except the timer that deletes old mail. Units that you have disabled stay off:
+
+   ```sh
+   rm /var/lib/emailsquire/maintenance
+   systemctl list-unit-files 'emailsquire-*' --state=enabled --no-legend |
+       awk '$1 != "emailsquire-maildir-purge.timer" {print $1}' | xargs systemctl start
+   ```
+
+   If `emailsquire-maildir-purge.timer` is enabled, look into `/var/vmail/.emailsquire-trash` now. The timer deletes archives older than 30 days for good, and can do so as soon as it starts, which it also does when the server restarts. Start it with `systemctl start emailsquire-maildir-purge.timer`, or `disable` it if you want to keep something.
+
+   Enable units that are new in the release with `systemctl enable --now`. Run both doctor views from section 13, check timers/HTTPS, and test console/portal sign-in, outgoing mail and DKIM signing. Keep queue retry-after above 100 seconds.
 
    Retain the previous release/backup until verified. Code rollback can switch the symlink and restart, but schema rollback compatibility is not guaranteed by sources. Decide whether to restore schemas or run a reviewed rollback for the specific migration; do not blindly run `migrate:rollback` on a live server.
 
@@ -1306,7 +1339,7 @@ The app now uses STARTTLS when the mail server offers it, and checks the certifi
    tail -n 100 /var/lib/emailsquire/storage/logs/laravel.log
    ```
 
-   If the console answers 503, or `systemctl status` names an unmet condition (`ConditionPathExists=!/var/lib/emailsquire/maintenance`), see whether that file exists. If it does, an upgrade has not finished: leave the file alone and go on with [When an upgrade stops](#when-an-upgrade-stops).
+   If the console answers 503, or `systemctl status` names an unmet condition (`ConditionPathExists=!/var/lib/emailsquire/maintenance`), see whether that file exists. If it does, an upgrade has not finished. If it was one with `emailsquire-setup`, leave the file alone and go on with [When an upgrade stops](#when-an-upgrade-stops). If it was [by hand](#upgrade-by-hand), continue there.
 
    Use your host's configured Apache/Dovecot/Postfix/rspamd log paths (this vhost uses `/var/log/apache2/emailsquire-error.log`); the container's `/var/log/postfix.log` is test-only. Redact secrets before sharing logs.
 
