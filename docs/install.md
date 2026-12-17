@@ -817,7 +817,7 @@ Root must never run plain `php artisan` in a release: Laravel loads executable P
    runuser -u emailsquire -- touch /var/lib/emailsquire/storage/logs/laravel.log
    ```
 
-   The last command matters: if a jail's log is missing, fail2ban does not start at all, and then your other jails are off as well. The app creates its log only with its first message.
+   The last command matters: if a jail's log is missing, fail2ban does not start at all, and then your other jails are off as well. The app creates its log only with its first message. Keep the file there afterwards, also when you rotate logs.
 
    The jail watches `/var/lib/emailsquire/storage/logs/laravel.log`, uses `backend=auto` and counts 10 failures in 10 minutes. Console, mailbox and passkey failures match, as do older lines without `kind=`. Ban duration, action and port selection come from your fail2ban defaults; the shipped jail does not specify them. Review them for Apache's HTTP/HTTPS ports. This jail reads application authentication logs, not Apache access logs; keep the vhost's access logging disabled.
 
