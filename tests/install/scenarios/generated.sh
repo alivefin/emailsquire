@@ -101,7 +101,7 @@ installing() {
 
 # What the owner has written is shown only where it cannot be a secret.
 showing_differences() {
-    local line long i hidden='-(a line that is not shown here, because it could have a secret)'
+    local line long i unit hidden='-(a line that is not shown here, because it could have a secret)'
     while IFS= read -r line; do
         printf '%s\n' "$line" > "$DEST"
         install_text new
@@ -255,6 +255,14 @@ TEXT
     quickly 'a long file'
     assert_contains "$OUT" '-pm.max_children = 8'
     assert_contains "$OUT" 'more lines'
+
+    # The command for the rest shows all of it.
+    unit=/etc/systemd/system/emailsquire-queue.service
+    for ((i = 0; i < 600; i++)); do echo "Nice=$i"; done > "$unit"
+    library "install_generated $unit 0644 root:root < \$RELEASE_DIR/deploy/systemd/${unit##*/}"
+    [[ "$OUT" =~ \(([0-9]+)\ more\ lines[^:]*:\ (diff\ -u\ [^\)]*)\) ]] || fail "$OUT"
+    assert_eq "$((400 + BASH_REMATCH[1]))" "$( (eval "${BASH_REMATCH[2]}" || true) | wc -l)"
+    rm "$unit"
 
     # The release's own line with the key.
     echo 'pm = static' > "$DEST"

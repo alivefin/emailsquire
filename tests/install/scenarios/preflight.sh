@@ -181,6 +181,50 @@ library() {
     rm -r /etc/emailsquire /var/lib/emailsquire /var/log/emailsquire-setup.log
 }
 
+# Whether a new installation leaves the timer off that deletes old archives for good.
+# shellcheck disable=SC2016 # the inner shell expands it
+old_trash() {
+    local trash=/var/vmail/.emailsquire-trash drop_in=/etc/systemd/system/emailsquire-maildir-purge.service.d/owner.conf
+    # looks EXPECTED [COMMANDS]: EXPECTED is whether something is there, where, and after how many days it is deleted.
+    looks() {
+        assert_eq "$1" "$(bash -c "set -Eeuo pipefail; RELEASE_DIR=$RELEASE_DIR
+            for part in lib preflight steps serve; do . $RELEASE_DIR/scripts/setup/\$part.sh; done
+            ${2:-}"'
+            detect_install; echo "$OLD_TRASH $PURGE_TRASH $PURGE_DAYS"' 2>&1)"
+    }
+    purge_with() { printf '[Service]\nExecStart=\nExecStart=/usr/bin/php /opt/emailsquire/current/helpers/maildir.php purge %s\n' "$1" > "$drop_in"; }
+    looks "no $trash 30"
+    install -d -o vmail -g vmail -m 0700 "$trash"
+    looks "no $trash 30"
+    looks "yes $trash 30" 'limited() { [[ "$1" != find ]] && "$@"; }'
+    touch "$trash/.anything"
+    looks "yes $trash 30"
+    unchanged 0 setup --dry-run
+    says "$trash was not empty when this installation began" 'systemctl enable --now emailsquire-maildir-purge.timer'
+
+    # The helper deletes where its unit says.
+    install -d "${drop_in%/*}" /srv/trash /srv/mail/.emailsquire-trash
+    purge_with '--trash-dir=/srv/trash --retention-days=7'
+    looks 'no /srv/trash 7'
+    touch /srv/trash/.anything
+    looks 'yes /srv/trash 7'
+    purge_with '--mail-root=/srv/mail'
+    looks 'no /srv/mail/.emailsquire-trash 30'
+    # Where that is cannot be told.
+    purge_with '"--trash-dir=/srv/my trash"'
+    looks 'yes  30'
+    purge_with '--trash-dir=%h/trash'
+    looks 'yes  30'
+    unchanged 0 setup --dry-run
+    says 'setup cannot tell in which directory emailsquire-maildir-purge.service deletes'
+    printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/purge\n' > "$drop_in"
+    looks 'yes  '
+    rm -r /srv/trash /srv/mail /etc/systemd/system/emailsquire-maildir-purge.service.d /var/vmail/.emailsquire-trash
+    touch "$trash"
+    looks "yes $trash 30"
+    rm "$trash"
+}
+
 # apt_answers LINE: from here on apt-get installs nothing. It says LINE when it has to simulate.
 apt_answers() {
     stub /usr/bin/apt-get "echo \"\$*\" >> $STATE_DIR/apt-calls" "[[ \"\$*\" != *--simulate* ]] || echo '$1'"
@@ -194,7 +238,7 @@ confirmed() {
     unstub
     assert_eq 1 "$RC"
     says 'E: no network' 'run setup again'
-    assert_eq $'takes_over=no\nstate=setup-started' "$(< "$STATE_FILE")"
+    assert_eq $'takes_over=no\nold_trash=no\nstate=setup-started' "$(< "$STATE_FILE")"
     # Other packages of a mail server are neither removed nor upgraded.
     local line
     for line in 'Remv postfix [3.10.5-1]' 'Inst postfix [3.10.5-1] (3.10.6-1 Debian:13/stable [arm64])'; do
@@ -221,7 +265,7 @@ confirmed() {
 checks() {
     prepare_release
     delete_john
-    group notices_changes wrong_usage dry_run states library
+    group notices_changes wrong_usage dry_run old_trash states library
     confirmed
 }
 run_parts checks

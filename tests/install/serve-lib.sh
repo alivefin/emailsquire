@@ -201,3 +201,43 @@ library() {
         $1" 2>&1)" || RC=$?
     indent <<< "$OUT"
 }
+
+# ---------------------------------------------------------------------------------------------------
+# Mail of a deleted mailbox
+
+TRASH_DIR=/var/vmail/.emailsquire-trash
+PURGE=emailsquire-maildir-purge.timer
+# Deleted for good as soon as the timer for it starts: it is older than 30 days.
+ARCHIVE=$TRASH_DIR/example.org/anna-20260101000000
+
+make_archive() {
+    # shellcheck disable=SC2016 # the inner shell expands it
+    (cd / && runuser -u vmail -- bash -euc 'umask 077; mkdir -p "$1/cur"; echo precious > "$1/cur/mail"' - "$ARCHIVE")
+}
+# The helper that deletes needs a moment.
+archive_is_there() {
+    sleep 2
+    [[ -e "$ARCHIVE/cur/mail" ]] || fail "the archived mail is gone:"$'\n'"$(journalctl -q -o cat -u emailsquire-maildir-purge)"
+}
+# As if the timer had last run three days ago, so that it catches up as soon as it starts.
+purge_is_due() {
+    install -d /var/lib/systemd/timers
+    touch -d '3 days ago' "/var/lib/systemd/timers/stamp-$PURGE"
+}
+
+state_of() { systemctl is-enabled "$1" || true; }
+states_of() { printf '%s %s' "$(state_of "$1")" "$(systemctl is-active "$1" || true)"; }
+
+# killed_when_it_says TEXT ARG...: setup with these ARGs is killed as soon as it has printed TEXT.
+killed_when_it_says() {
+    local pid code=0
+    setsid "$RELEASE_DIR/scripts/emailsquire-setup" "${@:2}" < /dev/null &> "$STATE_DIR/killed-run" &
+    pid=$!
+    until grep -q "$1" "$STATE_DIR/killed-run"; do
+        kill -0 "$pid" || fail "$(< "$STATE_DIR/killed-run")"
+        sleep 0.02
+    done
+    kill -9 -- "-$pid"
+    wait "$pid" 2> /dev/null || code=$?
+    assert_eq 137 "$code"
+}
