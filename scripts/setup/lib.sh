@@ -1276,7 +1276,7 @@ undo_change() {
 Setup did not reload $service for it. When the file is right, do that yourself: systemctl reload $service"
         UNREAD_SERVICE="$service"
         return 0
-    elif [[ "${PENDING[site]}" == off ]] && ! disable_site; then
+    elif [[ "${PENDING[site]}" == off ]] && ! site_is_the_file && ! disable_site; then
         UNDO_TEXT="The Apache site $SITE_LINK could not be disabled, so the change could not be undone. Apache accepts its configuration as it is now."
         return 1
     elif [[ "$live" == "$old" ]]; then
@@ -1323,6 +1323,10 @@ Setup did not reload $service for it. When the file is right, do that yourself: 
 If that fails or hangs, restart it: systemctl restart $service"
     return 2
 }
+
+# Where sites-enabled is sites-available, the site is the file itself, and goes with it. The preflight refuses such a
+# server, but the record of a run that was stopped is undone before the preflight, also after such a change.
+site_is_the_file() { [[ "$SITE_LINK" -ef "$SITE_CONF" && ! -L "$SITE_LINK" ]]; }
 
 # Reads PENDING_FILE into PENDING. Returns 1 if setup did not write it like that: root acts on what it says.
 read_pending() {

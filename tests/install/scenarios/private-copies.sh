@@ -155,6 +155,47 @@ elsewhere() {
     [[ -L "$real/emailsquire.conf" ]] || fail 'the site is not there'
 }
 
+# Apache loads every file in sites-enabled, so there no site could be off.
+same_directory() {
+    local dir="$STATE_DIR/apache" pending="$STATE_DIR/pending"
+    mv "$APACHE/sites-enabled" "$STATE_DIR/sites-enabled"
+    ln -s sites-available "$APACHE/sites-enabled"
+    unchanged stops 3 run_setup "${CERTBOT_OPTIONS[@]}"
+    says 'is the same directory as /etc/apache2/sites-available' 'Nothing was changed.'
+    echo '-- the command that it shows'
+    bash -euc "$(grep -o 'rm /etc/apache2/sites-enabled && .*' <<< "$OUT")"
+    assert_eq "$(cd "$APACHE/sites-available" && printf '%s\n' *.conf)" "$(cd "$APACHE/sites-enabled" && printf '%s\n' *)"
+    apache2ctl -t
+    rm -r "$APACHE/sites-enabled"
+    mv "$STATE_DIR/sites-enabled" "$APACHE/sites-enabled"
+
+    echo '-- a change that a run was stopped in there is undone'
+    mkdir -p "$dir/sites-available"
+    ln -s sites-available "$dir/sites-enabled"
+    echo '# staged' > "$dir/sites-available/emailsquire.conf"
+    echo x > "$pending"
+    library "APACHE_DIR=$dir SITE_CONF=$dir/sites-available/emailsquire.conf SITE_LINK=$dir/sites-enabled/emailsquire.conf
+        PENDING_FILE=$pending LOG_FILE=/dev/null; mark_reload() { :; }; note_swap() { :; }; within() { :; }
+        PENDING=([file]=\$SITE_CONF [service]=apache2 [backup]=- [old]=- [new]=\$(hash_of \$SITE_CONF) [site]=off [modules]=)
+        code=0; undo_change || code=\$?; echo \"code \$code: \$UNDO_TEXT\""
+    says 'code 0' 'does not exist'
+    [[ ! -e "$dir/sites-available/emailsquire.conf" && ! -e "$pending" ]] || fail 'the file or the record is left'
+    [[ -L "$SITE_LINK" ]] || fail 'the console'"'"'s own site was disabled'
+    rm -r "$dir"
+}
+
+# mods-enabled is in another place without mods-available beside it, and no module has to be enabled.
+mods_elsewhere() {
+    local path real=/srv/apache/mods-enabled
+    install -d /srv/apache
+    for path in "$APACHE"/mods-enabled/*; do ln -sfn "$(realpath "$path")" "$path"; done
+    mv "$APACHE/mods-enabled" "$real"
+    ln -s "$real" "$APACHE/mods-enabled"
+    unchanged completes run_setup "${CERTBOT_OPTIONS[@]}"
+    rm "$APACHE/mods-enabled"
+    mv "$real" "$APACHE/mods-enabled"
+}
+
 installed() {
     RELEASE_DIR="$(extract_release)"
     delete_john
@@ -167,7 +208,7 @@ installed() {
     { cat "$SITE_CONF"; echo nonsense; } > "$NONSENSE"
     local step
     for step in apache_itself sites_enabled sites_available mods_enabled conf_enabled before_the_confirmation broken_site \
-        dovecot fail2ban rspamd ordinary_links elsewhere; do
+        dovecot fail2ban rspamd ordinary_links elsewhere same_directory mods_elsewhere; do
         printf -- '--- %s\n' "$step"
         "$step"
     done

@@ -1073,14 +1073,32 @@ is_loopback() { [[ "$1" == 127.* || "$1" == '[::1]:'* ]]; }
 check_apache_links() {
     local kind enabled available
     [[ -d "$APACHE_DIR/sites-enabled" && -d "$APACHE_DIR/mods-enabled" ]] || return 0 # reported above
+    look_at_apache
     for kind in sites mods; do
         enabled="$APACHE_DIR/$kind-enabled" available="$APACHE_DIR/$kind-available"
+        # Setup only makes links in mods-enabled for modules that are not enabled yet.
+        if [[ "$kind" == mods ]] && ((${#NEW_MODULES[@]} == 0)); then continue; fi
+        if [[ "$enabled" -ef "$available" ]]; then
+            same_directory "$kind" "$enabled" "$available"
+            continue
+        fi
         if [[ "$enabled/../$kind-available" -ef "$available" ]]; then continue; fi
         enabled="$(realpath "$enabled")"
         problem "$APACHE_DIR/$kind-enabled is really $(plain "$enabled"). What is enabled there is a link to ../$kind-available, which does not lead to $available from there. So setup could not enable what the console needs.
 Make it lead there, if there is nothing at that place yet:
 $(plain_lines <<< "    ln -sT $available $(printf '%q' "${enabled%/*}/$kind-available")")"
     done
+}
+
+# same_directory KIND ENABLED AVAILABLE
+same_directory() {
+    local advice="Make $2 a directory of its own, with a link to each file in $3 that Apache is to load."
+    # Then Apache loads what it loads now.
+    if [[ "$1" == sites && -L "$2" ]]; then
+        advice="Make $2 a directory of its own, with a link to each file that Apache loads now:
+    rm $2 && mkdir $2 && for file in $3/*.conf; do a2ensite -q \"\${file##*/}\"; done"
+    fi
+    problem "$2 is the same directory as $3, so Apache loads every file in it and none can be turned off, also not the console's own, which setup has to be able to turn off. $advice"
 }
 
 # After an installation by hand the console's site can be in a file with another name. That file is the owner's: setup
