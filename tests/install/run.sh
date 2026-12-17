@@ -134,6 +134,18 @@ build_archive() (
     say "Testing $(basename "$work_dir"/release/*.tar.gz)"
 )
 
+# What v0.2.0 had for an installation by hand: its guide and its units. hand-install.sh follows them.
+old_tag=v0.2.0
+export_old_guide() {
+    if ! git rev-parse --verify --quiet "$old_tag^{commit}" > /dev/null; then
+        error "the tag $old_tag is missing, and hand-install.sh needs the guide of that release. Get it with: git fetch origin tag $old_tag"
+        return 1
+    fi
+    rm -rf "${work_dir:?}/$old_tag"
+    mkdir "$work_dir/$old_tag"
+    git archive "$old_tag" docs/install.md deploy | tar -xf - -C "$work_dir/$old_tag"
+}
+
 # ---------------------------------------------------------------------------------------------------
 # Scenarios
 
@@ -256,6 +268,7 @@ run_scenario() {
         "${no_lets_encrypt[@]}" --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp "$image" \
         && docker cp tests/install "$container:$in_container/" \
         && docker cp "$work_dir/release/." "$container:$in_container/release/" \
+        && docker cp "$work_dir/$old_tag" "$container:$in_container/" \
         && docker start "$container"; } > "$logs/start.log" 2>&1 || {
         cat "$logs/start.log" >&2
         error "the container did not start"
@@ -310,6 +323,7 @@ for scenario in "$@"; do
 done
 
 mkdir -p "$logs_dir"
+export_old_guide
 build_image
 build_archive
 

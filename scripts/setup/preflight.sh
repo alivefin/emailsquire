@@ -15,8 +15,6 @@ SITE_LINK=/etc/apache2/sites-enabled/emailsquire.conf
 PHP_INI=/etc/emailsquire/php.ini
 FPM_CONF=/etc/emailsquire/php-fpm.conf
 LARAVEL_LOG=/var/lib/emailsquire/storage/logs/laravel.log
-# While this file is there, none of EmailSquire's units starts.
-MAINTENANCE=/var/lib/emailsquire/maintenance
 # The units that setup enables and starts. The timers start the other ones.
 TIMERS=(emailsquire-dkim.timer emailsquire-maildir.timer emailsquire-maildir-purge.timer emailsquire-schedule.timer)
 SERVICES=(emailsquire-fpm.service emailsquire-queue.service "${TIMERS[@]}")
@@ -85,6 +83,22 @@ detect_install() {
     else
         INSTALL_KIND=new
     fi
+    refuse_another_release
+}
+
+# To change to another release is an upgrade, which first makes a copy of the app's tables. Not for a new installation
+# that never got to its end: there is nothing in its tables, and it may need a newer release to get there.
+refuse_another_release() {
+    local installed advice=''
+    if [[ ! -L "$CURRENT_LINK" || "$INSTALL_KIND" == new ]]; then return 0; fi
+    if [[ "$INSTALL_KIND" == resume && "$(state_get schema_created)" != 0 ]]; then return 0; fi
+    installed="$(realpath -m "$CURRENT_LINK")"
+    if [[ "$installed" == "$RELEASE_DIR" ]]; then return 0; fi
+    if [[ -x "$installed/scripts/emailsquire-setup" ]]; then
+        advice="
+To check or repair the installed release instead, run its own setup: $(plain "$installed")/scripts/emailsquire-setup"
+    fi
+    refuse "EmailSquire on this server runs from $(plain "$installed"), and this setup belongs to another release. To upgrade to this one, run: $(plain "$RELEASE_DIR")/scripts/emailsquire-setup --upgrade$advice"
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -805,6 +819,28 @@ $(plain_lines <<< "    ln -sT $available $(printf '%q' "${enabled%/*}/$kind-avai
     done
 }
 
+# After an installation by hand the console's site can be in a file with another name. That file is the owner's: setup
+# neither changes it nor adds a site of its own. OWNERS_SITE is the one for HTTPS, as Apache names it.
+OWNERS_SITE=''
+find_owners_site() {
+    local address kind name file
+    OWNERS_SITE=''
+    if ! has_env || [[ -e "$SITE_LINK" || -L "$SITE_LINK" ]]; then return 0; fi
+    while IFS=$'\t' read -r address kind name file; do
+        if [[ "$kind" != wild && "$name" == "$ADMIN_HOST" && "$address" != *:80 ]] \
+            && grep -qsiE "^[[:space:]]*DocumentRoot[[:space:]]+\"?$CURRENT_LINK/public/?\"?[[:space:]]*$" "$file"; then
+            OWNERS_SITE="$file"
+            return 0
+        fi
+    done <<< "$SITES"
+}
+# The file in which Apache finds the console's site.
+console_site() { printf '%s' "${OWNERS_SITE:-$SITE_LINK}"; }
+# is_console_site ADDRESS FILE: this is the console's own, or it only leads visitors from port 80 to the owner's.
+is_console_site() {
+    [[ "$2" == "$SITE_LINK" || "$2" == "$SITE_CONF" ]] || [[ -n "$OWNERS_SITE" && ( "$2" == "$OWNERS_SITE" || "$1" == *:80 ) ]]
+}
+
 # Looks for other sites that answer for the console's name, or that keep visitors from it.
 check_site_name() {
     local address kind name file ours='' used=() bound=() before="${#PROBLEMS[@]}"
@@ -814,13 +850,14 @@ check_site_name() {
         unchecked 'The names of the other Apache sites' 'apache2ctl -t -D DUMP_VHOSTS'
         return
     fi
+    find_owners_site
     while IFS=$'\t' read -r address kind name file; do
-        if [[ "$file" == "$SITE_LINK" || "$file" == "$SITE_CONF" ]]; then ours+=" $address "; fi
+        if [[ "$file" == "$SITE_LINK" || "$file" == "$SITE_CONF" || "$file" == "$OWNERS_SITE" ]]; then ours+=" $address "; fi
     done <<< "$SITES"
     while IFS=$'\t' read -r address kind name file; do
         [[ "$name" != emailsquire-setup.invalid && "$file" != "$SITE_LINK" && "$file" != "$SITE_CONF" ]] || continue
         if [[ "$kind" != wild ]]; then
-            if [[ "$name" == "$ADMIN_HOST" ]]; then used+=("$(plain "$file")"); fi
+            if [[ "$name" == "$ADMIN_HOST" ]] && ! is_console_site "$address" "$file"; then used+=("$(plain "$file")"); fi
         # Apache takes the first site that matches, so a wildcard counts if its site is read before ours and
         # has the same address. On a loopback address ours is not in the way, so there it always counts. In
         # the pattern * and ? mean the same to Apache and Bash, and no other character that it can have here
@@ -933,7 +970,7 @@ is_answered() {
 DEFAULT_LOST=()
 check_default_site() {
     local port file through first commands='' advice='' by_hand='' known=no alone=()
-    if [[ -e "$SITE_LINK" || -L "$SITE_LINK" ]]; then return 0; fi
+    if [[ -e "$SITE_LINK" || -L "$SITE_LINK" || -n "$OWNERS_SITE" ]]; then return 0; fi
     if list_sites_with_ours; then known=yes; fi
     for port in 80 443; do
         file="$(awk -F '\t' -v address="*:$port" \
@@ -1113,8 +1150,9 @@ site_conf() {
     render "$RELEASE_DIR/deploy/apache/emailsquire.conf.in"
 }
 
-# The link in sites-enabled is not one to our file.
+# The console's site is not our file: it has another name, or the link in sites-enabled is not one to our file.
 has_foreign_link() {
+    if [[ -n "$OWNERS_SITE" ]]; then return 0; fi
     if [[ ! -e "$SITE_LINK" && ! -L "$SITE_LINK" ]]; then return 1; fi
     case "$(readlink "$SITE_LINK" || true)" in
         "$SITE_CONF" | "../sites-available/${SITE_CONF##*/}") return 1 ;;
@@ -1479,14 +1517,28 @@ preflight() {
 # ---------------------------------------------------------------------------------------------------
 # The plan
 
+# Whether setup will add the drop-in to a unit: it is the owner's, and it goes on during maintenance.
+needs_drop_in() {
+    local file="/etc/systemd/system/$1" state
+    state="$(file_state "$file")" || return 1
+    [[ "$state" != - && "$state" != "$(hash_of "$RELEASE_DIR/deploy/systemd/$1")" ]] || return 1
+    if is_unmodified "$file" "$state" || [[ "$(show_unit LoadState "$1")" == masked ]]; then return 1; fi
+    ! stops_for_maintenance "$1"
+}
+
 # Prints every file that setup creates, one on each line.
 planned_files() {
-    local unit
+    local unit file
     printf '%s\n' "$ENV_FILE" "$CONF_FILE" "$PHP_INI" "$FPM_CONF" "$DOVECOT_CONF"
     # Without a map to copy, the first key that is activated in the console creates ours.
     if [[ -e "$OUR_MAP" ]] || has_map_to_copy; then echo "$OUR_MAP"; fi
-    printf '%s\n' "$SITE_CONF" "$SITE_LINK"
-    for unit in "$RELEASE_DIR"/deploy/systemd/*; do echo "/etc/systemd/system/${unit##*/}"; done
+    if has_foreign_link; then console_site; echo; else printf '%s\n' "$SITE_CONF" "$SITE_LINK"; fi
+    for unit in "$RELEASE_DIR"/deploy/systemd/*; do
+        unit="${unit##*/}"
+        echo "/etc/systemd/system/$unit"
+        file="$(drop_in "$unit")"
+        if [[ -e "$file" ]] || needs_drop_in "$unit"; then echo "$file"; fi
+    done
     printf '%s\n' /etc/fail2ban/filter.d/emailsquire.conf /etc/fail2ban/jail.d/emailsquire.conf \
         /opt/emailsquire/current "$STATE_FILE" "$GENERATED_FILE" "$LARAVEL_LOG" /var/lib/emailsquire/storage /var/lib/emailsquire/cache \
         /var/vmail/.emailsquire-trash /var/lib/rspamd/dkim /etc/rspamd/emailsquire \
@@ -1494,7 +1546,7 @@ planned_files() {
 }
 
 show_plan() {
-    local file account difference links='' create=() keep=()
+    local file account difference links='' create=() keep=() admin="${ADMIN_EMAIL:-not given}" start
     while IFS= read -r file; do
         if [[ ! -e "$file" && ! -L "$file" ]]; then
             create+=("$file")
@@ -1512,9 +1564,13 @@ show_plan() {
     say "  Console:            https://$ADMIN_HOST"
     say "  Mail host:          $(plain "${MAIL_HOST:-not set}")"
     say "  Webmail:            $(plain "${WEBMAIL_URL:-none}")"
-    say "  First admin:        ${ADMIN_EMAIL:-not given}"
+    if [[ "$ADMIN_MISSING" == no ]]; then admin='there is one already'; fi
+    say "  First admin:        $admin"
     say "  Dovecot's API:      127.0.0.1, port $DOVEADM_PORT"
-    if [[ -n "$CERT_FILE" ]]; then
+    find_certificate
+    if site_is_kept; then
+        say "  Certificate:        the one that your own $(plain "$(console_site)") names"
+    elif [[ -n "$CERT_FILE" ]]; then
         say "  Certificate:        $CERT_FILE"
     else
         say "  Certificate:        from Let's Encrypt with certbot, unless /etc/letsencrypt/live has a valid one for $ADMIN_HOST"
@@ -1537,8 +1593,8 @@ show_plan() {
     if ((${#create[@]} > 0)); then say '' 'Create these files and directories:' "${create[@]/#/  }"; fi
     if ((${#keep[@]} > 0)); then say '' 'These exist already. What you have changed in them is kept:' "${keep[@]/#/  }"; fi
 
-    # diff exits 1 when there is a difference.
-    difference="$(edited_dkim_conf | diff -u --label "$DKIM_CONF" --label "$DKIM_CONF (after setup)" \
+    # diff exits 1 when there is a difference. Without the lines around it, because they are the owner's.
+    difference="$(edited_dkim_conf | diff -U 0 --label "$DKIM_CONF" --label "$DKIM_CONF (after setup)" \
         "$([[ -e "$DKIM_CONF" ]] && echo "$DKIM_CONF" || echo /dev/null)" - | plain_lines)" || true
     if [[ "$MAP_IN_USE" != "$OUR_MAP" ]]; then
         say '' 'Change one file that does not belong to EmailSquire, so that rspamd reads the DKIM selectors where the console can update them.' \
@@ -1550,8 +1606,12 @@ show_plan() {
         if ((${#NEW_MODULES[@]} > 0)); then links+="${links:+ }Enable the Apache modules that it needs: ${NEW_MODULES[*]}"; fi
     fi
     if [[ -n "$links" ]]; then say '' "$links"; fi
+    start="Enable and start EmailSquire's own services"
+    if [[ "$INSTALL_KIND" != new ]]; then
+        start+='. Those that run already are restarted if something has changed that they read only then, or if setup has never started them'
+    fi
     say '' 'Reload dovecot, rspamd, apache2 and fail2ban where something changes. They keep running meanwhile.' \
         "Check everything with EmailSquire's own doctor before Apache serves the console." \
-        "Enable and start EmailSquire's own services:" "${SERVICES[@]/#/  }"
+        "$start:" "${SERVICES[@]/#/  }"
     if ((${#NOTES[@]} > 0)); then say '' 'Please note:' "${NOTES[@]/#/  - }"; fi
 }

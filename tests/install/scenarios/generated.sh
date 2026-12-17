@@ -84,8 +84,9 @@ installing() {
     echo mine > "$DEST"
     install_text seven
     assert_eq '0 mine' "$RC $(< "$DEST")"
-    assert_contains "$OUT" '-mine'
+    assert_contains "$OUT" '-(a line that is not shown here, because it could have a secret)'
     assert_contains "$OUT" '+seven'
+    assert_not_contains "$OUT" '-mine'
 
     # There before setup was, and a file that the operator switched off with a link.
     rm "$GENERATED"
@@ -98,9 +99,81 @@ installing() {
     rm "$DEST"
 }
 
+# What the owner has written is shown only where it cannot be a secret.
+showing_differences() {
+    local line hidden='-(a line that is not shown here, because it could have a secret)'
+    while IFS= read -r line; do
+        printf '%s\n' "$line" > "$DEST"
+        install_text new
+        assert_eq "0 -$line" "$RC $(grep '^-[^-]' <<< "$OUT")"
+    done << 'TEXT'
+pm.max_children = 8
+listen.mode=0660
+[www]
+Nice=5
+OnCalendar=*:0/5
+    Require ip 192.0.2.0/24 2001:db8::/64
+<Location "/api/v1">
+</Location>
+  port = 8081
+    SSLCertificateFile /etc/ssl/console.crt
+TEXT
+    while IFS= read -r line; do
+        printf '%s\n' "$line" > "$DEST"
+        install_text new
+        assert_eq "0 $hidden" "$RC $(grep '^-[^-]' <<< "$OUT")"
+        assert_not_contains "$OUT" hush
+    done << 'TEXT'
+# hush
+; hush
+env[TOKEN] = hush
+php_admin_value[session.save_path] = "tcp://127.0.0.1?auth=hush"
+pm.max_children = 8 ; hush
+CustomLog "|/usr/bin/send --token=hush" combined
+Environment=TOKEN=hush
+ExecStart=/usr/bin/send hush
+SetCredential=token:hush
+SetEnv TOKEN hush
+Header set X-Token hush
+RequestHeader set X-Token hush
+Require expr "%{HTTP:X-Token} == 'hush'"
+<If "%{HTTP:X-Token} == 'hush'">
+  doveadm_api_key = hush
+Description=hush \
+TEXT
+    # The second line belongs to the first.
+    printf '%s\n' "Environment=TOKEN=\\" 'Nice=hush' 'Nice=5' > "$DEST"
+    install_text new
+    assert_eq "$hidden $hidden -Nice=5" "$(grep '^-[^-]' <<< "$OUT" | paste -s -d ' ')"
+    # The release's own line with the key.
+    library "printf '%s\n' ' doveadm_api_key = hush' | install_generated $DEST 0640 root:mail"
+    assert_contains "$OUT" '+(a line that is not shown here'
+    assert_not_contains "$OUT" hush
+    rm "$DEST"
+}
+
+# Installed by hand from the release that is in use: nobody has changed it.
+installed_by_hand() {
+    local unit=/etc/systemd/system/emailsquire-queue.service current="$STATE_DIR/in-use" file
+    for file in "$unit" "$unit.d/owner.conf"; do
+        mkdir -p "$current/deploy/systemd" "${file%/*}"
+        echo old > "$current/deploy/systemd/${file##*/}"
+        echo old > "$file"
+        library "CURRENT_LINK=$current; install_generated $file 0644 root:root <<< new"
+        assert_eq 0 "$RC"
+    done
+    assert_eq 'new old' "$(< "$unit") $(< "$unit.d/owner.conf")"
+    echo changed > "$unit"
+    library "CURRENT_LINK=$current; install_generated $unit 0644 root:root <<< newer"
+    assert_eq '0 changed' "$RC $(< "$unit")"
+    rm -r "$unit" "$unit.d" "$current"
+}
+
 generated() {
     RELEASE_DIR="$(extract_release)"
     rendering
     installing
+    showing_differences
+    installed_by_hand
 }
 run_parts generated

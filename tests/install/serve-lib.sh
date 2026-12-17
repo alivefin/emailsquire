@@ -69,6 +69,15 @@ assert_not_served() {
     [[ ! -e "$SITE_LINK" && ! -L "$SITE_LINK" ]] || fail "$SITE_LINK is there"
 }
 
+# post PATH BODY: as the browser does it. Prints the status.
+post() {
+    local jar="$STATE_DIR/cookies" csrf
+    console /api/v1/auth/csrf -o /dev/null -c "$jar" -b "$jar"
+    csrf="$(awk '$6 == "XSRF-TOKEN" { print $7 }' "$jar" | python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.stdin.read().strip()))')"
+    console "$1" -b "$jar" -c "$jar" -o "$STATE_DIR/answer" -w '%{http_code}' -H "X-XSRF-TOKEN: $csrf" -H "Origin: https://$ADMIN_HOST" \
+        -H 'Accept: application/json' -H 'Content-Type: application/json' --data "$2"
+}
+
 # The links of the setup command in OUT, one on each line.
 links() { grep -oE 'https://[^ ]+/setup/[^ ]+' <<< "$OUT" || true; }
 

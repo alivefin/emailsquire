@@ -6,7 +6,7 @@
 
 # What visitors get now, for a message about a failure.
 console_state() {
-    if [[ -e "$SITE_LINK" ]]; then
+    if [[ -e "$(console_site)" ]]; then
         echo 'Setup has changed nothing in Apache, which goes on serving the console as before.'
     elif [[ "$SITE_BROKEN" == yes ]]; then
         echo "The console's site is disabled, because Apache would not have started again with it. Apache goes on with its other sites as before."
@@ -31,7 +31,7 @@ will_be() {
     local state new
     state="$(file_state "$1")" || return 1
     new="$(printf '%s\n' "$2" | sha256sum | cut -d ' ' -f 1)" || return 1
-    if [[ "$state" == - || "$state" == "$new" ]] || grep -qxF "$state" <<< "$(generated_hashes "$1")"; then
+    if [[ "$state" == - || "$state" == "$new" ]] || is_unmodified "$1" "$state"; then
         printf '%s' "$new"
     else
         printf '%s' "$state"
@@ -66,9 +66,26 @@ step_units() {
         install_generated "/etc/systemd/system/${file##*/}" 0644 root:root < "$file"
     done
     reload_systemd
+    add_conditions
     # The app would make it at the first message, but fail2ban does not start a jail without its log.
     if ! as_app test -e "$LARAVEL_LOG"; then run "Creating $LARAVEL_LOG" as_app touch "$LARAVEL_LOG"; fi
     step_fail2ban
+}
+
+# Each unit has to stay off during maintenance, also one that the owner has written. systemd has read them all by now.
+add_conditions() {
+    local unit units=()
+    for unit in "$RELEASE_DIR"/deploy/systemd/*; do
+        unit="${unit##*/}"
+        if [[ "$(show_unit LoadState "$unit")" != masked ]]; then units+=("$unit"); fi
+    done
+    for unit in "${units[@]}"; do ensure_maintenance_condition "$unit"; done
+    reload_systemd
+    for unit in "${units[@]}"; do
+        if ! stops_for_maintenance "$unit"; then
+            TODO+=("The unit $unit would also start during an upgrade, because something takes back ConditionPathExists=!$MAINTENANCE. Look at: systemctl cat $unit")
+        fi
+    done
 }
 
 # systemd-analyze finds a wrong key as well, but says so only in its output.
@@ -127,8 +144,13 @@ step_fail2ban() {
     if [[ "$changed" == no && "$(state_get fail2ban)" != changed ]]; then
         # Says which ones are kept.
         install_fail2ban_files
-        if ! limited fail2ban-client status emailsquire > /dev/null 2>&1; then todo_fail2ban; fi
-        return 0
+        if limited fail2ban-client status emailsquire > /dev/null 2>&1; then return 0; fi
+        # The files can be there and the jail not: it does not start before the app's log exists, which an installation
+        # by hand may not have had.
+        if ! is_running fail2ban || [[ "$(planned_jails /etc/fail2ban)" == 0 ]]; then
+            todo_fail2ban
+            return 0
+        fi
     fi
 
     make_work_dir
@@ -138,7 +160,7 @@ step_fail2ban() {
         copy_effective "/etc/fail2ban/$name" "$(< "$RELEASE_DIR/deploy/fail2ban/$name")" "$WORK_DIR/fail2ban/$name"
     done
     out="$(limited fail2ban-client -c "$WORK_DIR/fail2ban" -t 2>&1)" || code=$?
-    jail="$(limited fail2ban-client -c "$WORK_DIR/fail2ban" -d 2> /dev/null | grep -cF "['add', 'emailsquire'")" || jail=0
+    jail="$(planned_jails "$WORK_DIR/fail2ban")"
     remove_work_dir
     if ((code != 0)); then
         die "fail2ban would not accept its configuration with EmailSquire's jail, so nothing was changed there:
@@ -177,6 +199,10 @@ $(console_state) When the cause is fixed, run setup again."
     die "fail2ban did not start EmailSquire's jail.$UNDO_TEXT$before
 Look at the end of /var/log/fail2ban.log. $(console_state) When the cause is fixed, run setup again."
 }
+
+# planned_jails DIRECTORY: prints how many jails for EmailSquire this configuration of fail2ban has: 0 if the owner has
+# disabled it.
+planned_jails() { limited fail2ban-client -c "$1" -d 2> /dev/null | grep -cF "['add', 'emailsquire'" || true; }
 
 install_fail2ban_files() {
     local name
@@ -490,33 +516,59 @@ own_addresses() {
     { grep -xF -e "${named:-none}" <<< "$own" || true; printf '%s\n' "$own"; } | awk '!seen[$0]++'
 }
 
-# ask_console ADDRESS [CURL-OPTION...]: prints what the console answers there to somebody who has not signed in.
+# ask_console ADDRESS PATH [CURL-OPTION...]: prints what the console answers there to somebody who has not signed in.
 ask_console() {
-    local address="$1"
+    local address="$1" path="$2"
     if [[ "$address" == *:* ]]; then address="[$address]"; fi
-    curl -q --silent --noproxy '*' --connect-timeout 3 --max-time 10 --resolve "$ADMIN_HOST:443:$address" "${@:2}" \
-        --header 'Accept: application/json' --write-out '\n%{http_code}' "https://$ADMIN_HOST/api/v1/me" | head -c 10000
+    curl -q --silent --noproxy '*' --connect-timeout 3 --max-time 10 --resolve "$ADMIN_HOST:443:$address" "${@:3}" \
+        --header 'Accept: application/json' --write-out '\n%{http_code}' "https://$ADMIN_HOST$path" | head -c 10000
 }
 
 # EmailSquire's own 401 on one of the addresses. Every site has to be on all of them: the preflight refuses others.
+#
+# The owner may let only some addresses in, and this server's own may not be one of them. With the list of the install
+# guide only the administrators' part is closed, so the part for mailbox owners is asked as well. If that is closed too,
+# setup cannot see whether the console works: then CONSOLE_UNSEEN is the status that Apache answers with, and this
+# counts as an answer only if everything else is as it has to be.
 ADDRESSES=''
 CONSOLE_ADDRESS=''
+CONSOLE_UNSEEN=''
 console_answers() {
-    local address answer
+    local address path answer status='' closed='' closed_address=''
+    CONSOLE_UNSEEN=''
     for address in $ADDRESSES; do
-        # Whether the certificate is trusted is another question: see say_finished.
-        answer="$(ask_console "$address" --insecure 2> /dev/null)" || true
-        if [[ "${answer##*$'\n'}" == 401 && "$answer" == *'"code":"unauthenticated"'* ]]; then
-            CONSOLE_ADDRESS="$address"
-            return 0
-        fi
-        if [[ "${answer##*$'\n'}" == 000 ]]; then
+        for path in /api/v1/me /api/v1/portal/me; do
+            # Whether the certificate is trusted is another question: see say_finished.
+            answer="$(ask_console "$address" "$path" --insecure 2> /dev/null)" || true
+            status="${answer##*$'\n'}"
+            if [[ "$status" == 401 && "$answer" == *'"code":"unauthenticated"'* ]]; then
+                CONSOLE_ADDRESS="$address"
+                return 0
+            fi
+            [[ "$status" == 401 || "$status" == 403 ]] || break
+        done
+        if [[ "$status" == 000 ]]; then
             VERIFY_PROBLEM="There was no answer from https://$ADMIN_HOST on $address."
-        else
-            VERIFY_PROBLEM="https://$ADMIN_HOST on $address answered with the status $(plain "${answer##*$'\n'}"), and not as EmailSquire does."
+            continue
         fi
+        VERIFY_PROBLEM="https://$ADMIN_HOST on $address answered with the status $(plain "$status"), and not as EmailSquire does."
+        if [[ "$status" == 401 || "$status" == 403 ]]; then closed="$status" closed_address="$address"; fi
     done
-    return 1
+    if [[ -z "$closed" ]]; then return 1; fi
+    if ! has_access_rules; then
+        VERIFY_PROBLEM+=" If Apache has a rule somewhere else that keeps $closed_address out, the console may be all right: let that address in, at least to /api/v1/portal/me, so that setup can see the console."
+        return 1
+    fi
+    if ! as_user www-data test -r "$CURRENT_LINK/public/index.php" -a -w /run/php/emailsquire/fpm.sock; then
+        VERIFY_PROBLEM+=" Apache's user www-data cannot read $CURRENT_LINK/public or use PHP-FPM's socket."
+        return 1
+    fi
+    CONSOLE_UNSEEN="$closed" CONSOLE_ADDRESS="$closed_address"
+}
+# The owner's site says who may visit it. Setup's own does not.
+has_access_rules() {
+    site_is_kept || return 1
+    grep -sE '^[[:space:]]*([Rr]equire|[Aa]llow|[Dd]eny)[[:space:]]' "$(console_site)" | grep -qviE 'require[[:space:]]+all[[:space:]]+granted'
 }
 
 apache_is_ready() {
@@ -541,14 +593,19 @@ check_site() {
 }
 
 step_apache() {
-    local content
+    local content site
+    site="$(console_site)"
     ADDRESSES="$(own_addresses)" || ADDRESSES=''
     if [[ -z "$ADDRESSES" ]]; then
         die "This server has no network address of its own besides loopback and link-local ones (ip address shows them), so setup could not check whether visitors reach the console. $(console_state) Run setup again when the network is up."
     fi
     if has_foreign_link; then
-        say "$SITE_LINK is not a link to $SITE_CONF, so it is left as it is."
-        KEPT+=("$SITE_LINK")
+        if [[ -n "$OWNERS_SITE" ]]; then
+            say "The console's site is $(plain "$site"), which is yours, so it is left as it is."
+        else
+            say "$SITE_LINK is not a link to $SITE_CONF, so it is left as it is."
+        fi
+        KEPT+=("$(plain "$site")")
     else
         content="$(site_conf)" || die "$SITE_CONF could not be written."
         replace_live "$SITE_CONF" 0644 root:root apache2 check_site apache_is_ready < <(printf '%s\n' "$content")
@@ -556,7 +613,7 @@ step_apache() {
     # Not always what was just proven: the owner may have changed the file, or PHP-FPM was restarted.
     if ! within 10 console_answers; then
         die "Apache does not serve the console. $VERIFY_PROBLEM
-Compare $SITE_LINK with $RELEASE_DIR/deploy/apache/emailsquire.conf.in. If it is right, reload Apache: systemctl reload apache2. $(where_to_look apache2)
+Compare $(plain "$site") with $RELEASE_DIR/deploy/apache/emailsquire.conf.in. If it is right, reload Apache: systemctl reload apache2. $(where_to_look apache2)
 When the cause is fixed, run setup again."
     fi
     serve_new_certificate
@@ -633,16 +690,17 @@ $(where_to_look apache2) The reason is probably at the end of /var/log/apache2/e
 
 # The same for a site that setup does not touch: it only says what it sees.
 compare_owners_certificate() {
-    local file files=()
+    local file site files=()
+    site="$(console_site)"
     while IFS= read -r file; do
         valid_file "$file" > /dev/null || continue
         if serves_certificate "$file"; then return 0; fi
         files+=("$file")
-    done < <(sed -nE 's/^[[:space:]]*SSLCertificateFile[[:space:]]+"?([^"]*[^"[:space:]])"?[[:space:]]*$/\1/Ip' "$SITE_LINK" | sort -u)
+    done < <(sed -nE 's/^[[:space:]]*SSLCertificateFile[[:space:]]+"?([^"]*[^"[:space:]])"?[[:space:]]*$/\1/Ip' "$site" | sort -u)
     if ((${#files[@]} > 0)); then
-        TODO+=("Apache serves the console with another certificate than $(joined "${files[@]}"), which your $SITE_LINK names. Setup does not reload Apache for a site that is yours. If the one in the file is right, do it yourself: systemctl reload apache2")
+        TODO+=("Apache serves the console with another certificate than $(joined "${files[@]}"), which your $(plain "$site") names. Setup does not reload Apache for a site that is yours. If the one in the file is right, do it yourself: systemctl reload apache2")
     else
-        TODO+=("Setup could not see which certificate your $SITE_LINK names, so it did not check whether Apache serves the newest one. After a renewal Apache has to be reloaded: systemctl reload apache2")
+        TODO+=("Setup could not see which certificate your $(plain "$site") names, so it did not check whether Apache serves the newest one. After a renewal Apache has to be reloaded: systemctl reload apache2")
     fi
 }
 
@@ -677,7 +735,7 @@ step_first_admin() {
     out="$(artisan_app emailsquire:create-admin "$ADMIN_EMAIL" 2>&1)" || code=$?
     if ((code != 0)); then
         printf '%s\n' "$out" | to_terminal || true
-        die "The first administrator $ADMIN_EMAIL could not be created. The reason is on the terminal. The console itself is installed and answers at https://$ADMIN_HOST.
+        die "The first administrator $ADMIN_EMAIL could not be created. The reason is on the terminal. The console itself is installed: https://$ADMIN_HOST
 When the cause is fixed, run setup again, or run: $command $ADMIN_EMAIL"
     fi
     say '' "The first administrator is $ADMIN_EMAIL. The secret link to set the password is shown only on the terminal."
@@ -687,7 +745,7 @@ When the cause is fixed, run setup again, or run: $command $ADMIN_EMAIL"
 
 say_finished() {
     local text code=0
-    if [[ -n "$CONSOLE_ADDRESS" ]]; then ask_console "$CONSOLE_ADDRESS" > /dev/null 2>&1 || code=$?; fi
+    if [[ -n "$CONSOLE_ADDRESS" ]]; then ask_console "$CONSOLE_ADDRESS" /api/v1/me > /dev/null 2>&1 || code=$?; fi
     # curl's code for a certificate that it does not trust.
     if ((code == 60)); then
         TODO+=("This server does not trust the certificate of https://$ADMIN_HOST, so browsers may warn of it as well. A self-signed one is always like that.")
@@ -702,7 +760,11 @@ say_finished() {
     fi
     if [[ -n "$WARNINGS" ]]; then TODO+=("doctor warns of this:"$'\n'"$WARNINGS"); fi
 
-    say '' "EmailSquire is installed and answers at https://$ADMIN_HOST"
+    if [[ -z "$CONSOLE_UNSEEN" ]]; then
+        say '' "EmailSquire is installed and answers at https://$ADMIN_HOST"
+    else
+        say '' "EmailSquire is installed, but setup could not see the console. Apache refuses this server's own address at https://$ADMIN_HOST (status $CONSOLE_UNSEEN), and $(plain "$(console_site)") has rules about who may visit it. Open the console from an address that they allow, to see whether it works."
+    fi
     if [[ "$LINK_SHOWN" == yes ]]; then
         say '' 'What to do next:' \
             '  1. Open the link above in a browser and set your password. It works once; a new run of setup shows another one.' \
