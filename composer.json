@@ -8,9 +8,9 @@
     "require": {
         "php": "^8.4",
         "dedoc/scramble": "^0.13",
-        "laravel/fortify": "^1.41",
+        "laravel/fortify": "^1.45",
         "laravel/framework": "^13.17",
-        "laravel/passkeys": "^0.2",
+        "laravel/passkeys": "^0.3",
         "laravel/tinker": "^3.0"
     },
     "require-dev": {
