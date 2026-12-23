@@ -91,6 +91,46 @@ it('the sixth attempt in a minute for one email+ip is 429', function () {
     expect($response->headers->get('Retry-After'))->not->toBeNull();
 });
 
+it('an address spelled another way that finds the same account shares its login bucket', function (string $variant) {
+    consoleAdmin();
+
+    foreach (range(1, 5) as $_) {
+        signIn(password: 'nope nope nope nope')->assertStatus(422);
+    }
+
+    // The collation matches the variant to admin@example.org, so it would sign in: it must be throttled.
+    signIn($variant)->assertStatus(429)->assertJsonPath('code', 'too_many_requests');
+    expect(auth('web')->check())->toBeFalse();
+})->with([
+    'zero-width space' => "admin\u{200B}@example.org",
+    'upper case' => 'ADMIN@example.org',
+]);
+
+it('an address with no account keeps its own bucket per spelling', function () {
+    foreach (range(1, 5) as $_) {
+        signIn('nobody@example.org', 'nope nope nope nope')->assertStatus(422);
+    }
+
+    signIn('nobody@example.org', 'nope nope nope nope')->assertStatus(429);
+    signIn('other@example.org', 'nope nope nope nope')->assertStatus(422);
+});
+
+it('a finished sign-in clears the account bucket whatever spelling counted the attempts', function () {
+    // On a domain this server doesn't host, so no attempt also counts against `mailbox-login`.
+    consoleAdmin(['email' => 'ops@console.test']);
+
+    foreach (range(1, 4) as $_) {
+        signIn('ops@console.test', 'nope nope nope nope')->assertStatus(422);
+    }
+    signIn("ops\u{200B}@console.test")->assertOk();
+    auth('web')->logout();
+
+    foreach (range(1, 5) as $_) {
+        signIn('ops@console.test', 'nope nope nope nope')->assertStatus(422);
+    }
+    signIn('ops@console.test', 'nope nope nope nope')->assertStatus(429);
+});
+
 it('sign-in regenerates the session id', function () {
     consoleAdmin();
     $this->getJson('/api/v1/auth/csrf');
