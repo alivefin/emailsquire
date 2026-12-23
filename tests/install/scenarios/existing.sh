@@ -211,6 +211,8 @@ takes_over() {
     start_asking
     start_watching
     finishes --mail-host=other.example.test
+    # Its timer does this every minute, so sometimes also while setup runs.
+    systemctl start emailsquire-schedule.service
     stop_watching
     stop_asking
 
@@ -453,6 +455,9 @@ nobody_gets_in() {
     says "$DONE"
 }
 
+# FILE without the environment that systemd gives the owner's own emailsquire-schedule.service: the secret belongs in
+# it. A process of setup has no OWNER_TOKEN there, and the arguments of a process are an entry of their own.
+not_the_scheduler() { awk '!(/(^| )INVOCATION_ID=/ && /(^| )OWNER_TOKEN=/)' "$1"; }
 no_secrets() {
     local name secret place
     for place in "$PRINTED" "$LOG_FILE" "$STATE_DIR/processes"; do
@@ -464,7 +469,7 @@ no_secrets() {
             if grep -qaF -e "$secret" -e "$(printf '%s' "$secret" | base64 -w 0)" "$place"; then fail "$name is in $place"; fi
         done
         if grep -qaF -e "$PASSWORD" -e 'pa ss#' "$place"; then fail "DB_PASSWORD is in $place"; fi
-        if grep -qaF "$OWNERS_SECRET" "$place"; then fail "the owner's secret is in $place"; fi
+        if not_the_scheduler "$place" | grep -aF "$OWNERS_SECRET" > /dev/null; then fail "the owner's secret is in $place"; fi
     done
 }
 
