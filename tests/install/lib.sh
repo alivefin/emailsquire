@@ -333,6 +333,7 @@ assert_modphp_works() {
 #  - the rows of the app's tables: sessions, jobs and cache entries come and go
 #  - whether a unit runs that has no [Install] section or that a timer starts: those come and go. That
 #    they exist and how they are enabled is in
+#  - the DKIM helper's lock file: its timer makes it at the first run, a minute after the start
 # Times are left out as well, so a service that was only restarted does not show.
 snapshot() {
     local whole=() single=() path units listed
@@ -345,6 +346,7 @@ snapshot() {
     done
     local skip=(
         '(' -path /etc/hosts -o -path /etc/hostname -o -path /etc/resolv.conf
+        -o -path /var/lib/rspamd/dkim/.emailsquire-dkim.lock
         -o -path '/var/lib/emailsquire/cache/*/*'
         -o -path '/var/lib/emailsquire/storage/logs/*'
         -o -path '/var/lib/emailsquire/storage/framework/cache/*'

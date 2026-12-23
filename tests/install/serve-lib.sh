@@ -102,8 +102,6 @@ service_changes() {
 # changes_nothing COMMAND...: no file, unit or database, and no service was restarted or reloaded.
 changes_nothing() {
     local before state end
-    # The first run of this helper, a minute after the installation, makes its lock file.
-    if [[ ! -e /var/lib/rspamd/dkim/.emailsquire-dkim.lock ]]; then systemctl start emailsquire-dkim.service 2> /dev/null || true; fi
     before="$(snapshot)"
     state="$(running_state)"
     end="$(journal_end)"
