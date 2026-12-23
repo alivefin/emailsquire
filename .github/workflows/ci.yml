@@ -18,7 +18,8 @@ jobs:
           extensions: intl, pdo_mysql
           tools: composer:v2
       - run: composer install --no-interaction --prefer-dist
-      - run: shellcheck scripts/*.sh scripts/setup/*.sh scripts/root-artisan scripts/emailsquire-setup tests/install/*.sh tests/install/scenarios/*.sh tests/install/self-test/*.sh
+      # A fixed version: the one on the runner is older and reports code that newer ones accept.
+      - run: docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:v0.12.0 scripts/*.sh scripts/setup/*.sh scripts/root-artisan scripts/emailsquire-setup tests/install/*.sh tests/install/scenarios/*.sh tests/install/self-test/*.sh
       - run: vendor/bin/pint --test
       - run: vendor/bin/phpstan analyse
       - run: vendor/bin/psalm --taint-analysis --no-cache
