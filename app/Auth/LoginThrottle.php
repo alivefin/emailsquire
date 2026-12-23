@@ -4,6 +4,7 @@ namespace App\Auth;
 
 use App\MailServer\Address\AddressNormalizer;
 use App\MailServer\Address\InvalidAddress;
+use App\Models\User;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Exceptions\ThrottleRequestsException;
 use Illuminate\Http\Request;
@@ -13,7 +14,8 @@ use LogicException;
 
 /**
  * The `login` limiter on POST /auth/login (`throttle:login`, AppServiceProvider): five sign-in attempts
- * a minute per email and IP address, counted for every attempt. A finished console sign-in clears its
+ * a minute per console account (or, for an address with none, per email as typed) and IP address,
+ * counted for every attempt. A finished console sign-in clears its
  * bucket, so an admin who mistyped a few times and then got in is not locked out of the next sign-in.
  *
  * Fortify's LoginRateLimiter::clear() (in its PrepareAuthenticatedSession) can't do that here: it
@@ -41,8 +43,20 @@ final class LoginThrottle
 
     public const PASSKEY_LIMITER = 'passkey-login';
 
-    /** The limiter key for $email (as typed; any non-string counts as '') from $ip. */
+    /**
+     * The `login` key for $email from $ip. An address that finds a console account is keyed by that
+     * account, so every spelling the database matches to it (case, or characters the collation
+     * ignores, like a zero-width space) shares one bucket. Anything else is keyed as typed.
+     */
     public static function key(mixed $email, ?string $ip): string
+    {
+        $user = is_string($email) && $email !== '' ? User::where('email', Str::lower($email))->first(['id']) : null;
+
+        return $user !== null ? 'user:'.$user->id.'|'.$ip : self::typedKey($email, $ip);
+    }
+
+    /** $email as typed (any non-string counts as ''), lowercased and transliterated, with $ip. */
+    private static function typedKey(mixed $email, ?string $ip): string
     {
         return Str::transliterate(Str::lower(is_string($email) ? $email : '').'|'.$ip);
     }
@@ -69,7 +83,7 @@ final class LoginThrottle
             }
         }
 
-        return 'mailbox|'.self::key($email, $ip);
+        return 'mailbox|'.self::typedKey($email, $ip);
     }
 
     /** The per-IP `mailbox-login` key: every address one IP tries shares it. */
