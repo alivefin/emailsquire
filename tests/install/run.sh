@@ -40,6 +40,10 @@ for name in acme-v01.api.letsencrypt.org acme-v02.api.letsencrypt.org acme-stagi
     no_lets_encrypt+=(--add-host "$name:127.0.0.1" --add-host "$name:::1")
 done
 
+# Setup asks one more question if the console's name has no address, and what a name under .test gets depends on the
+# DNS server of the computer that runs the tests. preflight.sh changes this entry to test the other cases.
+console_name=(--add-host admin.example.test:127.0.0.1)
+
 say() { printf '==> %s\n' "$*"; }
 error() { printf 'error: %s\n' "$*" >&2; }
 
@@ -266,7 +270,7 @@ run_scenario() {
     # The files are copied, not mounted, so that editing them does not disturb a run. The names of Let's Encrypt
     # lead nowhere, also after a restart: see the certbot stand-in in lib.sh.
     { docker create --name "$container" --hostname mail.example.test --label "$label=$repo_root" \
-        "${no_lets_encrypt[@]}" --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp "$image" \
+        "${no_lets_encrypt[@]}" "${console_name[@]}" --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp "$image" \
         && docker cp tests/install "$container:$in_container/" \
         && docker cp "$work_dir/release/." "$container:$in_container/release/" \
         && docker cp "$work_dir/$old_tag" "$container:$in_container/" \
