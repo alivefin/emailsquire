@@ -1,6 +1,7 @@
 <?php
 
 use App\Auth\ApiTokens;
+use App\MailServer\Exceptions\ApiTokensDisabled;
 use App\MailServer\Exceptions\Conflict;
 use App\MailServer\Models\Domain;
 use App\Models\ApiToken;
@@ -175,7 +176,8 @@ test('revokeAllFor revokes only the live tokens of that user, one audit row each
     $ben = User::factory()->create(['email' => 'ben@console.test', 'is_server_admin' => true, 'password_set_at' => now()]);
     $live = [atMake($this->admin, ['name' => 'One']), atMake($this->admin, ['name' => 'Two'])];
     $expired = atMake($this->admin, ['name' => 'Old', 'expires_at' => now()->subDay()]);
-    $revoked = atMake($this->admin, ['name' => 'Gone', 'revoked_at' => now()->subDay()]);
+    $revokedAt = now()->subDay()->startOfSecond();
+    $revoked = atMake($this->admin, ['name' => 'Gone', 'revoked_at' => $revokedAt]);
     $other = atMake($ben, ['name' => 'Bens']);
 
     $count = app(ApiTokens::class)->revokeAllFor($this->admin, $reason, $ben);
@@ -184,7 +186,7 @@ test('revokeAllFor revokes only the live tokens of that user, one audit row each
         ->and($live[0]->fresh()->revoked_at)->not->toBeNull()
         ->and($live[1]->fresh()->revoked_at)->not->toBeNull()
         ->and($expired->fresh()->revoked_at)->toBeNull()
-        ->and($revoked->fresh()->revoked_at->isPast())->toBeTrue()
+        ->and($revoked->fresh()->revoked_at->equalTo($revokedAt))->toBeTrue()
         ->and($other->fresh()->revoked_at)->toBeNull();
     $rows = AuditEntry::query()->where('action', 'api_token.revoked')->orderBy('id')->get();
     expect($rows)->toHaveCount(2)
@@ -203,6 +205,48 @@ test('revokeAllFor works inside the caller\'s transaction and answers 0 when the
 
     expect($counts)->toBe([1, 0]);
 });
+
+test('a rollback by the caller undoes the revocations and their audit rows', function () {
+    $token = atMake($this->admin);
+
+    try {
+        DB::transaction(function () {
+            app(ApiTokens::class)->revokeAllFor($this->admin, 'sessions_ended');
+            throw new RuntimeException('rollback');
+        });
+    } catch (RuntimeException) {
+    }
+
+    expect($token->fresh()->revoked_at)->toBeNull()
+        ->and(AuditEntry::query()->where('action', 'api_token.revoked')->count())->toBe(0);
+});
+
+test('the limit message is worded in the request language', function () {
+    foreach (range(1, 10) as $i) {
+        atMake($this->admin);
+    }
+    app()->setLocale('fi');
+
+    try {
+        app(ApiTokens::class)->create($this->admin, 'Yksi liikaa', [], null, 30);
+        $this->fail('Expected a Conflict.');
+    } catch (Conflict $e) {
+        expect($e->getMessage())->toBe('Sinulla on jo 10 API-tunnusta. Poista yksi ensin.');
+    }
+});
+
+test('create refuses a user who may no longer have tokens, by their fresh row, and writes nothing', function (string $case) {
+    $stale = User::query()->findOrFail($this->admin->id);
+    match ($case) {
+        'deactivated' => DB::table('users')->where('id', $stale->id)->update(['status' => 'deactivated']),
+        'demoted' => DB::table('users')->where('id', $stale->id)->update(['is_server_admin' => false]),
+        'off' => config(['emailsquire.api_tokens' => 'off']),
+    };
+
+    expect(fn () => app(ApiTokens::class)->create($stale, 'Late', [], null, 30))->toThrow(ApiTokensDisabled::class)
+        ->and(ApiToken::query()->count())->toBe(0)
+        ->and(AuditEntry::query()->where('action', 'api_token.created')->count())->toBe(0);
+})->with(['deactivated', 'demoted', 'off']);
 
 test('revokeAllFor refuses a reason it does not know', function () {
     app(ApiTokens::class)->revokeAllFor($this->admin, 'because');

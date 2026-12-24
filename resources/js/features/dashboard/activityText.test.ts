@@ -139,7 +139,7 @@ describe('activityText for sharing and users', () => {
         expect(activityText({ ...entry, actor_kind: 'you' })).toBe(expected);
     });
 
-    it('covers all fifteen new actions', () => {
+    it('covers all seventeen new actions', () => {
         expect(new Set(SHARING.map(([, e]) => e.action)).size).toBe(17);
     });
 

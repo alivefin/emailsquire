@@ -122,6 +122,10 @@ return [
         'code_invalid' => 'The code is wrong or has expired.',
         'no_two_factor' => 'Two-factor authentication is not turned on for your account. Use your password.',
     ],
+    'api_tokens' => [
+        'limit' => 'You already have :max API tokens. Revoke one first.',
+        'disabled' => 'API tokens are not available for your account.',
+    ],
     'two_factor' => [
         'code_invalid' => 'The code is wrong or has expired.',
         'recovery_code_invalid' => 'That recovery code is wrong or has already been used.',

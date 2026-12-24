@@ -3,6 +3,7 @@
 namespace App\Auth;
 
 use App\MailServer\AuditLog;
+use App\MailServer\Exceptions\ApiTokensDisabled;
 use App\MailServer\Exceptions\Conflict;
 use App\MailServer\Models\Domain;
 use App\Models\ApiToken;
@@ -26,7 +27,7 @@ class ApiTokens
 
     public const PREFIX = 'esq_';
 
-    /** Why a token ended, as audited: the user revoked it, or something else ended it for them. */
+    /** The reasons revokeAllFor() takes: something other than the user's own revoke() ended their tokens. */
     private const REASONS = ['sessions_ended', 'two_factor_reset'];
 
     public function __construct(private readonly AuditLog $audit) {}
@@ -71,8 +72,12 @@ class ApiTokens
 
         $token = DB::transaction(function () use ($user, $name, $abilities, $domains, $days, $plain): ApiToken {
             $owner = User::query()->whereKey($user->getKey())->lockForUpdate()->firstOrFail();
+            // The fresh row decides: a deactivation or demotion that committed while we waited for the lock.
+            if (! $this->allowedFor($owner)) {
+                throw new ApiTokensDisabled;
+            }
             if (ApiToken::query()->where('user_id', $owner->id)->whereNull('revoked_at')->where('expires_at', '>', now())->count() >= self::LIMIT) {
-                throw new Conflict('token_limit', 'You already have '.self::LIMIT.' API tokens. Revoke one first.');
+                throw new Conflict('token_limit', __('emailsquire.api_tokens.limit', ['max' => self::LIMIT]));
             }
 
             $token = new ApiToken;
@@ -125,7 +130,10 @@ class ApiTokens
             }
             $this->end($locked, 'user', null);
         });
-        $token->refresh();
+        // The row may be gone (a deleted user); the closure tolerates that, so does this.
+        if (ApiToken::query()->whereKey($token->getKey())->exists()) {
+            $token->refresh();
+        }
     }
 
     /**

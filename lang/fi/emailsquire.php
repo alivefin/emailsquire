@@ -122,6 +122,10 @@ return [
         'code_invalid' => 'Koodi on väärä tai vanhentunut.',
         'no_two_factor' => 'Kaksivaiheinen tunnistautuminen ei ole käytössä tililläsi. Käytä salasanaa.',
     ],
+    'api_tokens' => [
+        'limit' => 'Sinulla on jo :max API-tunnusta. Poista yksi ensin.',
+        'disabled' => 'API-tunnukset eivät ole käytössä tililläsi.',
+    ],
     'two_factor' => [
         'code_invalid' => 'Koodi on väärä tai vanhentunut.',
         'recovery_code_invalid' => 'Varakoodi on väärä tai jo käytetty.',
