@@ -3,7 +3,7 @@
     "info": {
         "title": "EmailSquire API for tokens",
         "version": "0.1.0",
-        "description": "The part of the EmailSquire API that an API token reaches, for scripts and AI agents. Errors are RFC 9457 `application/problem+json`: read `code`, which is stable, not the wording.\n\nSend the token in the `X-EmailSquire-Token` header of every request. Nothing else is read: no cookie or `Authorization` header, and nothing else has to be sent with a write. Start with `GET /self`: it needs no ability and tells what the token may do (its abilities and domains) and when it expires.\n\nWhat a request may do is the overlap of three things: the token's abilities (`read` always, and any of `mailboxes`, `forwarding`, `forwarding:sensitive`, `domains` and `blocked` chosen when the token was made), its domains, and the user's current role. Every operation below names its ability. A domain, mailbox or address outside the token's domains or the user's role answers 404, as one that does not exist does.\n\nSome things no token can do: deleting a domain or a mailbox, resetting a mailbox's password, DKIM keys, access and users, and the catch-all (`/forwarding/@`). A mailbox made with a token cannot be signed in to (`password_set: false`) until its password is reset in the console. If a task needs one of these, tell the user instead of looking for another way.\n\nLimits: 120 requests a minute per token, of which 30 may be writes. Over them is 429 `too_many_requests` with a `Retry-After` header (seconds). Domain names in the examples are `example.org`."
+        "description": "The part of the EmailSquire API that an API token reaches, for scripts and AI agents. Errors are RFC 9457 `application/problem+json`: read `code`, which is stable, not the wording.\n\nSend the token in the `X-EmailSquire-Token` header of every request. Nothing else is read: no cookie or `Authorization` header, and nothing else has to be sent with a write. Start with `GET /self`: it needs no ability and tells what the token may do (its abilities and domains) and when it expires.\n\nWhat a request may do is the overlap of three things: the token's abilities (`read` always, and any of `mailboxes`, `forwarding`, `forwarding:sensitive`, `domains` and `blocked` chosen when the token was made), its domains, and the user's current role. Every operation below names its ability. A domain, mailbox or address outside the token's domains or the user's role answers 404, as one that does not exist does.\n\nA token limited to some domains is never counted as a server admin's, even when its user is one: it is at most a manager on those domains, sees only their rows in the activity log (without account and server history), gets `server_storage: null` on the dashboard, and cannot hold the abilities `domains` and `blocked`, which need a token for all domains. Adding a domain, changing a domain's limits and blocking addresses also need a user who is a server admin, or they answer 403 `forbidden`; a DNS check needs only a manager.\n\nSome things no token can do: deleting a domain or a mailbox, resetting a mailbox's password, welcome emails, bulk changes of mailboxes, the domains' self-service switches (they can only be read), DKIM keys, access, invitations and users, and the catch-all (`/forwarding/@`). A mailbox made with a token cannot be signed in to (`password_set: false`) until its password is reset in the console. If a task needs one of these, tell the user instead of looking for another way.\n\nLimits: 120 requests a minute per token, of which 30 may be writes. Over them is 429 `too_many_requests` with a `Retry-After` header (seconds). Domain names in the examples are `example.org`."
     },
     "servers": [
         {
@@ -21,6 +21,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps addresses containing this text, or forwarding to an address containing it, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -28,13 +29,20 @@
                     {
                         "name": "type",
                         "in": "query",
+                        "description": "Which addresses: `all` (default), `mailbox`, or `forward` for the forwarding sources that are not mailboxes. Any other value, `forwarding` included, is read as `all`: nothing is refused and nothing is filtered.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "all",
+                                "mailbox",
+                                "forward"
+                            ]
                         }
                     },
                     {
                         "name": "domain",
                         "in": "query",
+                        "description": "Only this domain, by name in any case, ASCII or Unicode. A name that is malformed, unknown or out of reach gives an empty list, not an error.",
                         "schema": {
                             "type": "string"
                         }
@@ -42,6 +50,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -50,6 +59,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -164,7 +174,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -174,7 +184,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -184,6 +194,7 @@
                         }
                     }
                 },
+                "summary": "List mailboxes and forwarding addresses",
                 "description": "Needs the ability `read`, which every token has."
             }
         },
@@ -206,6 +217,7 @@
                     {
                         "name": "local",
                         "in": "query",
+                        "description": "The part of the address before the `@`, such as `sales`. An empty or malformed one answers 200 with `status` `invalid` and a message, not an error.",
                         "schema": {
                             "type": "string"
                         }
@@ -290,7 +302,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -310,7 +322,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -320,14 +332,15 @@
                         }
                     }
                 },
+                "summary": "Check whether an address is free",
                 "description": "Needs the ability `read`, which every token has."
             }
         },
         "/audit-log": {
             "get": {
                 "operationId": "auditLog.index",
-                "description": "Anyone else sees the rows of the domains they have a role on, without account and server\nhistory (`admin.*`, `maildir.*`, `user.*` except `user.invited`). `domain` follows the domain name rules (422 when malformed); one that is unknown or outside the user's domains gives an\nempty page. `actor` is a user id, `mailbox:` plus a mailbox's address, `cli` or `system`. `from` (inclusive) and `to` (exclusive) are ISO 8601\ndate-times with an offset. `before_id` anchors the pages: send the first page's newest id with\nevery later page, so rows written in between don't shift them.\n\nNeeds the ability `read`, which every token has.",
-                "summary": "What happened on the user's domains, newest first (ties broken by id); a server admin sees every row",
+                "description": "What happened on the user's domains, newest first (ties broken by id); a token for all domains of a server admin sees every row, any other token, a limited one always, only the rows of its domains\n\nThose rows are without account and server\nhistory (`admin.*`, `maildir.*`, `api_token.*`, `user.*` except `user.invited`). `domain` follows the domain name rules (422 when malformed); one that is unknown or outside the user's domains gives an\nempty page. `actor` is a user id, `mailbox:` plus a mailbox's address, `cli` or `system`. `from` (inclusive) and `to` (exclusive) are ISO 8601\ndate-times with an offset. `before_id` anchors the pages: send the first page's newest id with\nevery later page, so rows written in between don't shift them.\n\nNeeds the ability `read`, which every token has.",
+                "summary": "List the activity log",
                 "tags": [
                     "AuditLog"
                 ],
@@ -358,6 +371,7 @@
                     {
                         "name": "action_group",
                         "in": "query",
+                        "description": "Only rows of this group of actions. Any other value is a 422.",
                         "schema": {
                             "type": [
                                 "string",
@@ -415,6 +429,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -423,6 +438,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it. `per_page` does the same and wins when both are sent.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -494,7 +510,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -514,7 +530,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -536,6 +552,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps blocked addresses containing this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -543,6 +560,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -551,6 +569,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -614,7 +633,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -624,7 +643,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -634,6 +653,7 @@
                         }
                     }
                 },
+                "summary": "List blocked addresses",
                 "description": "Needs the ability `read`, which every token has."
             },
             "post": {
@@ -673,7 +693,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `blocked` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `blocked` (`ability` names it); the user has to make a token that has it; `forbidden`: the user is not a server admin (a token limited to some domains is never a server admin's); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -703,7 +723,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -713,6 +733,7 @@
                         }
                     }
                 },
+                "summary": "Block an address",
                 "description": "Needs the ability `blocked`.",
                 "parameters": []
             }
@@ -749,7 +770,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `blocked` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `blocked` (`ability` names it); the user has to make a token that has it; `forbidden`: the user is not a server admin (a token limited to some domains is never a server admin's); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -769,7 +790,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -779,14 +800,15 @@
                         }
                     }
                 },
+                "summary": "Unblock an address",
                 "description": "Needs the ability `blocked`."
             }
         },
         "/dashboard": {
             "get": {
                 "operationId": "dashboard",
-                "description": "`server_storage` is for server admins only (null for anyone else). Recent activity follows the\nactivity log's rule (GET /audit-log): anyone but a server admin sees only their domains' rows,\nwithout account and server history.\n\nNeeds the ability `read`, which every token has.",
-                "summary": "Figures for the domains the user has a role on",
+                "description": "Figures for the domains the user has a role on\n\n`server_storage` is the server's disk, for a token for all domains of a server admin only; any other token, a limited one always, gets null. Recent activity follows the\nactivity log's rule (GET /audit-log): any token but a server admin's for all domains sees only the rows of its domains,\nwithout account and server history.\n\nNeeds the ability `read`, which every token has.",
+                "summary": "Counts, nearly full mailboxes and recent activity",
                 "tags": [
                     "Dashboard"
                 ],
@@ -955,7 +977,7 @@
                                                             "object",
                                                             "null"
                                                         ],
-                                                        "additionalProperties": []
+                                                        "additionalProperties": {}
                                                     }
                                                 },
                                                 "required": [
@@ -1027,7 +1049,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1037,7 +1059,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1060,6 +1082,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps domains whose name contains this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -1067,6 +1090,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -1075,6 +1099,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -1138,7 +1163,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1148,7 +1173,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1158,6 +1183,7 @@
                         }
                     }
                 },
+                "summary": "List domains",
                 "description": "Needs the ability `read`, which every token has."
             },
             "post": {
@@ -1197,7 +1223,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `domains` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `domains` (`ability` names it); the user has to make a token that has it; `forbidden`: the user is not a server admin (a token limited to some domains is never a server admin's); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1227,7 +1253,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1237,6 +1263,7 @@
                         }
                     }
                 },
+                "summary": "Add a domain",
                 "description": "Needs the ability `domains`.",
                 "parameters": []
             }
@@ -1366,7 +1393,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1386,7 +1413,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1396,14 +1423,15 @@
                         }
                     }
                 },
+                "summary": "List the DKIM keys of a domain",
                 "description": "Needs the ability `read`, which every token has."
             }
         },
         "/domains/{domain}/dns": {
             "get": {
                 "operationId": "domainDns.show",
-                "description": "Each check: `status` (`ok`, `warn`, `fail`, or `info` for MTA-STS and autoconfig), `found` (the\nrecords seen), `expected` (the value looked for, where there is one), `hint_key` (what to tell\nthe user) and, when something should be published, `publish`: the record's\n`name`, `type`, `value` (the text to copy) and `zone` (a zone-file line, long TXT split into\n255-byte strings). `dkim` also lists the pending and active keys in `selectors`, each\nwith whether DNS shows its record and `p_sha256`, the SHA-256 of the key (`p=`) it was checked\nagainst.\n\nNeeds the ability `read`, which every token has.",
-                "summary": "The latest stored check. A domain never checked gets one queued on this first read and answers\n`result: null` with `checking: true` until it has run; `checking` is also true while a recheck\nwaits in the queue",
+                "description": "The latest stored check. A domain never checked gets one queued on this first read and answers\n`result: null` with `checking: true` until it has run; `checking` is also true while a recheck\nwaits in the queue\n\nEach check: `status` (`ok`, `warn`, `fail`, or `info` for MTA-STS and autoconfig), `found` (the\nrecords seen), `expected` (the value looked for, where there is one), `hint_key` (what to tell\nthe user) and, when something should be published, `publish`: the record's\n`name`, `type`, `value` (the text to copy) and `zone` (a zone-file line, long TXT split into\n255-byte strings). `dkim` also lists the pending and active keys in `selectors`, each\nwith whether DNS shows its record and `p_sha256`, the SHA-256 of the key (`p=`) it was checked\nagainst.\n\nNeeds the ability `read`, which every token has.",
+                "summary": "Read the latest DNS check of a domain",
                 "tags": [
                     "DomainDns"
                 ],
@@ -1575,7 +1603,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1595,7 +1623,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1610,7 +1638,7 @@
         "/domains/{domain}/dns/recheck": {
             "post": {
                 "operationId": "domainDns.recheck",
-                "summary": "Queues a new check now. One a minute per domain, whoever asks (429 `too_many_requests` with\n`Retry-After`); a request refused by authorization costs nothing. Audited as `domain.dns_checked`.\nAnswers 202 with the same body as reading, which still holds the previous result while the\ncheck waits in the queue",
+                "summary": "Ask for a new DNS check of a domain",
                 "tags": [
                     "DomainDns"
                 ],
@@ -1782,7 +1810,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `domains` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `domains` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role on the domain is viewer, and only admins and managers write; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1802,7 +1830,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address; or a DNS check asked for less than a minute after the last one on the domain, whoever asked",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted); or a DNS check asked for less than a minute after the last one on the domain, whoever asked",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1812,7 +1840,7 @@
                         }
                     }
                 },
-                "description": "Needs the ability `domains`."
+                "description": "Queues a new check now. One a minute per domain, whoever asks (429 `too_many_requests` with\n`Retry-After`); a request refused by authorization costs nothing. Audited as `domain.dns_checked`.\nAnswers 202 with the same body as reading, which still holds the previous result while the\ncheck waits in the queue\n\nNeeds the ability `domains`."
             }
         },
         "/domains/names": {
@@ -1879,7 +1907,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1889,7 +1917,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1899,6 +1927,7 @@
                         }
                     }
                 },
+                "summary": "List the names of the domains the token reaches",
                 "description": "Needs the ability `read`, which every token has.",
                 "parameters": []
             }
@@ -1958,7 +1987,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1978,7 +2007,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -1988,6 +2017,7 @@
                         }
                     }
                 },
+                "summary": "Read the self-service switches of a domain",
                 "description": "Needs the ability `read`, which every token has."
             }
         },
@@ -2064,7 +2094,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2084,7 +2114,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2094,11 +2124,12 @@
                         }
                     }
                 },
+                "summary": "Read the limits of a domain",
                 "description": "Needs the ability `read`, which every token has."
             },
             "patch": {
                 "operationId": "domainSettings.update",
-                "summary": "Sets the limits sent; a field left out keeps its value. A limit below current use is accepted:\nexisting mailboxes stay, new ones (or bigger quotas) are refused with `domain_limit`",
+                "summary": "Change the limits of a domain",
                 "tags": [
                     "DomainSettings"
                 ],
@@ -2178,7 +2209,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `domains` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `domains` (`ability` names it); the user has to make a token that has it; `forbidden`: the user is not a server admin (a token limited to some domains is never a server admin's); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2208,7 +2239,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2218,7 +2249,7 @@
                         }
                     }
                 },
-                "description": "Needs the ability `domains`."
+                "description": "Sets the limits sent; a field left out keeps its value. A limit below current use is accepted:\nexisting mailboxes stay, new ones (or bigger quotas) are refused with `domain_limit`\n\nNeeds the ability `domains`."
             }
         },
         "/domains/{domain}/forwarding": {
@@ -2240,6 +2271,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps sources whose address, or any of whose targets, contains this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -2247,13 +2279,20 @@
                     {
                         "name": "kind",
                         "in": "query",
+                        "description": "Which sources: `all` (default), `local` (some target is a mailbox on this server) or `external` (some target is off this server, or out of reach). Any other value is read as `all`.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "all",
+                                "local",
+                                "external"
+                            ]
                         }
                     },
                     {
                         "name": "target",
                         "in": "query",
+                        "description": "Only sources that forward to this address (a mailbox's own keep-copy row does not count). An empty or malformed address is ignored: no filter, no error.",
                         "schema": {
                             "type": "string"
                         }
@@ -2261,6 +2300,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -2269,6 +2309,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -2332,7 +2373,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2352,7 +2393,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2362,13 +2403,14 @@
                         }
                     }
                 },
+                "summary": "List the forwarding of a domain",
                 "description": "Needs the ability `read`, which every token has."
             }
         },
         "/domains/{domain}/forwarding/{local}": {
             "put": {
                 "operationId": "forwarding.update",
-                "summary": "Replaces the forwarding rows of one source. Answers 201 with the same body when the source had none before",
+                "summary": "Set where an address forwards its mail",
                 "tags": [
                     "Forwarding"
                 ],
@@ -2434,7 +2476,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `forwarding` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `forwarding_sensitive`: the token lacks `forwarding:sensitive` and the address is a mailbox, or `targets` adds an address on a domain the token does not reach (a domain of this server out of its reach is refused like an outside one; targets already there may stay); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `forwarding` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role on the domain is viewer, and only admins and managers write; `forwarding_sensitive`: the token lacks `forwarding:sensitive` and the address is a mailbox, or `targets` adds an address on a domain the token does not reach (a domain of this server out of its reach is refused like an outside one; targets already there may stay); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2464,7 +2506,7 @@
                         }
                     },
                     "422": {
-                        "description": "Validation failed (`validation_failed`): `errors` names the fields",
+                        "description": "Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` or `errors.targets.N` for a missing, malformed or own-address target, or one whose mail would loop back, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2474,7 +2516,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2484,7 +2526,7 @@
                         }
                     }
                 },
-                "description": "Without `forwarding:sensitive` a token may only change the forwarding of an address that is not a mailbox, and only add targets on domains it reaches (targets that are already there may stay); anything else is 403 `forwarding_sensitive`. The catch-all (`/forwarding/@`) is not available to tokens.\n\nNeeds the ability `forwarding`."
+                "description": "Replaces the forwarding rows of one source. Answers 201 with the same body when the source had none before\n\nWithout `forwarding:sensitive` a token may only change the forwarding of an address that is not a mailbox, and only add targets on domains it reaches (targets that are already there may stay); anything else is 403 `forwarding_sensitive`. The catch-all (`/forwarding/@`) is not available to tokens. With `forwarding:sensitive`, a mailbox may be forwarded too: send `keep_copy: true` to keep a copy in it, or `redirect_mailbox: true` to confirm that its mail goes only to the targets; neither is 422 `redirect_not_confirmed`.\n\nNeeds the ability `forwarding`."
             },
             "delete": {
                 "operationId": "forwarding.destroy",
@@ -2526,7 +2568,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `forwarding` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `forwarding_sensitive`: the token lacks `forwarding:sensitive` and the address is a mailbox; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `forwarding` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role on the domain is viewer, and only admins and managers write; `forwarding_sensitive`: the token lacks `forwarding:sensitive` and the address is a mailbox; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2556,7 +2598,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2566,7 +2608,8 @@
                         }
                     }
                 },
-                "description": "Without `forwarding:sensitive` a token may only change the forwarding of an address that is not a mailbox, and only add targets on domains it reaches (targets that are already there may stay); anything else is 403 `forwarding_sensitive`. The catch-all (`/forwarding/@`) is not available to tokens.\n\nNeeds the ability `forwarding`."
+                "summary": "Remove the forwarding of an address",
+                "description": "Without `forwarding:sensitive` a token may only change the forwarding of an address that is not a mailbox, and only add targets on domains it reaches (targets that are already there may stay); anything else is 403 `forwarding_sensitive`. The catch-all (`/forwarding/@`) is not available to tokens. With `forwarding:sensitive`, a mailbox may be forwarded too: send `keep_copy: true` to keep a copy in it, or `redirect_mailbox: true` to confirm that its mail goes only to the targets; neither is 422 `redirect_not_confirmed`.\n\nNeeds the ability `forwarding`."
             }
         },
         "/domains/{domain}/mailboxes": {
@@ -2588,6 +2631,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps mailboxes whose address or display name contains this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -2595,20 +2639,33 @@
                     {
                         "name": "status",
                         "in": "query",
+                        "description": "Which mailboxes: `all` (default), `active`, `disabled` (switched off with disable), or `full` (at 80 % of the quota or more at the last usage reading). Any other value is read as `all`.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "all",
+                                "active",
+                                "disabled",
+                                "full"
+                            ]
                         }
                     },
                     {
                         "name": "sort",
                         "in": "query",
+                        "description": "Order by address: `asc` (default) or `desc`. Any other value is read as `asc`.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "asc",
+                                "desc"
+                            ]
                         }
                     },
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -2617,6 +2674,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -2680,7 +2738,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2700,7 +2758,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2710,10 +2768,12 @@
                         }
                     }
                 },
+                "summary": "List the mailboxes of a domain",
                 "description": "Needs the ability `read`, which every token has."
             },
             "post": {
                 "operationId": "mailbox.store",
+                "summary": "Create a mailbox",
                 "tags": [
                     "Mailbox"
                 ],
@@ -2779,7 +2839,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `mailboxes` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `mailboxes` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role on the domain is viewer, and only admins and managers write; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2809,7 +2869,7 @@
                         }
                     },
                     "422": {
-                        "description": "Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage), or a `password` is sent (`errors.password`: not accepted)",
+                        "description": "Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage), or the address is taken or refused, all on `errors.local`: `blocked` (it is on the blocked list), `exists_mailbox` (a mailbox is there already) or `exists_forwarding` (the address forwards somewhere: remove that first), or a `password` is sent (`errors.password`: not accepted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2819,7 +2879,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2852,9 +2912,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox's local part: `anna` for anna@example.org",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -2880,7 +2940,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2900,7 +2960,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2910,6 +2970,7 @@
                         }
                     }
                 },
+                "summary": "Read a mailbox",
                 "description": "Needs the ability `read`, which every token has."
             },
             "patch": {
@@ -2931,9 +2992,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox's local part: `anna` for anna@example.org",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -2968,7 +3029,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `mailboxes` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `mailboxes` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role on the domain is viewer, and only admins and managers write; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -2998,7 +3059,7 @@
                         }
                     },
                     "422": {
-                        "description": "Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage), or `receiving` / `sendonly` is asked for while the server lacks the optional column (`schema_extension_missing`, `errors.receiving` or `errors.sendonly`; nothing of the request is applied)",
+                        "description": "Validation failed (`validation_failed`), or the new quota would take the domain over its total storage limit (`domain_limit`, with the message in `errors.quota_bytes`), or `receiving` / `sendonly` is asked for while the server lacks the optional column (`schema_extension_missing`, `errors.receiving` or `errors.sendonly`; nothing of the request is applied)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3008,7 +3069,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3018,6 +3079,7 @@
                         }
                     }
                 },
+                "summary": "Change the name, quota or switches of a mailbox",
                 "description": "Needs the ability `mailboxes`."
             }
         },
@@ -3041,9 +3103,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox's local part: `anna` for anna@example.org",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -3062,7 +3124,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `mailboxes` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `mailboxes` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role on the domain is viewer, and only admins and managers write; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3092,7 +3154,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3102,7 +3164,8 @@
                         }
                     }
                 },
-                "description": "Needs the ability `mailboxes`."
+                "summary": "Stop all sign-ins to a mailbox",
+                "description": "Swaps the mailbox's password for one nobody knows, so every sign-in fails (IMAP, SMTP and the rest), and ends the connections it has open. The old password is kept for `enable`. Mail to the address keeps arriving and waits in the mailbox: that is the difference from `receiving: false` in PATCH, which stops the mailbox receiving mail (and needs the server's optional `enabled` column). Disabling a disabled mailbox does nothing. Answers 204.\n\nNeeds the ability `mailboxes`."
             }
         },
         "/domains/{domain}/mailboxes/{mailbox}/enable": {
@@ -3125,9 +3188,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox's local part: `anna` for anna@example.org",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -3146,7 +3209,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `token_ability`: the token lacks the ability `mailboxes` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role does not allow it (checked before the ability, so a domain out of reach is a 404 first); `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `token_ability`: the token lacks the ability `mailboxes` (`ability` names it); the user has to make a token that has it; `forbidden`: the user's role on the domain is viewer, and only admins and managers write; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3176,7 +3239,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3186,7 +3249,8 @@
                         }
                     }
                 },
-                "description": "Needs the ability `mailboxes`."
+                "summary": "Let a disabled mailbox sign in again",
+                "description": "Puts the kept password back, so signing in works again. Enabling a mailbox that is not disabled does nothing. Answers 204.\n\nNeeds the ability `mailboxes`."
             }
         },
         "/domains/{domain}/mailboxes/{mailbox}/usage": {
@@ -3209,9 +3273,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox's local part: `anna` for anna@example.org",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -3256,7 +3320,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3276,7 +3340,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3296,6 +3360,7 @@
                         }
                     }
                 },
+                "summary": "Read the storage a mailbox uses now",
                 "description": "Needs the ability `read`, which every token has."
             }
         },
@@ -3309,6 +3374,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Text to find in domain names and addresses. Under 2 characters answers empty lists. At most 5 domains and 10 addresses come back.",
                         "schema": {
                             "type": "string"
                         }
@@ -3382,7 +3448,7 @@
                         }
                     },
                     "403": {
-                        "description": "Not allowed: `forbidden`: the user's role does not allow it; `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
+                        "description": "Not allowed: `two_factor_required`: the user must first set up two-factor authentication in the console, which the server requires of them",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3392,7 +3458,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3402,13 +3468,14 @@
                         }
                     }
                 },
+                "summary": "Find domains and addresses by text",
                 "description": "Needs the ability `read`, which every token has."
             }
         },
         "/self": {
             "get": {
                 "operationId": "token.self",
-                "summary": "The token's name, abilities, domains (`all`, or the names of those that still exist), expiry and user",
+                "summary": "What this token may do",
                 "tags": [
                     "Self"
                 ],
@@ -3496,7 +3563,7 @@
                         }
                     },
                     "429": {
-                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address",
+                        "description": "Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -3506,7 +3573,7 @@
                         }
                     }
                 },
-                "description": "Needs no ability: any token may ask.",
+                "description": "The token's name, abilities, domains (`all`, or the names of those that still exist), expiry and user\n\nNeeds no ability: any token may ask.",
                 "parameters": []
             }
         }
@@ -3525,7 +3592,7 @@
                     },
                     "actor_kind": {
                         "type": "string",
-                        "description": "Who acted, `you` is the requester,\n`mailbox` a mailbox owner in the portal.",
+                        "description": "Who acted, `you` is the requester,\n`mailbox` a mailbox owner.",
                         "enum": [
                             "you",
                             "user",
@@ -3566,7 +3633,7 @@
                             "object",
                             "null"
                         ],
-                        "additionalProperties": []
+                        "additionalProperties": {}
                     }
                 },
                 "required": [
@@ -3793,7 +3860,7 @@
                             "boolean",
                             "null"
                         ],
-                        "description": "`false` while the mailbox's mail is refused; null when the server lacks the optional `enabled` column (backend plan section 10)"
+                        "description": "`false` while the mailbox's mail is refused; null when the server lacks the optional `enabled` column"
                     },
                     "sendonly": {
                         "type": [
@@ -3851,14 +3918,15 @@
                             }
                         }
                     },
-                    "state": {
+                    "ability": {
                         "type": "string",
-                        "description": "The invitation's state on 410 `invitation_invalid`.",
                         "enum": [
-                            "expired",
-                            "used",
-                            "revoked"
-                        ]
+                            "mailboxes",
+                            "forwarding",
+                            "domains",
+                            "blocked"
+                        ],
+                        "description": "On 403 `token_ability`: the ability the token lacks."
                     }
                 },
                 "required": [
@@ -3873,6 +3941,7 @@
                 "properties": {
                     "targets": {
                         "type": "array",
+                        "description": "The addresses the mail goes to, 1 to 50, replacing the whole list: send the ones that stay too. Repeats count once.",
                         "items": {
                             "type": "string"
                         },
@@ -3880,10 +3949,12 @@
                         "maxItems": 50
                     },
                     "keep_copy": {
-                        "type": "boolean"
+                        "type": "boolean",
+                        "description": "Only for an address that is a mailbox: `true` keeps a copy of each mail in the mailbox as well. Left out, no copy is kept."
                     },
                     "redirect_mailbox": {
-                        "type": "boolean"
+                        "type": "boolean",
+                        "description": "Only for an address that is a mailbox: `true` confirms that its mail goes only to `targets` and none stays in the mailbox. Needed when `keep_copy` is not true, else 422 `redirect_not_confirmed`."
                     }
                 },
                 "required": [
@@ -3956,7 +4027,7 @@
                             "integer",
                             "null"
                         ],
-                        "description": "null is unlimited.",
+                        "description": "How many mailboxes the domain may have, 1 to 100000; `null` is no limit.",
                         "minimum": 1,
                         "maximum": 100000
                     },
@@ -3965,6 +4036,7 @@
                             "integer",
                             "null"
                         ],
+                        "description": "The most storage, in bytes, the domain's mailboxes may be given together, from 1 MiB to 1 PiB; `null` is no limit.",
                         "minimum": 1048576,
                         "maximum": 1125899906842624
                     }

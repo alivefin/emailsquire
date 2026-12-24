@@ -683,6 +683,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps addresses containing this text, or forwarding to an address containing it, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -690,13 +691,20 @@
                     {
                         "name": "type",
                         "in": "query",
+                        "description": "Which addresses: `all` (default), `mailbox`, or `forward` for the forwarding sources that are not mailboxes. Any other value, `forwarding` included, is read as `all`: nothing is refused and nothing is filtered.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "all",
+                                "mailbox",
+                                "forward"
+                            ]
                         }
                     },
                     {
                         "name": "domain",
                         "in": "query",
+                        "description": "Only this domain, by name in any case, ASCII or Unicode. A name that is malformed, unknown or out of reach gives an empty list, not an error.",
                         "schema": {
                             "type": "string"
                         }
@@ -704,6 +712,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -712,6 +721,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -857,6 +867,7 @@
                     {
                         "name": "local",
                         "in": "query",
+                        "description": "The part of the address before the `@`, such as `sales`. An empty or malformed one answers 200 with `status` `invalid` and a message, not an error.",
                         "schema": {
                             "type": "string"
                         }
@@ -1300,7 +1311,7 @@
         "/audit-log": {
             "get": {
                 "operationId": "auditLog.index",
-                "description": "Anyone else sees the rows of the domains they have a role on, without account and server\nhistory (`admin.*`, `maildir.*`, `user.*` except `user.invited`). `domain` follows the console's\ndomain rules (422 when malformed); one that is unknown or outside the user's domains gives an\nempty page. `actor` is a user id, `mailbox:` plus a mailbox's address, `cli` or `system`\n(GET /audit-log/actors lists them). `from` (inclusive) and `to` (exclusive) are ISO 8601\ndate-times with an offset. `before_id` anchors the pages: send the first page's newest id with\nevery later page, so rows written in between don't shift them.",
+                "description": "Anyone else sees the rows of the domains they have a role on, without account and server\nhistory (`admin.*`, `maildir.*`, `api_token.*`, `user.*` except `user.invited`). `domain` follows the console's\ndomain rules (422 when malformed); one that is unknown or outside the user's domains gives an\nempty page. `actor` is a user id, `mailbox:` plus a mailbox's address, `cli` or `system`\n(GET /audit-log/actors lists them). `from` (inclusive) and `to` (exclusive) are ISO 8601\ndate-times with an offset. `before_id` anchors the pages: send the first page's newest id with\nevery later page, so rows written in between don't shift them.",
                 "summary": "What happened on the user's domains, newest first (ties broken by id); a server admin sees every row",
                 "tags": [
                     "AuditLog"
@@ -1332,6 +1343,7 @@
                     {
                         "name": "action_group",
                         "in": "query",
+                        "description": "Only rows of this group of actions. Any other value is a 422.",
                         "schema": {
                             "type": [
                                 "string",
@@ -1389,6 +1401,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -1397,6 +1410,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it. `per_page` does the same and wins when both are sent.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -1810,6 +1824,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps blocked addresses containing this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -1817,6 +1832,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -1825,6 +1841,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -2719,6 +2736,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps domains whose name contains this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -2726,6 +2744,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -2734,6 +2753,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -5486,6 +5506,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps sources whose address, or any of whose targets, contains this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -5493,13 +5514,20 @@
                     {
                         "name": "kind",
                         "in": "query",
+                        "description": "Which sources: `all` (default), `local` (some target is a mailbox on this server) or `external` (some target is off this server, or out of reach). Any other value is read as `all`.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "all",
+                                "local",
+                                "external"
+                            ]
                         }
                     },
                     {
                         "name": "target",
                         "in": "query",
+                        "description": "Only sources that forward to this address (a mailbox's own keep-copy row does not count). An empty or malformed address is ignored: no filter, no error.",
                         "schema": {
                             "type": "string"
                         }
@@ -5507,6 +5535,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -5515,6 +5544,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -5708,7 +5738,7 @@
                         }
                     },
                     "422": {
-                        "description": "Validation failed",
+                        "description": "Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` or `errors.targets.N` for a missing, malformed or own-address target, or one whose mail would loop back, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -6206,6 +6236,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps mailboxes whose address or display name contains this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -6213,20 +6244,33 @@
                     {
                         "name": "status",
                         "in": "query",
+                        "description": "Which mailboxes: `all` (default), `active`, `disabled` (switched off with disable), or `full` (at 80 % of the quota or more at the last usage reading). Any other value is read as `all`.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "all",
+                                "active",
+                                "disabled",
+                                "full"
+                            ]
                         }
                     },
                     {
                         "name": "sort",
                         "in": "query",
+                        "description": "Order by address: `asc` (default) or `desc`. Any other value is read as `asc`.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "asc",
+                                "desc"
+                            ]
                         }
                     },
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -6235,6 +6279,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -6407,7 +6452,7 @@
                         }
                     },
                     "422": {
-                        "description": "Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage)",
+                        "description": "Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage), or the address is taken or refused, all on `errors.local`: `blocked` (it is on the blocked list), `exists_mailbox` (a mailbox is there already) or `exists_forwarding` (the address forwards somewhere: remove that first)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -6439,9 +6484,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6507,9 +6552,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6584,7 +6629,7 @@
                         }
                     },
                     "422": {
-                        "description": "Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage), or `receiving` / `sendonly` is asked for while the server lacks the optional column (`schema_extension_missing`, `errors.receiving` or `errors.sendonly`; nothing of the request is applied)",
+                        "description": "Validation failed (`validation_failed`), or the new quota would take the domain over its total storage limit (`domain_limit`, with the message in `errors.quota_bytes`), or `receiving` / `sendonly` is asked for while the server lacks the optional column (`schema_extension_missing`, `errors.receiving` or `errors.sendonly`; nothing of the request is applied)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -6615,9 +6660,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6823,9 +6868,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6949,9 +6994,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -7032,9 +7077,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -7115,9 +7160,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -7216,9 +7261,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -9121,6 +9166,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Text to find in domain names and addresses. Under 2 characters answers empty lists. At most 5 domains and 10 addresses come back.",
                         "schema": {
                             "type": "string"
                         }
@@ -11560,7 +11606,7 @@
                             "boolean",
                             "null"
                         ],
-                        "description": "`false` while the mailbox's mail is refused; null when the server lacks the optional `enabled` column (backend plan section 10)"
+                        "description": "`false` while the mailbox's mail is refused; null when the server lacks the optional `enabled` column"
                     },
                     "sendonly": {
                         "type": [
@@ -11716,6 +11762,7 @@
                 "properties": {
                     "targets": {
                         "type": "array",
+                        "description": "The addresses the mail goes to, 1 to 50, replacing the whole list: send the ones that stay too. Repeats count once.",
                         "items": {
                             "type": "string"
                         },
@@ -11723,10 +11770,12 @@
                         "maxItems": 50
                     },
                     "keep_copy": {
-                        "type": "boolean"
+                        "type": "boolean",
+                        "description": "Only for an address that is a mailbox: `true` keeps a copy of each mail in the mailbox as well. Left out, no copy is kept."
                     },
                     "redirect_mailbox": {
-                        "type": "boolean"
+                        "type": "boolean",
+                        "description": "Only for an address that is a mailbox: `true` confirms that its mail goes only to `targets` and none stays in the mailbox. Needed when `keep_copy` is not true, else 422 `redirect_not_confirmed`."
                     }
                 },
                 "required": [
@@ -11966,13 +12015,15 @@
                 "type": "object",
                 "properties": {
                     "local": {
-                        "type": "string"
+                        "type": "string",
+                        "description": "The part of the new address before the `@`, such as `anna`; it is saved in lowercase."
                     },
                     "display_name": {
                         "type": [
                             "string",
                             "null"
                         ],
+                        "description": "A name shown for the mailbox, up to 100 characters.",
                         "maxLength": 100
                     },
                     "password": {
@@ -11980,6 +12031,7 @@
                     },
                     "quota_bytes": {
                         "type": "integer",
+                        "description": "The storage limit in bytes, from 1 MiB to 1 TiB.",
                         "minimum": 1048576,
                         "maximum": 1099511627776
                     }
@@ -12110,7 +12162,7 @@
                             "integer",
                             "null"
                         ],
-                        "description": "null is unlimited.",
+                        "description": "How many mailboxes the domain may have, 1 to 100000; `null` is no limit.",
                         "minimum": 1,
                         "maximum": 100000
                     },
@@ -12119,6 +12171,7 @@
                             "integer",
                             "null"
                         ],
+                        "description": "The most storage, in bytes, the domain's mailboxes may be given together, from 1 MiB to 1 PiB; `null` is no limit.",
                         "minimum": 1048576,
                         "maximum": 1125899906842624
                     }

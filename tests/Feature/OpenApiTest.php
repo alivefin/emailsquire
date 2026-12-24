@@ -1,5 +1,6 @@
 <?php
 
+use App\OpenApi\TokenDocument;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Route;
 use Tests\Support\TokenRoutes;
@@ -246,9 +247,14 @@ test('the login body documents the mailbox flag, and its 429 the per-IP mailbox 
         ->and($login['responses']['429']['description'])->toContain('30 a minute per IP address');
 });
 
+function tokenSpecText(): string
+{
+    return (string) file_get_contents(base_path('clients/agent/emailsquire/reference/openapi.json'));
+}
+
 function tokenSpec(): array
 {
-    return json_decode((string) file_get_contents(base_path('clients/agent/emailsquire/reference/openapi.json')), true, 512, JSON_THROW_ON_ERROR);
+    return json_decode(tokenSpecText(), true, 512, JSON_THROW_ON_ERROR);
 }
 
 /** "METHOD /path" of every operation in the token document. */
@@ -264,9 +270,17 @@ function tokenOperations(array $spec): array
     return $operations;
 }
 
+/** Pest's `not->toContain(a, b)` passes when one needle is missing; this checks each. */
+function expectNoneOf(string $haystack, array $needles, string $where = ''): void
+{
+    foreach ($needles as $needle) {
+        expect(str_contains($haystack, $needle))->toBeFalse("$where contains `$needle`");
+    }
+}
+
 test('the token document has exactly the token routes, under the token server', function () {
     $spec = tokenSpec();
-    $expected = array_map(fn (string $key) => preg_replace('/^(\w+) /', '$1 /', $key), array_keys(TokenRoutes::ABILITIES));
+    $expected = array_map(fn (string $key) => str_replace(' ', ' /', $key), array_keys(TokenRoutes::ABILITIES));
     $actual = array_keys(tokenOperations($spec));
     sort($expected);
     sort($actual);
@@ -274,15 +288,33 @@ test('the token document has exactly the token routes, under the token server', 
     expect($actual)->toBe($expected)
         ->and($spec['servers'])->toBe([['url' => '/api/v1/token']])
         ->and($spec['security'])->toBe([['ApiToken' => []]])
-        ->and($spec['components']['securitySchemes'])->toBe(['ApiToken' => ['type' => 'apiKey', 'in' => 'header', 'name' => 'X-EmailSquire-Token', 'description' => $spec['components']['securitySchemes']['ApiToken']['description']]]);
+        ->and($spec['components']['securitySchemes']['ApiToken'])->toMatchArray(['type' => 'apiKey', 'in' => 'header', 'name' => 'X-EmailSquire-Token']);
 });
+
+test('both documents keep their empty objects objects', function (string $text) {
+    // Decoded into objects, so that {} and [] differ.
+    $walk = function (mixed $value, string $key) use (&$walk): void {
+        if (in_array($key, ['additionalProperties', 'properties', 'content', 'schemas', 'securitySchemes', 'paths', 'components', 'responses'], true)) {
+            expect(is_array($value))->toBeFalse("`$key` is a list");
+        }
+        foreach (is_object($value) ? get_object_vars($value) : (is_array($value) ? $value : []) as $name => $item) {
+            $walk($item, (string) $name);
+        }
+    };
+    $walk(json_decode($text, false, 512, JSON_THROW_ON_ERROR), '');
+})->with([
+    'console' => fn () => (string) file_get_contents(base_path('resources/js/api/openapi.json')),
+    'token' => fn () => tokenSpecText(),
+]);
 
 test('the token document has no session answers, and every operation answers a bad token', function () {
     foreach (tokenOperations(tokenSpec()) as $key => $operation) {
         $codes = array_keys($operation['responses']);
-        expect($codes)->not->toContain(419, 423, "$key");
+        foreach ([419, 423] as $code) {
+            expect(in_array($code, $codes, false))->toBeFalse("$key answers $code");
+        }
         expect($operation['responses']['401']['description'])->toContain('token_invalid');
-        expect($operation['responses']['429']['description'])->toContain('too_many_requests', '120', '30');
+        expect($operation['responses']['429']['description'])->toContain('too_many_requests')->toContain('120')->toContain('30')->toContain('with no token at all is not counted');
     }
 });
 
@@ -303,34 +335,38 @@ test('each token operation names the ability its route needs, from the route its
 
     foreach (tokenOperations(tokenSpec()) as $key => $operation) {
         $ability = $abilities[$key] ?? null;
+        $forbidden = $operation['responses']['403']['description'];
         if ($ability === null) {
             expect($key)->toBe('GET /self');
             expect($operation['description'])->toContain('no ability');
-            expect($operation['responses']['403']['description'])->not->toContain('token_ability');
+            expect($forbidden)->not->toContain('token_ability')->not->toContain('`forbidden`');
 
             continue;
         }
         expect($operation['description'])->toContain("`$ability`");
-        // Every token can read, so a read has no ability to lack.
-        $ability === 'read'
-            ? expect($operation['responses']['403']['description'])->not->toContain('token_ability')
-            : expect($operation['responses']['403']['description'])->toContain('token_ability', "`$ability`");
+        // Every token can read, and a read policy only ever answers 404: neither 403 can happen.
+        if ($ability === 'read') {
+            expect($forbidden)->not->toContain('token_ability')->not->toContain('`forbidden`');
+        } else {
+            expect($forbidden)->toContain('token_ability')->toContain("`$ability`")->toContain('`forbidden`');
+        }
     }
 });
 
 test('the token document says what a token cannot do', function () {
     $operations = tokenOperations(tokenSpec());
-    $spec = json_encode(tokenSpec());
     $create = $operations['POST /domains/{domain}/mailboxes'];
+    $schemas = tokenSpec()['components']['schemas'];
 
-    expect(tokenSpec()['components']['schemas']['StoreTokenMailboxRequest']['properties'])->not->toHaveKey('password')
+    expect($schemas['StoreTokenMailboxRequest']['properties'])->not->toHaveKey('password')
         ->and($create['requestBody']['content']['application/json']['schema']['$ref'])->toBe('#/components/schemas/StoreTokenMailboxRequest')
         ->and($create['description'])->toContain('password_set')
         ->and($create['responses']['201']['content']['application/json']['schema']['allOf'][1]['properties']['password_set']['enum'])->toBe([false])
         ->and($operations['PUT /domains/{domain}/forwarding/{local}']['responses']['403']['description'])->toContain('forwarding_sensitive')
         ->and($operations['DELETE /domains/{domain}/forwarding/{local}']['responses']['403']['description'])->toContain('forwarding_sensitive')
-        ->and($operations['PUT /domains/{domain}/forwarding/{local}']['description'])->toContain('catch-all')
-        ->and($spec)->not->toContain('step_up', 'csrf', 'session', 'confirm-password', '\/auth\/', 'actors', 'SPA', 'ApiDocumentTransformer', 'portal', 'passkey');
+        ->and($operations['PUT /domains/{domain}/forwarding/{local}']['description'])->toContain('catch-all');
+
+    expectNoneOf(tokenSpecText(), ['step_up', 'csrf', 'session', 'confirm-password', '\/auth\/', 'actors', 'SPA', 'ApiDocumentTransformer', 'portal', 'passkey', 'backend plan', 'Not signed in'], 'the token document');
 });
 
 test('the token document is self-contained: every reference resolves and every component is used', function () {
@@ -369,6 +405,117 @@ test('the committed token document is current, and --token refuses --module', fu
     $fresh = file_get_contents($tmp);
     unlink($tmp);
 
-    expect($fresh)->toBe(file_get_contents(base_path('clients/agent/emailsquire/reference/openapi.json')))
+    expect($fresh)->toBe(tokenSpecText())
         ->and(Artisan::call('emailsquire:openapi', ['--token' => true, '--module' => 'x', '--output' => '/dev/null']))->not->toBe(0);
+});
+
+test('the mailbox path parameter is the local part, a string, in both documents', function (array $spec, string $prefix) {
+    $found = 0;
+    foreach ($spec['paths'] as $path => $methods) {
+        foreach ($methods as $operation) {
+            foreach ($operation['parameters'] ?? [] as $parameter) {
+                if ($parameter['in'] === 'path' && $parameter['name'] === 'mailbox') {
+                    $found++;
+                    expect($parameter['schema']['type'])->toBe('string')
+                        ->and($parameter['description'])->toContain('local part');
+                }
+            }
+        }
+    }
+    expect($found)->toBeGreaterThanOrEqual(5);
+})->with([
+    'console' => fn () => [openApiSpec(), ''],
+    'token' => fn () => [tokenSpec(), ''],
+]);
+
+test('the 422 answers name the codes the claims and the forwarding can give', function () {
+    foreach ([openApiSpec(), tokenSpec()] as $spec) {
+        $paths = $spec['paths'];
+        $mailbox = $paths['/domains/{domain}/mailboxes']['post']['responses']['422']['description'];
+        $forwarding = $paths['/domains/{domain}/forwarding/{local}']['put']['responses']['422']['description'];
+        foreach (['blocked', 'exists_mailbox', 'exists_forwarding', 'domain_limit'] as $code) {
+            expect($mailbox)->toContain("`$code`");
+        }
+        foreach (['blocked', 'redirect_not_confirmed', 'validation_failed'] as $code) {
+            expect($forwarding)->toContain("`$code`");
+        }
+        $body = $spec['components']['schemas']['PutForwardingRequest']['properties'];
+        expect($body['keep_copy']['description'])->toContain('no copy is kept')
+            ->and($body['redirect_mailbox']['description'])->toContain('redirect_not_confirmed');
+    }
+});
+
+test('every query parameter of the token operations is described, and fixed values are enums', function () {
+    $enums = ['/addresses' => ['type' => ['all', 'mailbox', 'forward']], '/domains/{domain}/forwarding' => ['kind' => ['all', 'local', 'external']], '/domains/{domain}/mailboxes' => ['status' => ['all', 'active', 'disabled', 'full'], 'sort' => ['asc', 'desc']]];
+    $seen = 0;
+    foreach (tokenSpec()['paths'] as $path => $methods) {
+        foreach ($methods as $method => $operation) {
+            foreach ($operation['parameters'] ?? [] as $parameter) {
+                if ($parameter['in'] !== 'query') {
+                    continue;
+                }
+                $seen++;
+                expect(trim($parameter['description'] ?? ''))->not->toBe('', "$method $path `{$parameter['name']}` has no description");
+                $fixed = $enums[$path][$parameter['name']] ?? null;
+                if ($fixed !== null) {
+                    expect($parameter['schema']['enum'])->toBe($fixed);
+                    expect($parameter['description'])->toContain('read as');
+                }
+            }
+        }
+    }
+    expect($seen)->toBe(32);
+});
+
+test('what a limited token cannot be or see is said, not the console admin\'s view', function () {
+    $spec = tokenSpec();
+    $operations = tokenOperations($spec);
+
+    expect($spec['info']['description'])->toContain('limited to some domains is never counted as a server admin')
+        ->toContain('need a token for all domains')
+        ->toContain('self-service switches')->toContain('welcome emails')->toContain('bulk');
+    expect($operations['GET /audit-log']['description'])->toContain('a limited one always')->toContain('`api_token.*`');
+    expect($operations['GET /dashboard']['description'])->toContain('a limited one always');
+    expectNoneOf(json_encode($operations['GET /audit-log']).json_encode($operations['GET /dashboard']), ['server admins only', 'Anyone else sees'], 'the audit log and dashboard');
+});
+
+test('the 403 lists `forbidden` only where a policy can answer it, with its reason', function () {
+    $operations = tokenOperations(tokenSpec());
+    $forbidden = fn (string $key): string => $operations[$key]['responses']['403']['description'];
+
+    expect($forbidden('GET /domains'))->not->toContain('`forbidden`')
+        ->and($forbidden('GET /domains/{domain}/mailboxes'))->not->toContain('`forbidden`')
+        ->and($forbidden('GET /domains/{domain}/forwarding'))->not->toContain('`forbidden`')
+        ->and($forbidden('POST /domains/{domain}/mailboxes'))->toContain('role on the domain is viewer')
+        ->and($forbidden('PUT /domains/{domain}/forwarding/{local}'))->toContain('role on the domain is viewer')
+        ->and($forbidden('POST /domains/{domain}/dns/recheck'))->toContain('role on the domain is viewer')
+        ->and($forbidden('POST /domains'))->toContain('not a server admin')
+        ->and($forbidden('PATCH /domains/{domain}/settings'))->toContain('not a server admin')
+        ->and($forbidden('POST /blocked-addresses'))->toContain('not a server admin')
+        ->and($forbidden('DELETE /blocked-addresses/{address}'))->toContain('not a server admin');
+});
+
+test('the problem schema names the ability and leaves out the invitation state', function () {
+    $problem = tokenSpec()['components']['schemas']['Problem']['properties'];
+
+    expect($problem)->toHaveKey('ability')->not->toHaveKey('state')
+        ->and($problem['ability']['description'])->toContain('token_ability')
+        ->and(openApiSpec()['components']['schemas']['Problem']['properties'])->toHaveKey('state');
+});
+
+test('every token operation has a one-line summary, and disable and enable say what they do', function () {
+    $operations = tokenOperations(tokenSpec());
+    foreach ($operations as $key => $operation) {
+        expect(trim($operation['summary'] ?? ''))->not->toBe('', "$key has no summary");
+        expect($operation['summary'])->not->toContain("\n");
+    }
+    expect($operations['POST /domains/{domain}/mailboxes/{mailbox}/disable']['description'])->toContain('keeps arriving')->toContain('`receiving: false`')
+        ->and($operations['POST /domains/{domain}/mailboxes/{mailbox}/enable']['description'])->toContain('kept password');
+});
+
+test('a replacement that matches nothing, or an operation without a summary, stops the token export', function () {
+    $spec = json_decode((string) json_encode(['info' => [], 'paths' => ['/token/self' => ['get' => ['responses' => ['401' => ['description' => '', 'content' => []]]]]], 'components' => ['schemas' => []]]), true);
+
+    // The tiny spec has none of the console wording the replacements look for.
+    expect(fn () => TokenDocument::from($spec))->toThrow(LogicException::class);
 });

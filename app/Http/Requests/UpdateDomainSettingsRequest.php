@@ -15,8 +15,9 @@ class UpdateDomainSettingsRequest extends FormRequest
     public function rules(): array
     {
         return [
-            // null is unlimited.
+            /** How many mailboxes the domain may have, 1 to 100000; `null` is no limit. */
             'max_mailboxes' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:'.self::MAX_MAILBOXES],
+            /** The most storage, in bytes, the domain's mailboxes may be given together, from 1 MiB to 1 PiB; `null` is no limit. */
             'max_quota_bytes_total' => ['sometimes', 'nullable', 'integer', 'min:'.StoreMailboxRequest::MIN_QUOTA, 'max:'.self::MAX_QUOTA_TOTAL],
         ];
     }

@@ -24,25 +24,72 @@ Send the token in the `X-EmailSquire-Token` header of every request. Nothing els
 
 What a request may do is the overlap of three things: the token's abilities (`read` always, and any of `mailboxes`, `forwarding`, `forwarding:sensitive`, `domains` and `blocked` chosen when the token was made), its domains, and the user's current role. Every operation below names its ability. A domain, mailbox or address outside the token's domains or the user's role answers 404, as one that does not exist does.
 
-Some things no token can do: deleting a domain or a mailbox, resetting a mailbox's password, DKIM keys, access and users, and the catch-all (`/forwarding/@`). A mailbox made with a token cannot be signed in to (`password_set: false`) until its password is reset in the console. If a task needs one of these, tell the user instead of looking for another way.
+A token limited to some domains is never counted as a server admin's, even when its user is one: it is at most a manager on those domains, sees only their rows in the activity log (without account and server history), gets `server_storage: null` on the dashboard, and cannot hold the abilities `domains` and `blocked`, which need a token for all domains. Adding a domain, changing a domain's limits and blocking addresses also need a user who is a server admin, or they answer 403 `forbidden`; a DNS check needs only a manager.
+
+Some things no token can do: deleting a domain or a mailbox, resetting a mailbox's password, welcome emails, bulk changes of mailboxes, the domains' self-service switches (they can only be read), DKIM keys, access, invitations and users, and the catch-all (`/forwarding/@`). A mailbox made with a token cannot be signed in to (`password_set: false`) until its password is reset in the console. If a task needs one of these, tell the user instead of looking for another way.
 
 Limits: 120 requests a minute per token, of which 30 may be writes. Over them is 429 `too_many_requests` with a `Retry-After` header (seconds). Domain names in the examples are `example.org`.
 TXT;
 
-    private const FORWARDING = 'Without `forwarding:sensitive` a token may only change the forwarding of an address that is not a mailbox, and only add targets on domains it reaches (targets that are already there may stay); anything else is 403 `forwarding_sensitive`. The catch-all (`/forwarding/@`) is not available to tokens.';
+    private const FORWARDING = 'Without `forwarding:sensitive` a token may only change the forwarding of an address that is not a mailbox, and only add targets on domains it reaches (targets that are already there may stay); anything else is 403 `forwarding_sensitive`. The catch-all (`/forwarding/@`) is not available to tokens. With `forwarding:sensitive`, a mailbox may be forwarded too: send `keep_copy: true` to keep a copy in it, or `redirect_mailbox: true` to confirm that its mail goes only to the targets; neither is 422 `redirect_not_confirmed`.';
 
-    /** What the controllers' own descriptions say that is true only for the console, replaced in every description at once. */
+    /** One line for every operation, "METHOD /path" => summary. An operation without one stops the export. */
+    private const SUMMARIES = [
+        'GET /self' => 'What this token may do',
+        'GET /dashboard' => 'Counts, nearly full mailboxes and recent activity',
+        'GET /search' => 'Find domains and addresses by text',
+        'GET /addresses' => 'List mailboxes and forwarding addresses',
+        'GET /audit-log' => 'List the activity log',
+        'GET /domains' => 'List domains',
+        'POST /domains' => 'Add a domain',
+        'GET /domains/names' => 'List the names of the domains the token reaches',
+        'GET /domains/{domain}/settings' => 'Read the limits of a domain',
+        'PATCH /domains/{domain}/settings' => 'Change the limits of a domain',
+        'GET /domains/{domain}/dns' => 'Read the latest DNS check of a domain',
+        'POST /domains/{domain}/dns/recheck' => 'Ask for a new DNS check of a domain',
+        'GET /domains/{domain}/dkim' => 'List the DKIM keys of a domain',
+        'GET /domains/{domain}/self-service' => 'Read the self-service switches of a domain',
+        'GET /domains/{domain}/addresses/check' => 'Check whether an address is free',
+        'GET /domains/{domain}/mailboxes' => 'List the mailboxes of a domain',
+        'POST /domains/{domain}/mailboxes' => 'Create a mailbox',
+        'GET /domains/{domain}/mailboxes/{mailbox}' => 'Read a mailbox',
+        'PATCH /domains/{domain}/mailboxes/{mailbox}' => 'Change the name, quota or switches of a mailbox',
+        'GET /domains/{domain}/mailboxes/{mailbox}/usage' => 'Read the storage a mailbox uses now',
+        'POST /domains/{domain}/mailboxes/{mailbox}/disable' => 'Stop all sign-ins to a mailbox',
+        'POST /domains/{domain}/mailboxes/{mailbox}/enable' => 'Let a disabled mailbox sign in again',
+        'GET /domains/{domain}/forwarding' => 'List the forwarding of a domain',
+        'PUT /domains/{domain}/forwarding/{local}' => 'Set where an address forwards its mail',
+        'DELETE /domains/{domain}/forwarding/{local}' => 'Remove the forwarding of an address',
+        'GET /blocked-addresses' => 'List blocked addresses',
+        'POST /blocked-addresses' => 'Block an address',
+        'DELETE /blocked-addresses/{address}' => 'Unblock an address',
+    ];
+
+    /** What an operation does that its controller leaves out. */
+    private const NOTES = [
+        'POST /domains/{domain}/mailboxes/{mailbox}/disable' => 'Swaps the mailbox\'s password for one nobody knows, so every sign-in fails (IMAP, SMTP and the rest), and ends the connections it has open. The old password is kept for `enable`. Mail to the address keeps arriving and waits in the mailbox: that is the difference from `receiving: false` in PATCH, which stops the mailbox receiving mail (and needs the server\'s optional `enabled` column). Disabling a disabled mailbox does nothing. Answers 204.',
+        'POST /domains/{domain}/mailboxes/{mailbox}/enable' => 'Puts the kept password back, so signing in works again. Enabling a mailbox that is not disabled does nothing. Answers 204.',
+    ];
+
+    /** What the controllers' own descriptions say that is true only for the console, replaced in every description at once. Each must match something. */
     private const REPLACEMENTS = [
         ' (GET /audit-log/actors lists them)' => '',
         "\n(GET /audit-log/actors lists them)" => '',
-        "the console's pending and active keys" => 'the pending and active keys',
-        'as a stable value the console words in its own language: ' => '',
         "\n(the 201 entry is added by App\\OpenApi\\ApiDocumentTransformer)" => '',
         ', translated by the SPA' => '',
         "follows the console's\ndomain rules" => 'follows the domain name rules',
-        'The mailbox ID' => 'The mailbox\'s local part: `anna` for anna@example.org',
+        "the console's pending and active keys" => 'the pending and active keys',
+        'as a stable value the console words in its own language: ' => '',
+        '`mailbox` a mailbox owner in the portal.' => '`mailbox` a mailbox owner.',
+        'a server admin sees every row' => 'a token for all domains of a server admin sees every row, any other token, a limited one always, only the rows of its domains',
+        'Anyone else sees the rows of the domains they have a role on, without account and server' => 'Those rows are without account and server',
+        '`server_storage` is for server admins only (null for anyone else).' => '`server_storage` is the server\'s disk, for a token for all domains of a server admin only; any other token, a limited one always, gets null.',
+        "anyone but a server admin sees only their domains' rows,\nwithout account and server history." => "any token but a server admin's for all domains sees only the rows of its domains,\nwithout account and server history.",
         'The domain name' => 'The domain name, such as `example.org`',
     ];
+
+    /** Keys whose empty value is an empty JSON object, which PHP's arrays cannot tell from an empty list. */
+    private const OBJECTS = ['additionalProperties', 'properties', 'content', 'schemas', 'securitySchemes', 'paths', 'components', 'responses'];
 
     /**
      * @param  array<mixed>  $spec  the export of the routes under /api/v1/token
@@ -74,7 +121,7 @@ TXT;
         }
         $spec['paths'] = $paths;
 
-        return self::map(json_decode(self::scrub((string) json_encode($spec)), true, 512, JSON_THROW_ON_ERROR));
+        return self::map(self::objects(json_decode(self::scrub((string) json_encode($spec)), true, 512, JSON_THROW_ON_ERROR)));
     }
 
     /** @return array<string, mixed> $value when it is an array, else none */
@@ -87,6 +134,22 @@ TXT;
     private static function text(mixed $value, string $default = ''): string
     {
         return is_string($value) ? $value : $default;
+    }
+
+    /** Puts back the empty objects that decoding into arrays made lists. */
+    private static function objects(mixed $value, string $key = ''): mixed
+    {
+        if (! is_array($value)) {
+            return $value;
+        }
+        if ($value === [] && in_array($key, self::OBJECTS, true)) {
+            return new \stdClass;
+        }
+        foreach ($value as $name => $item) {
+            $value[$name] = self::objects($item, (string) $name);
+        }
+
+        return $value;
     }
 
     /**
@@ -119,12 +182,17 @@ TXT;
      */
     private static function operation(array $operation, string $path, string $method, ?string $ability): array
     {
+        $key = strtoupper($method).' '.$path;
+        $summary = self::SUMMARIES[$key] ?? throw new \LogicException("The token document has no summary for $key.");
         $needs = match ($ability) {
             null => 'Needs no ability: any token may ask.',
             'read' => 'Needs the ability `read`, which every token has.',
             default => "Needs the ability `$ability`.",
         };
-        $operation['description'] = trim(self::text($operation['description'] ?? null)."\n\n".($ability === 'forwarding' ? self::FORWARDING."\n\n" : '').$needs);
+        // What the controller wrote as its summary or description stays, as description.
+        $written = array_filter([self::text($operation['summary'] ?? null), self::NOTES[$key] ?? null, self::text($operation['description'] ?? null), $ability === 'forwarding' ? self::FORWARDING : null, $needs]);
+        $operation['summary'] = $summary;
+        $operation['description'] = implode("\n\n", $written);
 
         $operation['parameters'] = array_map(fn (mixed $parameter) => self::map($parameter) + (match (true) {
             self::map($parameter)['in'] !== 'path' => [],
@@ -156,7 +224,7 @@ TXT;
 
         $forwarding = $ability === 'forwarding';
         $responses[401]['description'] = 'The token is missing, unknown, expired or revoked, its user is deactivated, or tokens are turned off for the user (`token_invalid`: one answer for all of these, so it tells nothing of which). It goes in the `'.self::HEADER.'` header; a cookie or `Authorization` header is not read.';
-        $responses[403] = ['description' => self::forbidden($ability, $method, $forwarding), 'content' => $problem];
+        $responses[403] = ['description' => self::forbidden($ability, $path, $method, $forwarding), 'content' => $problem];
         $responses[429] = ['description' => self::throttled($path === '/domains/{domain}/dns/recheck'), 'content' => $problem];
         if (isset($responses[404])) {
             $responses[404]['description'] = self::notFound(self::text($responses[404]['description'] ?? null), $forwarding);
@@ -173,8 +241,7 @@ TXT;
                 ['$ref' => '#/components/schemas/MailboxResource'],
                 ['type' => 'object', 'properties' => ['password_set' => ['type' => 'boolean', 'enum' => [false], 'description' => 'Always `false`: nobody can sign in to the mailbox until its password is reset in the console.']], 'required' => ['password_set']],
             ]]]];
-            $operation['description'] = trim("Creates a mailbox that receives mail at once. A token neither sends nor receives a password: sending `password` is a 422, and the answer is the mailbox with `password_set: false`. Nobody can sign in to it until somebody resets its password in the console.\n\n".$needs);
-            unset($operation['summary']);
+            $operation['description'] = "Creates a mailbox that receives mail at once. A token neither sends nor receives a password: sending `password` is a 422, and the answer is the mailbox with `password_set: false`. Nobody can sign in to it until somebody resets its password in the console.\n\n".$needs;
         }
         ksort($responses);
         $operation['responses'] = $responses;
@@ -182,14 +249,20 @@ TXT;
         return $operation;
     }
 
-    private static function forbidden(?string $ability, string $method, bool $forwarding): string
+    private static function forbidden(?string $ability, string $path, string $method, bool $forwarding): string
     {
         $reasons = [];
         if ($ability !== null && $ability !== 'read') {
             $reasons[] = "`token_ability`: the token lacks the ability `$ability` (`ability` names it); the user has to make a token that has it";
         }
-        if ($ability !== null) {
-            $reasons[] = '`forbidden`: the user\'s role does not allow it'.($ability === 'read' ? '' : ' (checked before the ability, so a domain out of reach is a 404 first)');
+        // The policies answer 404 to a domain out of reach and 403 only to a role that may read but not write.
+        $role = match (true) {
+            $ability === 'blocked', $ability === 'domains' && $path !== '/domains/{domain}/dns/recheck' => 'the user is not a server admin (a token limited to some domains is never a server admin\'s)',
+            in_array($ability, ['mailboxes', 'forwarding', 'domains'], true) => 'the user\'s role on the domain is viewer, and only admins and managers write',
+            default => null,
+        };
+        if ($role !== null) {
+            $reasons[] = "`forbidden`: $role";
         }
         if ($forwarding) {
             $reasons[] = '`forwarding_sensitive`: the token lacks `forwarding:sensitive` and '.($method === 'put'
@@ -213,7 +286,7 @@ TXT;
 
     private static function throttled(bool $dnsCheck): string
     {
-        return 'Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or, for a request whose token is missing or wrong, more than 30 such requests a minute from the IP address'
+        return 'Too many requests (`too_many_requests`, with `Retry-After` in seconds): more than 120 requests a minute with this token, or more than 30 writes (any method but GET) a minute; or more than 30 requests a minute from one IP address with a token that is unknown, expired or revoked (a request with no token at all is not counted)'
             .($dnsCheck ? '; or a DNS check asked for less than a minute after the last one on the domain, whoever asked' : '');
     }
 
@@ -232,14 +305,28 @@ TXT;
             $mailbox['description'] = 'A new mailbox. `password` is not accepted (422, `errors.password`): the mailbox gets a random password nobody sees.';
             $schemas['StoreTokenMailboxRequest'] = $mailbox;
         }
+        if (isset($schemas['Problem'])) {
+            // No token route answers 410, and a 403 `token_ability` names the ability.
+            $problem = self::map($schemas['Problem']);
+            $properties = self::map($problem['properties'] ?? null);
+            unset($properties['state']);
+            $properties['ability'] = ['type' => 'string', 'enum' => ['mailboxes', 'forwarding', 'domains', 'blocked'], 'description' => 'On 403 `token_ability`: the ability the token lacks.'];
+            $problem['properties'] = $properties;
+            $schemas['Problem'] = $problem;
+        }
 
         return $schemas;
     }
 
+    /** Applies REPLACEMENTS; one that matches nothing means a description was reworded and console wording may be back. */
     private static function scrub(string $json): string
     {
         foreach (self::REPLACEMENTS as $from => $to) {
-            $json = str_replace(substr((string) json_encode($from), 1, -1), substr((string) json_encode($to), 1, -1), $json);
+            $search = substr((string) json_encode($from), 1, -1);
+            if (! str_contains($json, $search)) {
+                throw new \LogicException('The token document\'s replacement matches nothing: '.$from);
+            }
+            $json = str_replace($search, substr((string) json_encode($to), 1, -1), $json);
         }
 
         return $json;
