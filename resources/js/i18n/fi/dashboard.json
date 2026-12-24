@@ -28,6 +28,7 @@
         "title": "Viimeisimmät tapahtumat",
         "empty": "Ei vielä tapahtumia",
         "openLog": "Avaa tapahtumaloki →",
+        "viaToken": "{{actor}} (tunnuksella {{token}})",
         "actor": {
             "you": "Sinä",
             "cli": "Komentorivi",

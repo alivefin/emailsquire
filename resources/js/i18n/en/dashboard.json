@@ -28,6 +28,7 @@
         "title": "Recent activity",
         "empty": "No activity yet",
         "openLog": "Open activity log →",
+        "viaToken": "{{actor}} (with token {{token}})",
         "actor": {
             "you": "You",
             "cli": "Command line",

@@ -180,6 +180,30 @@ describe('activityText', () => {
     ] as const)('labels the %s actor', (actor_kind, actor_name, expected) => {
         expect(actorLabel({ actor_kind, actor_name })).toBe(expected);
     });
+
+    it.each([
+        ['you', 'Someone', 'You (with token Laptop)'],
+        ['user', 'Bob Other', 'Bob Other (with token Laptop)'],
+        ['deleted_user', 'Deleted user', 'Deleted user (with token Laptop)'],
+    ] as const)('names the token after the %s actor', (actor_kind, actor_name, expected) => {
+        expect(actorLabel({ actor_kind, actor_name, via_token: 'Laptop' })).toBe(expected);
+    });
+
+    it('leaves the label alone when no token made the change', () => {
+        expect(actorLabel({ actor_kind: 'user', actor_name: 'Bob Other', via_token: null })).toBe('Bob Other');
+    });
+
+    it.each([
+        ['cli', 'Command line'],
+        ['system', 'System'],
+        ['mailbox', 'anna@example.org'],
+    ] as const)('names no token after the %s actor, which has none', (actor_kind, actor_name) => {
+        expect(actorLabel({ actor_kind, actor_name, via_token: 'Laptop' })).toBe(actor_name);
+    });
+
+    it('prints a token name that looks like a placeholder as it is', () => {
+        expect(actorLabel({ actor_kind: 'user', actor_name: 'Bob Other', via_token: '{{x}} <b>&' })).toBe('Bob Other (with token {{x}} <b>&)');
+    });
 });
 
 describe('activityText for a module\'s actions', () => {

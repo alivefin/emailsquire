@@ -14,6 +14,8 @@ export interface ActivityEntry {
 export interface ActorEntry {
     actor_kind: ActorKind;
     actor_name: string;
+    /** The name of the API token the change was made with; null or absent for none. */
+    via_token?: string | null;
 }
 
 /** Audit action name -> catalogue key under `dashboard:activityText`. */
@@ -53,9 +55,18 @@ const KEYS: Record<string, string> = {
 
 /**
  * Who acted, in the console's language: a user's name and a mailbox owner's address as they are, the
- * other kinds from the catalogue.
+ * other kinds from the catalogue. A change made with an API token names it after the user ("Anna (with
+ * token Laptop)"); the token's name is free text, so it goes in as a value, never as markup.
  */
 export function actorLabel(e: ActorEntry): string {
+    const actor = actorName(e);
+    // Only a user, "you" and a deleted user can have made a change with a token.
+    const canHaveToken = e.actor_kind === 'you' || e.actor_kind === 'user' || e.actor_kind === 'deleted_user';
+    if (!canHaveToken || e.via_token == null || e.via_token === '') return actor;
+    return i18next.t('activity.viaToken', { ns: 'dashboard', actor, token: e.via_token });
+}
+
+function actorName(e: ActorEntry): string {
     switch (e.actor_kind) {
         case 'user':
         case 'mailbox':
