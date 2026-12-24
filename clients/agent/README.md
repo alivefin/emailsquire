@@ -106,4 +106,4 @@ Some things no token can do, such as deleting a mailbox, setting a password or c
 
 - Revoke the token on My profile. It stops working at once, wherever it is stored. Do this first if you think that somebody else has it.
 - `emailsquire logout` deletes the token from this computer, but the token itself works until you revoke it or it expires.
-- Changing or resetting your password and "Sign out everywhere" revoke all your tokens, as does a change of your role. Create a new one and run `emailsquire login` again.
+- Changing or resetting your password and "Sign out everywhere" revoke all your tokens. So does a two-factor reset, and gaining or losing the server-admin role; a new role on a domain does not. Create a new one and run `emailsquire login` again.
