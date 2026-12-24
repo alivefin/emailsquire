@@ -34,7 +34,7 @@ Facts from the stack that shape the design:
 | Runtime | PHP 8.4 from Debian Trixie, with `php8.4-fpm`, `-cli`, `-mysql`, `-intl` (IDN), `-mbstring`, `-xml` and `-curl` |
 | Framework | Laravel 13 (requires PHP ^8.3, so Trixie's 8.4 fits) |
 | Auth | **Fortify**, headless: console sign-in, TOTP 2FA and recovery codes, password reset, password confirmation (used as step-up). **`laravel/passkeys`** for WebAuthn, already installed through Fortify, behind app routes and an app service. It replaces `laragear/webauthn`, found abandoned on Oct 11, 2026; the first-party package uses `web-auth/webauthn-lib` for verification. A custom guard handles mailbox users (section 5.2). |
-| API | Routes under `/api/v1` in the **`web` middleware group**, so they get session auth and CSRF. It is a same-origin SPA with no third-party clients, so Sanctum's token machinery isn't needed. |
+| API | Routes under `/api/v1` in the **`web` middleware group**, so they get session auth and CSRF. The SPA is same-origin and uses nothing else. Scripts and AI agents use API tokens on routes of their own, `/api/v1/token/*`, outside the `web` group (section 5.4). Sanctum isn't used for them: the parts needed are few (a small guard and two tables), and domain limits, expiry and auditing would be the app's own work anyway. |
 | API contract | OpenAPI 3.1 generated from the code with `dedoc/scramble`. A TypeScript client is generated from that for the frontend. Errors use RFC 9457 `application/problem+json`, rendered by the exception handler. |
 | Validation | Form Requests plus custom rules (`MailAddress`, `MailDomain`, `ForwardingTargets`) built on one `AddressNormalizer` service |
 | DB access | Eloquent for app tables. For the guide's tables: thin Eloquent models plus a repository layer that is the **only** code allowed to write them (section 4.1). |
@@ -162,6 +162,8 @@ It lives in the same MariaDB instance and is created by Laravel migrations. No f
 | `passkeys` | WebAuthn credentials from `laravel/passkeys`, with the app's `disabled_at` for clone handling. Credential ids use a case-sensitive ASCII collation. |
 | `sessions` | Laravel's database session table. "Sign out everywhere" deletes a user's rows. The step-up time is Laravel's own `auth.password_confirmed_at` session key. |
 | `password_reset_tokens` | Laravel's, for forgotten-password links (the `users` broker, 30 minutes) |
+| `api_tokens` | API tokens of console users (section 5.4): name, SHA-256 of the token, last four characters, abilities, whether it reaches all domains, expiry, last use (time and IP, written at most once a minute), revoked at. Deleted with the user. |
+| `api_token_domains` | `(api_token_id, domain_id, domain_name)`, the domains of a token that doesn't reach all. As with grants, a row counts only while the guide's domain still has both that id and that name. A token whose domains are all gone reaches none. |
 | `admin_setup_tokens` | Setup links from `emailsquire:create-admin` (the `admin_setup` broker). Kept apart from reset links: a broker finds a token by email alone, and setup signs in without asking for the password. A user with confirmed TOTP or a usable passkey still has to pass the two-factor challenge after it. |
 | `cache`, `cache_locks`, `jobs`, `failed_jobs` | Laravel's, for rate limiters and the queue |
 | `domain_grants` | `(user_id, domain_id, domain_name, role)` where role is `manager` or `viewer`. Answers the brief's "read-only viewer?" question cheaply. |
@@ -173,7 +175,7 @@ It lives in the same MariaDB instance and is created by Laravel migrations. No f
 | `helper_tasks` | Durable queue for the helpers: type, address, status, attempts, last error, run after |
 | `mailbox_usage`, `server_storage` | Usage snapshots from doveadm and the mail root's disk size, refreshed every 15 min, so lists don't call doveadm per row (phase 1) |
 | `pinned_domains` | `(user_id, domain_id, domain_name, position)`, the sidebar's pinned domains (phase 1) |
-| `audit_log` | Append-only. Time, actor, actor type, IP, action, object type and key, domain, JSON diff. Secrets are always redacted. The app user has `INSERT, SELECT` only on this table, never `UPDATE` or `DELETE`. |
+| `audit_log` | Append-only. Time, actor, actor type, IP, action, object type and key, domain, JSON diff, and for a change made with an API token its id and a copy of its name, which outlives the token. Secrets are always redacted. The app user has `INSERT, SELECT` only on this table, never `UPDATE` or `DELETE`. |
 
 ### 4.3 "Disable mailbox" without touching the server config
 
@@ -188,7 +190,7 @@ If you also need "stop receiving mail", that requires the optional schema extens
 
 ## 5. Authentication
 
-Two guards share one sign-in screen and one endpoint (`POST /auth/login`). The console account is tried first; only when there is none, or its password check fails, is the address tried as a mailbox (section 5.2). An address that is both gets the console with the console password and the portal with the mail password. A session is one or the other, never both: signing in on one guard signs the other out, console routes take `auth:web` only and portal routes `auth:mailbox` only, and each answers 401 to the other kind.
+Two session guards share one sign-in screen and one endpoint (`POST /auth/login`). The console account is tried first; only when there is none, or its password check fails, is the address tried as a mailbox (section 5.2). An address that is both gets the console with the console password and the portal with the mail password. A session is one or the other, never both: signing in on one guard signs the other out, console routes take `auth:web` only and portal routes `auth:mailbox` only, and each answers 401 to the other kind. A third guard, `token`, signs in API tokens for one request and is valid only on `/api/v1/token/*` (section 5.4).
 
 ### 5.1 Console users (`web` guard, Fortify)
 
@@ -205,7 +207,7 @@ Two guards share one sign-in screen and one endpoint (`POST /auth/login`). The c
   - Optional for domain managers, unless config requires it.
 - **Onboarding and recovery:**
   - Invitations (brief 6.4) are 256-bit random tokens, stored hashed, single-use, expiring after 72 h.
-  - Password reset (brief 6.5) uses Fortify's broker with a 30 min expiry. The response is the same whether or not the account exists, and requests are throttled to 5 an hour per email and 20 an hour per IP. The emailed job is encrypted on the queue (`ShouldBeEncrypted`). A reset ends every session of the user and signs nobody in; a password change ends the other sessions. Both send a security notice.
+  - Password reset (brief 6.5) uses Fortify's broker with a 30 min expiry. The response is the same whether or not the account exists, and requests are throttled to 5 an hour per email and 20 an hour per IP. The emailed job is encrypted on the queue (`ShouldBeEncrypted`). A reset ends every session of the user and signs nobody in; a password change ends the other sessions. Both revoke the user's API tokens and send a security notice.
 - **Bootstrap:** `php artisan emailsquire:create-admin you@example.org` prints a one-time setup link. There is no default credential, no seeder that creates users in production, and no setup page exposed to the web.
 
 ### 5.2 Mailbox users (`mailbox` guard, portal, phase 3, as built)
@@ -228,9 +230,20 @@ Two guards share one sign-in screen and one endpoint (`POST /auth/login`). The c
 
 - **Cookie:** `SESSION_COOKIE=__Host-emailsquire`, `SESSION_SECURE_COOKIE=true`, `same_site=strict`, `http_only=true`, no domain, path `/`. Session data stays server-side (`database` driver), so sessions can be revoked ("sign out everywhere" in brief 6.8).
 - **Lifetime:** `SESSION_LIFETIME=30` minutes idle for both guards. A small middleware adds an absolute limit: 12 h for console users, 2 h for the portal. The session ID rotates on sign-in, sign-out and any role change (`session()->regenerate()`).
-- **Step-up re-authentication** with the `step-up` middleware (`RequireStepUp`): `POST /auth/confirm-password` with the password, a confirmed TOTP code or a passkey opens a 300 s window; outside it the route answers 423 `step_up_required`, and the SPA asks in a dialog and retries the request once. Required for: deleting a domain, turning 2FA on or off, viewing or regenerating recovery codes, adding or removing a passkey, and (phase 2c) changing roles or grants and deleting a console user.
+- **Step-up re-authentication** with the `step-up` middleware (`RequireStepUp`): `POST /auth/confirm-password` with the password, a confirmed TOTP code or a passkey opens a 300 s window; outside it the route answers 423 `step_up_required`, and the SPA asks in a dialog and retries the request once. Required for: deleting a domain, turning 2FA on or off, viewing or regenerating recovery codes, adding or removing a passkey, creating an API token, and (phase 2c) changing roles or grants and deleting a console user.
 - **CSRF:** Laravel's `ValidateCsrfToken`, with the SPA sending `X-XSRF-TOKEN` from the `XSRF-TOKEN` cookie. On top of that, `SameSite=Strict` and an `EnsureSameOrigin` middleware that rejects state-changing requests whose `Origin` (or `Sec-Fetch-Site`) is not same-origin.
-- **Rate limits:** `login` (5 a minute per address and IP, counting every attempt; an address that finds a console account counts against that account, so spellings the database collation matches to it, such as an inserted zero-width space, share its bucket; a finished sign-in, with or without the two-factor step, clears it), `two-factor` (5 a minute per pending sign-in and IP), `step-up` (6 requests a minute per user, shared by password/code/passkey confirmation, passkey options and registration, and password changes), `passkey-login` (10 requests a minute per IP, shared by passwordless and two-factor passkey options and assertions), `logout-all` (5 an hour per user), `forgot-password` and `reset-password`, `mailbox-login` (5 a minute per address and IP and 30 per IP, for sign-ins the console account did not take), `mailbox-password` (6 a minute per mailbox), `portal-writes` (30 a minute per mailbox), and `throttle:api` on writes. All use the database cache store. Every failed sign-in is logged as one line in a fixed format, and a fail2ban filter for it ships with the app.
+- **Rate limits:** `login` (5 a minute per address and IP, counting every attempt; an address that finds a console account counts against that account, so spellings the database collation matches to it, such as an inserted zero-width space, share its bucket; a finished sign-in, with or without the two-factor step, clears it), `two-factor` (5 a minute per pending sign-in and IP), `step-up` (6 requests a minute per user, shared by password/code/passkey confirmation, passkey options and registration, and password changes), `passkey-login` (10 requests a minute per IP, shared by passwordless and two-factor passkey options and assertions), `logout-all` (5 an hour per user), `forgot-password` and `reset-password`, `mailbox-login` (5 a minute per address and IP and 30 per IP, for sign-ins the console account did not take), `mailbox-password` (6 a minute per mailbox), `portal-writes` (30 a minute per mailbox), `api-token` (section 5.4), and `throttle:api` on writes. All use the database cache store. Every failed sign-in is logged as one line in a fixed format, and a fail2ban filter for it ships with the app.
+
+### 5.4 API tokens (`token` guard, as built)
+
+- **What it is:** a console user's limited credential for scripts and AI agents: `esq_` and 32 random bytes in base64url. Only its SHA-256 is stored, and the token is shown once. `App\Auth\ApiTokens` is the only code that creates, finds and revokes tokens.
+- **How it is sent:** in the `X-EmailSquire-Token` header. Apache doesn't pass `Authorization` to PHP-FPM unless the vhost says `CGIPassAuth On`, and a header of our own needs no change on installed servers. `ApiTokenGuard` reads nothing else: a session cookie sent along is ignored, and console and portal routes don't take a token.
+- **Who may have one:** `emailsquire.api_tokens` (`EMAILSQUIRE_API_TOKENS`): `admins` (default), `everyone` or `off`. Any other value means `off`, so a typo never opens it. It is checked on every request, so it is also the switch that stops every token at once. It revokes nothing: unexpired tokens work again if the setting comes back.
+- **Limits of a token:** 30, 90 (default) or 365 days, and at most 10 live tokens per user (409 `token_limit`). Name, abilities, domains and expiry can't be edited: a new token replaces an old one. Creating one needs step-up and sends a security notice; revoking needs neither.
+- **Abilities:** `read` (always), `mailboxes`, `forwarding`, `forwarding:sensitive` (needs `forwarding`), `domains` and `blocked` (both only for a token that reaches all domains). `forwarding:sensitive` is separate because forwarding is how mail would leak: one changed row sends somebody's mail elsewhere.
+- **What ends a token:** its expiry, revocation, and the deactivation or deletion of its user, each on the next request. `ApiTokens::revokeAllFor()` revokes all of a user's tokens for good, in the same transaction, wherever the user's other sessions end: password change or reset, setup link, "sign out everywhere", deactivation and a change of the server-admin role (also by an invitation or `emailsquire:create-admin`). A two-factor reset does so too. An email change ends no sessions and revokes no tokens.
+- **Two-factor:** `RequireTwoFactor` runs on the token routes as well, so a server admin without a second factor can't use a token.
+- **Rate limits:** 120 requests a minute per token, of which 30 may be writes. Failed tokens are counted per IP: after 30 in a minute the next ones answer 429, but a valid token is never held up by that. They write no fail2ban line: a 256-bit token can't be guessed, while a script retrying an expired one would get its owner's IP banned from the mail server.
 
 ## 6. Authorization
 
@@ -242,6 +255,7 @@ Laravel Policies (`DomainPolicy`, `MailboxPolicy`, `ForwardingPolicy`, `BlockedA
   - Every list query takes a `DomainScope` (`DomainAccess::scope($user)`: every domain for a server admin, the granted ones otherwise) as its first parameter: domains, names, addresses, search, the dashboard, blocked addresses, pinned domains.
   - The dashboard's recent activity matches audit rows by domain name (the audit keeps the name, not an id). A domain deleted and created again under the same name therefore shows the old one's history to whoever has the new one. That is intended for now.
   - Route model binding for nested routes uses `->scopeBindings()`, so `/domains/a.org/mailboxes/x` can never resolve a mailbox from `b.org`.
+- **API tokens:** what a token may do is the overlap of its abilities, its domains and its user's current role. Domain limits are enforced in `DomainAccess`, so policies, lists, search, the dashboard and the audit log all follow. For a token limited to some domains, `scope()` is the user's scope cut to them, `role()` is none outside them and `manager` where a server admin would be `admin`, and `isServerAdmin()` is false. Such a token can't add domains, change domain limits or manage blocked addresses. The ability check (`token-can:<ability>`, 403 `token_ability`) runs after the `can:` policy, so a domain out of reach stays a 404.
 - **Readable URLs:** routes bind by natural key (`/api/v1/domains/{domain:name}/mailboxes/{mailbox:local}`), which the brief wants for bookmarkable pages.
 - **404 versus 403:** out of scope is `404`, through `Response::denyAsNotFound()` in policies, so nobody can probe what exists: a domain without a role on it (and everything under it), a grant or invitation id of another domain, and every Users route for anyone but a server admin. It comes from the `can:` middleware, before step-up, so it is never a `423`. In scope but not allowed by the role is `403`: a viewer writing, a manager creating or deleting a domain or changing its limits, a manager sharing while `managers_can_share` is off.
 - **Deactivated users** can't sign in (the wrong-password answer), keep their grants with no role, and a session they still hold answers `401` on its next request (`EnsureActiveUser`).
@@ -271,6 +285,7 @@ Address rules, enforced in one `AddressClaims::check($principal, $source)` servi
    - a manager or admin of that domain, with an explicit `redirect_mailbox=true` flag in the request, so the UI must confirm it.
 4. If the source already has aliases owned by someone else, a mailbox user is refused. A source "belongs" to a mailbox user only if all its destinations are that user.
 5. Catch-all sources (`@domain`) are admin or manager only. They need the guide's `email2email` map so that existing mailboxes still receive their mail; `doctor` checks for it before the feature can be enabled. A catch-all target whose mail would come back into the catch-all (an address of the domain that is neither a mailbox nor forwarding, or a loop) is refused with 422 on `targets.N`. Console forwarding of a named source is walked the same way (`AliasExpansion::forwardingProblems()`): a target whose mail goes round a loop is refused (`forwarding.target_loops`), and while the domain has a catch-all so is a target on the domain that is neither a mailbox nor forwarding, a typo the catch-all would swallow (`forwarding.target_unknown`). Postfix marks an address "been here" when it expands to itself, so a loop through an address that keeps a copy delivers and is allowed. A walk that would look at more than 1000 addresses (Postfix's `virtual_alias_expansion_limit`) is refused too (`forwarding.target_too_large`).
+6. An API token without `forwarding:sensitive` may not change the forwarding of an existing mailbox, or add a target on a domain it doesn't reach: 403 `forwarding_sensitive`. Targets that were already there may stay. A domain of this server that is out of the token's reach gets the same answer as an outside one, so a token can't find out which other domains exist. `AliasRepository::replace()` checks this under its locks, before the walk of rule 5; `remove()` checks the source with a plain read, which takes no mailbox lock after the alias locks. A loop or too-large answer can still show that an existing chain through a hidden domain comes back; hiding that would let a real mail loop be saved.
 
 ## 7. API surface (v1)
 
@@ -299,6 +314,9 @@ POST   /me/passkeys/options            creation options (step-up)
 POST   /me/passkeys                    {name, credential} → 201 {passkey, recovery_codes?} (step-up, no-store)
 PATCH  /me/passkeys/{id}                {name} → passkey (no step-up)
 DELETE /me/passkeys/{id}                → 204 (step-up; 409 last_second_factor while required)
+GET    /me/tokens                       the user's live API tokens, never the token itself
+POST   /me/tokens                       {name, abilities, domains: "all" | [names], days: 30|90|365} → 201 {token, api_token}, the token once (step-up, no-store)
+DELETE /me/tokens/{id}                  → 204, revokes it (no step-up)
 
 GET    /dashboard                       counts, near-quota mailboxes, recent activity
 GET    /search?q=                       domains, mailboxes and forwarding across allowed domains
@@ -351,11 +369,26 @@ PUT    /portal/forwarding               {targets, keep_copy} → the saved forwa
 GET    /portal/aliases                  the sources that deliver only to this mailbox
 POST   /portal/aliases {local} → 201    DELETE /portal/aliases/{local} → 204
 
+# API tokens (token guard only: X-EmailSquire-Token, no session, cookie or CSRF)
+GET    /token/self                      the token's name, abilities, domains, expiry and user (needs no ability)
+GET    /token/dashboard | search | addresses | audit-log | domains | domains/names | blocked-addresses                      (read)
+GET    /token/domains/{domain}/settings | dns | dkim | self-service | addresses/check | mailboxes | forwarding              (read)
+GET    /token/domains/{domain}/mailboxes/{local}   GET …/usage                                                              (read)
+POST   /token/domains/{domain}/mailboxes           PATCH …/{local}   POST …/{local}/disable | enable                        (mailboxes)
+PUT    /token/domains/{domain}/forwarding/{local}  DELETE …                                                                 (forwarding)
+POST   /token/domains   PATCH /token/domains/{domain}/settings   POST /token/domains/{domain}/dns/recheck                   (domains)
+POST   /token/blocked-addresses                    DELETE /token/blocked-addresses/{address}                                (blocked)
+
 GET    /up                              Laravel health route, no details
 ```
 
 Notes:
 
+- **API tokens add** the `/me/tokens` and `/token` routes above. The token routes are in `routes/token.php` and reuse the console's controllers, but they are a closed list: a new console route is out of a token's reach until somebody adds it there, and a route with step-up never gets a token twin, because no person is present to confirm. Never with a token: deleting domains or mailboxes, bulk mailbox changes, mailbox passwords, welcome emails, the catch-all, DKIM changes, self-service switches, users, access, invitations, anything under `me` or `auth`, and module routes. Two routes differ from their console twins:
+  - Creating a mailbox refuses `password`, stores the hash of a random one that nobody sees and answers `password_set: false`. A password would end up in an AI agent's context and transcript. The mailbox receives mail at once; a person sets its password in the console.
+  - Forwarding follows section 6's address rule 6, and `/forwarding/@` (or `%40`) is a 404.
+
+  A missing, unknown, expired or revoked token, an inactive user and tokens turned off all answer the same 401 `token_invalid`. `POST /me/tokens` answers 403 `api_tokens_disabled` when the setting doesn't cover the user, and `/me` has `capabilities.api_tokens`, without which the SPA hides the section. `emailsquire:openapi --token` exports these routes to `clients/agent/emailsquire/reference/openapi.json`; the console's document leaves them out.
 - **Passkeys add** the WebAuthn routes above. Only console users can use them. Fortify's own passkey routes stay off. Options and credential responses use `Cache-Control: no-store`; registration recovery codes stay in component state, outside the SPA caches. A passwordless sign-in regenerates the session, signs the mailbox guard out and clears pending two-factor and step-up state, as the password path does. Add/remove queue security notices; audit actions are `user.passkey_added` (`changes: {name}`), `user.passkey_removed` and `user.passkey_renamed` (`changes: {name: [old, new]}`), in the account group.
 - **Phase 3 adds** the self-service and portal routes above. `POST /auth/login` answers `{kind: 'mailbox'}` for a portal sign-in and adds `kind: 'console'` to the console answer. `POST /auth/logout` signs either kind out. Portal writes need the domain's switch: 403 `self_service_disabled` before the body is read. Problem codes: 422 `address_unavailable` (one answer for every taken, blocked, reserved or shadowed address), `external_forwarding_disabled`, `too_many_targets`, `too_many_aliases`; 503 `password_check_unavailable` when Dovecot's auth socket can't be reached during a password change. Throttles: `mailbox-login`, `mailbox-password`, `portal-writes` (section 5.3).
 - **Phase 2d adds** the audit-log and welcome routes above.
@@ -675,7 +708,7 @@ Decided:
 - **Per-domain limits apply to everyone** (Oct 10, 2026), server admins included: at most `max_mailboxes` mailboxes and `max_quota_bytes_total` of quota. Only a server admin changes them; existing mailboxes stay when a limit is lowered.
 
 - **Welcome email: settings only, never the password** (Oct 10, 2026; phase-2 spec decision 2). It sends the address (which is the username), IMAP and SMTP with their ports and security, and the webmail link to an address the sender types, in the language they pick. The password reaches the user some other way.
-- **Who reads the audit log** (Oct 11, 2026; phase 2d). Server admins read every row. Anyone else reads a row only when its `domain_name` names a domain they have a role on and its action is not admin-only. Admin-only are `admin.*`, `maildir.*` and every `user.*` except `user.invited`, and every action that is not one of the core's (a module's actions, section 8, Modules); the rule is an allowlist of the core's visible actions. A server-admin invitation has no domain, so only admins see it. Rows match domains by name, so a domain created again under an old name shows the old history. One rule (`AuditVisibility`) serves `/audit-log`, `/audit-log/actors` and the dashboard. Nothing deletes audit rows; the app's DB user has only `INSERT, SELECT` on `audit_log`.
+- **Who reads the audit log** (Oct 11, 2026; phase 2d). Server admins read every row. Anyone else reads a row only when its `domain_name` names a domain they have a role on and its action is not admin-only. Admin-only are `admin.*`, `maildir.*`, `api_token.*` and every `user.*` except `user.invited`, and every action that is not one of the core's (a module's actions, section 8, Modules); the rule is an allowlist of the core's visible actions. A server-admin invitation has no domain, so only admins see it. Rows match domains by name, so a domain created again under an old name shows the old history. One rule (`AuditVisibility`) serves `/audit-log`, `/audit-log/actors` and the dashboard. Nothing deletes audit rows; the app's DB user has only `INSERT, SELECT` on `audit_log`. A server admin's API token that is limited to some domains reads as anyone else.
 
 - **Mailbox portal** (Oct 11, 2026; phase 3):
   1. One sign-in screen: the console account is tried first, then the mailbox through Dovecot.
@@ -715,6 +748,17 @@ Decided:
   3. A change to a live service is checked in a copy, proven after the reload and undone without proof.
   4. An upgrade that fails after the migration leaves EmailSquire off instead of running old code on new tables. Mail is not affected.
   5. The way back restores no database but the app schema, and only until the new version has been started.
+
+- **API tokens and an agent skill** (Dec 23, 2026; details in sections 5.4, 6 and 7):
+  1. Token routes are separate from the console's, so the session routes and their CSRF checks are untouched and nothing new is within a token's reach by accident.
+  2. No Sanctum, OAuth or MCP server. Claude Code and Codex can both run a command, so one skill with a small Bash client serves both (`clients/agent/`). An MCP server could later use the same token routes.
+  3. A step-up action never gets a token route, and a token neither sends nor receives a mailbox password.
+  4. The operator decides who may create tokens (`EMAILSQUIRE_API_TOKENS`, `admins` by default) and has one switch that stops them all.
+  5. No token lives forever: 365 days at most.
+  6. A change made with a token is audited as its user's, with the token's name beside it (`via_token`). Everyone who may read the row sees the name.
+  7. New audit actions: `api_token.created`, `api_token.revoked`.
+  8. The prompt before the client's `write` catches mistakes and isn't a security boundary: an agent with shell access can read the credentials file. The token's abilities, domains and expiry are the boundary.
+  9. Out of scope: tokens for mailbox owners, module routes, limiting a token to IP addresses.
 
 Still open (from the brief): nothing for phase 4.
 
