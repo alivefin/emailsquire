@@ -2,6 +2,7 @@
 
 use App\MailServer\GuideSchema;
 use App\Models\AuditEntry;
+use App\Models\User;
 use Illuminate\Support\Facades\DB;
 use Tests\Support\AuthorizationMatrix as Matrix;
 use Tests\Support\TokenRoutes;
@@ -30,15 +31,25 @@ test('a token creates a mailbox nobody can sign in to yet, and no answer shows a
         ->and($audit->api_token_name)->toBe('Laptop');
 });
 
-test('a token may not send a password for a new mailbox', function () {
-    $answer = withToken($this->plain, 'POST', 'domains/a.org/mailboxes', ['local' => 'anna', 'password' => 'correct-horse-9', 'quota_bytes' => 2147483648])
+test('a token may not send a password for a new mailbox, not even an empty one', function (?string $password) {
+    $answer = withToken($this->plain, 'POST', 'domains/a.org/mailboxes', ['local' => 'anna', 'password' => $password, 'quota_bytes' => 2147483648])
         ->assertUnprocessable()->assertJsonPath('code', 'validation_failed')->assertJsonStructure(['errors' => ['password']]);
 
     expect(array_keys($answer->json('errors')))->toBe(['password'])
         ->and($answer->getContent())->not->toContain('correct-horse-9')
         ->and(($this->users)()->where('email', 'anna@a.org')->exists())->toBeFalse()
         ->and(AuditEntry::query()->where('action', 'mailbox.create')->exists())->toBeFalse();
-});
+})->with(['long enough' => 'correct-horse-9', 'one letter' => 'x', 'empty' => '', 'null' => null]);
+
+test('the refusal of a password says in both languages that the field must be left out', function (string $locale, string $message) {
+    User::query()->where('email', 'admin@console.test')->sole()->forceFill(['locale' => $locale])->save();
+
+    withToken($this->plain, 'POST', 'domains/a.org/mailboxes', ['local' => 'anna', 'password' => null, 'quota_bytes' => 2147483648])
+        ->assertUnprocessable()->assertJsonPath('errors', ['password' => [$message]]);
+})->with([
+    ['en', 'The password field must be missing.'],
+    ['fi', 'Kenttä salasana ei saa olla mukana.'],
+]);
 
 test('the console’s other rules for a new mailbox hold for a token', function (array $body, string $code, string $field) {
     withToken($this->plain, 'POST', 'domains/a.org/mailboxes', $body + ['quota_bytes' => 2147483648])
