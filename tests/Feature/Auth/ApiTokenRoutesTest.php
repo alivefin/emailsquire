@@ -286,6 +286,8 @@ test('domains and blocked need all domains', function (string $ability) {
 
 test('a domain outside the user\'s scope answers like one that does not exist', function () {
     GuideFixture::load('trixie');
+    // example.net must exist for real, or an unknown name would be compared with an unknown name.
+    DB::table(GuideSchema::table('virtual_domains'))->insert(['name' => 'example.net']);
     $manager = atrManager('example.org');
     config(['emailsquire.api_tokens' => 'everyone']);
     $this->actingAs($manager);
@@ -303,7 +305,7 @@ test('a domain outside the user\'s scope answers like one that does not exist', 
 
 test('out-of-scope spellings answer exactly like an unknown name', function () {
     GuideFixture::load('trixie');
-    DB::table(GuideSchema::table('virtual_domains'))->insert(['name' => 'xn--exmple-cua.fi']);
+    DB::table(GuideSchema::table('virtual_domains'))->insert([['name' => 'xn--exmple-cua.fi'], ['name' => 'example.net']]);
     config(['emailsquire.api_tokens' => 'everyone']);
     $this->actingAs(atrManager('example.org'));
 
