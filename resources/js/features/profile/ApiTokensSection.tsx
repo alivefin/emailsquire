@@ -23,8 +23,14 @@ const SOON_MS = 7 * 86_400_000;
 /** A longer list of domains is folded behind its count. */
 const DOMAINS_INLINE = 5;
 
-/** The user's API tokens: list, create, revoke. The query holds metadata only, never a token. */
-export function ApiTokensSection() {
+/**
+ * The user's API tokens: list, create, revoke. The query holds metadata only, never a token.
+ *
+ * When the server's setting doesn't cover the user (`allowed` false), only tokens they still have are shown, to be
+ * revoked: those would work again if the setting came back. Without any there is no section, also while that is
+ * not known yet or the server doesn't say.
+ */
+export function ApiTokensSection({ allowed }: { allowed: boolean }) {
     const { t } = useTranslation('profile');
     const queryClient = useQueryClient();
     const toast = useToast();
@@ -62,8 +68,11 @@ export function ApiTokensSection() {
         }
     }
 
+    if (!allowed && tokens.length === 0) return null;
+
     return (
-        <ProfileSection ref={section} focusable title={t('tokens.title')} subtitle={t('tokens.text')}>
+        <ProfileSection ref={section} focusable title={t('tokens.title')} subtitle={allowed ? t('tokens.text') : undefined}>
+            {!allowed && <p className="mb-4 text-[13.5px] text-body">{t('tokens.turnedOff')}</p>}
             {list.isPending && <p role="status" className="text-[13px] text-muted">{t('tokens.loading')}</p>}
             {list.isError && (
                 <div>
@@ -92,16 +101,20 @@ export function ApiTokensSection() {
                     ))}
                 </ul>
             )}
-            <Button
-                className="mt-3"
-                variant="primary"
-                disabled={list.isPending || list.isError || full}
-                aria-describedby={full ? limitId : undefined}
-                onClick={() => setCreating(true)}
-            >
-                {t('tokens.create')}
-            </Button>
-            {full && <p id={limitId} className="mt-2 text-[13px] text-muted">{t('tokens.limit')}</p>}
+            {allowed && (
+                <>
+                    <Button
+                        className="mt-3"
+                        variant="primary"
+                        disabled={list.isPending || list.isError || full}
+                        aria-describedby={full ? limitId : undefined}
+                        onClick={() => setCreating(true)}
+                    >
+                        {t('tokens.create')}
+                    </Button>
+                    {full && <p id={limitId} className="mt-2 text-[13px] text-muted">{t('tokens.limit')}</p>}
+                </>
+            )}
             {creating && (
                 <CreateApiTokenDialog
                     onClose={() => {

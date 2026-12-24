@@ -117,6 +117,7 @@
     "tokens": {
         "title": "API tokens",
         "text": "Let scripts and AI agents use EmailSquire for you. A token can never do more than you can yourself.",
+        "turnedOff": "API tokens are turned off for your account on this server, so these tokens don't work now, but they would work again if an administrator allowed them: revoke the ones you don't need.",
         "empty": "You have no API tokens.",
         "loading": "Loading API tokens…",
         "retry": "Retry",

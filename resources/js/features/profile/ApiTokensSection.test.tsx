@@ -99,9 +99,11 @@ async function openCreate(user: User) {
     return screen.getByRole('dialog', { name: 'Create an API token' });
 }
 const box = (dialog: HTMLElement, name: string) => within(dialog).getByRole('checkbox', { name });
+/** Someone the server's setting doesn't cover: they may have no new tokens, and their old ones don't work. */
+const OFF = { ...ME, capabilities: { ...ME.capabilities, api_tokens: false } };
 /** The section goes away under the user without a change of path, which would close every dialog by itself. */
 async function dropSection(client: ReturnType<typeof testQueryClient>) {
-    client.setQueryData(queryKeys.me, { ...ME, capabilities: { ...ME.capabilities, api_tokens: false } });
+    client.setQueryData(queryKeys.me, { ...ME, second_factor: false });
     // `hidden`: an open dialog doesn't matter here.
     await waitFor(() => expect(screen.queryByRole('region', { name: 'API tokens', hidden: true })).not.toBeInTheDocument());
 }
@@ -111,13 +113,6 @@ function describedBy(el: HTMLElement) {
 }
 
 describe('API tokens section', () => {
-    it('is absent, and asks for nothing, when the user may not have tokens', async () => {
-        setup({ ...ME, capabilities: { ...ME.capabilities, api_tokens: false } });
-        expect(await screen.findByRole('region', { name: 'Passkeys' })).toBeInTheDocument();
-        expect(screen.queryByRole('region', { name: 'API tokens' })).not.toBeInTheDocument();
-        expect(requests('GET /me/tokens')).toHaveLength(0);
-    });
-
     it('is absent while two-factor must be set up first, as the server refuses the list then', async () => {
         setup({ ...ME, second_factor: false });
         expect(await screen.findByRole('region', { name: 'Passkeys' })).toBeInTheDocument();
@@ -186,6 +181,100 @@ describe('API tokens section', () => {
         const button = await createButton();
         expect(button).toBeDisabled();
         expect(describedBy(button)).toBe('You can have at most 10 API tokens. Revoke one before creating another.');
+    });
+});
+
+describe('API tokens section when tokens are turned off for the user', () => {
+    /** The list has been answered and drawn, whatever came of it. */
+    const settled = (client: ReturnType<typeof testQueryClient>) => waitFor(() => {
+        expect(client.getQueryState(queryKeys.apiTokens)?.fetchStatus).toBe('idle');
+        expect(client.getQueryState(queryKeys.apiTokens)?.status).not.toBe('pending');
+    });
+    const sectionNow = () => screen.queryByRole('region', { name: 'API tokens' });
+
+    it.each([
+        ['en', "API tokens are turned off for your account on this server, so these tokens don't work now, but they would work again if an administrator allowed them: revoke the ones you don't need."],
+        ['fi', 'API-tunnukset eivät ole käytössä tililläsi tällä palvelimella, joten nämä tunnukset eivät nyt toimi, mutta ne toimisivat taas, jos ylläpitäjä sallisi ne: poista käytöstä ne, joita et tarvitse.'],
+    ] as const)('lists the tokens that are left and says in %s that they do not work now', async (locale, text) => {
+        await setLocale(locale);
+        const fi = locale === 'fi';
+        tokens = [row(), row({ id: 9, name: 'Server' })];
+        setup({ ...OFF, locale });
+        const region = await screen.findByRole('region', { name: fi ? 'API-tunnukset' : 'API tokens' });
+        expect(within(region).getAllByRole('listitem')).toHaveLength(2);
+        expect(region).toHaveTextContent(text);
+        expect(within(region).getByRole('button', { name: fi ? 'Poista Laptop käytöstä' : 'Revoke Laptop' })).toBeInTheDocument();
+        expect(within(region).queryByRole('button', { name: fi ? 'Luo API-tunnus' : 'Create a token' })).not.toBeInTheDocument();
+        // It would invite the user to something they can't do.
+        expect(region).not.toHaveTextContent(fi ? 'Anna skriptien' : 'Let scripts');
+    });
+
+    it('does not speak of a limit at ten tokens', async () => {
+        tokens = Array.from({ length: 10 }, (_, i) => row({ id: 20 + i, name: `T${i}` }));
+        setup(OFF);
+        expect(within(await section()).getAllByRole('listitem')).toHaveLength(10);
+        expect(screen.queryByText(/You can have at most 10 API tokens/)).not.toBeInTheDocument();
+    });
+
+    it('revokes them, and goes away with the last one', async () => {
+        tokens = [row()];
+        const { user } = setup(OFF);
+        await user.click(await screen.findByRole('button', { name: 'Revoke Laptop' }));
+        await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Revoke token' }));
+        await waitFor(() => expect(sectionNow()).not.toBeInTheDocument());
+        expect(requests('DELETE /me/tokens/7')).toHaveLength(1);
+        expect(screen.getByText('API token revoked.')).toBeInTheDocument();
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    it('is absent without tokens', async () => {
+        const { client } = setup(OFF);
+        await settled(client);
+        expect(sectionNow()).not.toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'Passkeys' })).toBeInTheDocument();
+    });
+
+    it('is absent while the list loads', async () => {
+        let answer: (r: Response) => void = () => {};
+        queued['GET /me/tokens'] = [new Promise<Response>((resolve) => { answer = resolve; })];
+        setup(OFF);
+        await waitFor(() => expect(requests('GET /me/tokens')).toHaveLength(1));
+        expect(sectionNow()).not.toBeInTheDocument();
+        expect(screen.queryByText('Loading API tokens…')).not.toBeInTheDocument();
+        answer(reply({ data: [row()] }));
+        expect(await section()).toHaveTextContent('Laptop');
+    });
+
+    it('is absent, without an error, when the server refuses the list', async () => {
+        queued['GET /me/tokens'] = [problem(403, 'two_factor_required', { detail: 'Set up two-factor first.' })];
+        const { client } = setup(OFF);
+        await settled(client);
+        expect(client.getQueryState(queryKeys.apiTokens)?.status).toBe('error');
+        expect(sectionNow()).not.toBeInTheDocument();
+        expect(screen.queryByText('Set up two-factor first.')).not.toBeInTheDocument();
+    });
+
+    it('asks for nothing while two-factor must be set up first', async () => {
+        tokens = [row()];
+        setup({ ...OFF, second_factor: false });
+        expect(await screen.findByRole('region', { name: 'Passkeys' })).toBeInTheDocument();
+        expect(sectionNow()).not.toBeInTheDocument();
+        expect(requests('GET /me/tokens')).toHaveLength(0);
+    });
+
+    it('closes the create dialog when the setting changes under it, and does not open it again', async () => {
+        const { user, client } = setup();
+        const dialog = await openCreate(user);
+        await user.type(within(dialog).getByLabelText('Name'), 'Laptop');
+        await submit(user, dialog);
+        await screen.findByText(PLAIN);
+        act(() => { client.setQueryData(queryKeys.me, OFF); });
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+        expect(within(await section()).getByRole('button', { name: 'Revoke Laptop' })).toBeInTheDocument();
+        expect(document.documentElement.outerHTML).not.toContain(PLAIN);
+        act(() => { client.setQueryData(queryKeys.me, ME); });
+        expect(await screen.findByRole('button', { name: 'Create a token' })).toBeInTheDocument();
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
 });
 

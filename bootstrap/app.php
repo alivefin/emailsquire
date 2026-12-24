@@ -80,7 +80,8 @@ return Application::configure(basePath: dirname(__DIR__))
                     'validation_failed',
                     ['errors' => $e->errors()],
                 ),
-                // One answer for a missing, unknown, expired or revoked token, so it tells nobody which.
+                // One answer, so it tells nobody which: the token is missing, unknown (its user was deleted, say),
+                // expired or revoked, its user is deactivated, or the setting no longer lets them have tokens.
                 $e instanceof AuthenticationException && in_array('token', $e->guards(), true) => Problem::response(401, 'Unauthorized', __('emailsquire.api_tokens.invalid'), 'token_invalid'),
                 $e instanceof AuthenticationException => Problem::response(401, 'Unauthorized', __('emailsquire.problem.unauthenticated'), 'unauthenticated'),
                 $e instanceof Conflict && $e->retryAfter !== null => Problem::response(409, 'Conflict', $e->getMessage(), $e->errorCode, ['retry_after' => $e->retryAfter])

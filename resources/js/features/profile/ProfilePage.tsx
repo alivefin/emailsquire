@@ -27,6 +27,7 @@ export function ProfilePage() {
     const { t } = useTranslation('profile');
     const me = useMe().data;
     if (!me) return null;
+    const tokensAllowed = me.capabilities?.api_tokens === true;
 
     return (
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4">
@@ -40,8 +41,8 @@ export function ProfilePage() {
             <PasswordSection />
             <TwoFactorSection me={me} />
             <PasskeysSection />
-            {/* The server refuses the token list until two-factor is set up. */}
-            {me.capabilities?.api_tokens === true && !mustSetUpTwoFactor(me) && <ApiTokensSection />}
+            {/* The server refuses the token list until two-factor is set up. The key closes any open dialog when the setting changes. */}
+            {!mustSetUpTwoFactor(me) && <ApiTokensSection key={String(tokensAllowed)} allowed={tokensAllowed} />}
             <SessionsSection />
         </div>
     );

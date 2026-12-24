@@ -117,6 +117,7 @@
     "tokens": {
         "title": "API-tunnukset",
         "text": "Anna skriptien ja tekoälyagenttien käyttää EmailSquirea puolestasi. API-tunnuksella ei voi koskaan tehdä enempää kuin sinä itse voit.",
+        "turnedOff": "API-tunnukset eivät ole käytössä tililläsi tällä palvelimella, joten nämä tunnukset eivät nyt toimi, mutta ne toimisivat taas, jos ylläpitäjä sallisi ne: poista käytöstä ne, joita et tarvitse.",
         "empty": "Sinulla ei ole API-tunnuksia.",
         "loading": "Ladataan API-tunnuksia…",
         "retry": "Yritä uudelleen",

@@ -78,6 +78,7 @@ Style: plain, polite and concise. Address the reader as "sinä" (second person s
 | permission (of an API token) | API-tunnuksen oikeus | What a token may do; the ability's name stays in English: "Tällä API-tunnuksella ei ole oikeutta “mailboxes”." Not "käyttöoikeus", which is access to a domain. |
 | permission names (of an API token) | Lukeminen, Postilaatikot, Edelleenlähetys, Arkaluonteinen edelleenlähetys, Verkkotunnukset, Estetyt osoitteet | The labels of `read`, `mailboxes`, `forwarding`, `forwarding:sensitive`, `domains` and `blocked` on My profile. The server's messages quote the ability's own name. |
 | revoke (an API token) | poista käytöstä | Ends a token for good: "Poistetaanko API-tunnus käytöstä?", "API-tunnus poistettu käytöstä." An invitation is "peruttu" instead. |
+| turned off (API tokens, for an account) | ei käytössä | The server's setting doesn't cover the user: "API-tunnukset eivät ole käytössä tililläsi tällä palvelimella …". Not "poistettu käytöstä", which means revoked. |
 | expires (an API token) | vanhenee | "Vanhenee: 8.10.2026", "Vanhenee pian: …", "Vanhentunut: …". The choice of 30, 90 or 365 days is "Voimassaoloaika". |
 | script / AI agent | skripti / tekoälyagentti | What uses an API token: "Anna skriptien ja tekoälyagenttien käyttää EmailSquirea puolestasi." |
 | last used (a passkey) | viimeksi käytetty | The passkey list's date label. A never-used passkey: "Ei koskaan". |
