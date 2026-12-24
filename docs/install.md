@@ -1424,7 +1424,7 @@ The app now uses STARTTLS when the mail server offers it, and checks the certifi
    runuser -u emailsquire -- php artisan emailsquire:reset-two-factor you@example.org
    ```
 
-   This deletes passkeys/recovery codes, is audited and queues a security notice. Sign in with password or setup link and enrol again. It does not change mailbox passwords.
+   This deletes passkeys/recovery codes, revokes the user's API tokens, is audited and queues a security notice. Sign in with password or setup link and enrol again. It does not change mailbox passwords.
 
    The passkeys follow-ups leave real browser/device PIN and biometric verification open. Validate enrollment, sign-in and recovery with the browsers/devices your users will use; do not treat a virtual Chromium authenticator test as verification of every device.
 

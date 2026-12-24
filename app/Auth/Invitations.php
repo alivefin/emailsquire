@@ -268,13 +268,14 @@ class Invitations
     /**
      * Accepts a valid invitation and returns the user it is for.
      *
-     * An existing user must be $signedIn (409 `sign_in_required`, or `wrong_account` when someone
-     * else is); a new person needs $newUser and becomes an active user in the invitation's language.
-     * A domain role is granted through Grants with the inviter as granter; a server-admin invitation
-     * sets `is_server_admin`, clears the user's grants, audits `user.role_changed`, ends the user's other
-     * sessions and revokes their API tokens, as every role change does (ConsoleUsers), keeping
-     * $currentSessionId: the browser that accepted. An existing role is never lowered, and a server admin gets no grant; the invitation is accepted all the same. Audits
-     * `invitation.accepted` `{role}` with the invitee as actor. Signs nobody in.
+     * An existing user must be $signedIn (409 `sign_in_required`, or `wrong_account` when someone else is);
+     * a new person needs $newUser and becomes an active user in the invitation's language. A domain role is
+     * granted through Grants with the inviter as granter; a server-admin invitation sets `is_server_admin`,
+     * clears the user's grants, audits `user.role_changed`, ends the user's other sessions and revokes
+     * their API tokens, as every role change does (ConsoleUsers), keeping $currentSessionId: the browser
+     * that accepted. An existing role is never lowered, and a server admin gets no grant; the invitation is
+     * accepted all the same. Audits `invitation.accepted` `{role}` with the invitee as actor. Signs nobody
+     * in.
      *
      * Locks, in this order: the guide domain row shared (as DomainRepository::delete takes it before it
      * revokes the domain's invitations), the invitation row FOR UPDATE, then the user row.

@@ -25,16 +25,16 @@ use Illuminate\Validation\ValidationException;
  * `cannot_change_self`), and the last active server admin is never demoted, deactivated or deleted
  * (409 `last_server_admin`).
  *
- * Locks, in this order: every active server admin's `users` row FOR UPDATE in id order, then the
- * target's row (already held when the target is one of them), then what hangs off the user (grants,
- * pins, sessions, API tokens, invitations they sent). Only a change the last-admin guard needs (role, status,
- * delete) takes the admins' rows; a name or email change and a two-factor reset lock the target's row
- * FOR UPDATE and the actor's in share mode, in id order. Two admins demoting each other at the same moment take the same rows in the same
- * order: the second waits for the first to commit, then counts one active admin and is refused. Grant
- * writes (Grants) hold one user row and then grant rows; they never wait for a second user row, so they
- * cannot close a cycle with this. The admin rows are read with an index-less filter, so under
- * REPEATABLE READ InnoDB locks every row it scans, still in primary-key order: the console's users
- * table is small, and these writes are rare.
+ * Locks, in this order: every active server admin's `users` row FOR UPDATE in id order, then the target's
+ * row (already held when the target is one of them), then what hangs off the user (grants, pins, sessions,
+ * API tokens, invitations they sent). Only a change the last-admin guard needs (role, status, delete) takes
+ * the admins' rows; a name or email change and a two-factor reset lock the target's row FOR UPDATE and the
+ * actor's in share mode, in id order. Two admins demoting each other at the same moment take the same rows
+ * in the same order: the second waits for the first to commit, then counts one active admin and is refused.
+ * Grant writes (Grants) hold one user row and then grant rows; they never wait for a second user row, so
+ * they cannot close a cycle with this. The admin rows are read with an index-less filter, so under
+ * REPEATABLE READ InnoDB locks every row it scans, still in primary-key order: the console's users table is
+ * small, and these writes are rare.
  *
  * @phpstan-type Changes array{name?: string, email?: string, is_server_admin?: bool, status?: 'active'|'deactivated'}
  */
@@ -53,10 +53,11 @@ class ConsoleUsers
      * Applies $changes to $target as $actor and returns the user as stored. A field that keeps its value
      * writes nothing. Audits `user.email_changed` `{email: [old, new]}` (and queues the `email_changed`
      * notice to the old address), `user.role_changed` `{is_server_admin: [old, new]}`, `user.deactivated`
-     * and `user.reactivated`; a name is not audited. A role change or a deactivation ends all the
-     * target's sessions and revokes their API tokens for good; losing the server-admin role or being
-     * deactivated revokes every invitation the target sent (`invitation.revoked` each). Becoming a server admin removes the target's grants (`grant.removed` each);
-     * losing the role drops their pins of domains they have no grant on, which they can no longer see.
+     * and `user.reactivated`; a name is not audited. A role change or a deactivation ends all the target's
+     * sessions and revokes their API tokens for good; losing the server-admin role or being deactivated
+     * revokes every invitation the target sent (`invitation.revoked` each). Becoming a server admin removes
+     * the target's grants (`grant.removed` each); losing the role drops their pins of domains they have no
+     * grant on, which they can no longer see.
      *
      * @param  Changes  $changes
      */
@@ -120,9 +121,10 @@ class ConsoleUsers
     }
 
     /**
-     * Deletes $target as $actor: their grants, pins and API tokens go with the row (foreign keys), their sessions and
-     * any reset or setup link for their email are deleted, pending invitations to their email are revoked
-     * (`invitation.revoked` each), and invitations they sent lose their inviter (so they read as revoked). Audits `user.deleted`; the audit rows they wrote stay, naming them by id.
+     * Deletes $target as $actor: their grants, pins and API tokens go with the row (foreign keys), their
+     * sessions and any reset or setup link for their email are deleted, pending invitations to their email
+     * are revoked (`invitation.revoked` each), and invitations they sent lose their inviter (so they read
+     * as revoked). Audits `user.deleted`; the audit rows they wrote stay, naming them by id.
      */
     public function delete(User $target, User $actor): void
     {
@@ -149,9 +151,9 @@ class ConsoleUsers
 
     /**
      * Turns $target's second factors off as $actor: confirmed TOTP, every passkey and the recovery codes,
-     * and revokes their API tokens (TwoFactorAccount::reset(): audited as `user.two_factor_reset`, with
-     * the security notice). 409 `two_factor_not_enabled` when they have neither confirmed TOTP nor a passkey; 404 when $actor is no
-     * longer an active server admin.
+     * and revokes their API tokens (TwoFactorAccount::reset(): audited as `user.two_factor_reset`, with the
+     * security notice). 409 `two_factor_not_enabled` when they have neither confirmed TOTP nor a passkey;
+     * 404 when $actor is no longer an active server admin.
      */
     public function resetTwoFactor(User $target, User $actor): void
     {

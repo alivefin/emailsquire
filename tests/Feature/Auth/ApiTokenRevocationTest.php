@@ -4,6 +4,7 @@ use App\Auth\AdminSetup;
 use App\Auth\ApiTokens;
 use App\Auth\Invitations;
 use App\Mail\InvitationMail;
+use App\Mail\SecurityNotice;
 use App\Models\ApiToken;
 use App\Models\AuditEntry;
 use App\Models\User;
@@ -140,7 +141,7 @@ it('revokes the user\'s tokens, in the name of whoever did it, and nobody else\'
     }
 })->with('session endings');
 
-it('revokes a token that is used at that very moment', function (string $event) {
+it('revokes a token that is used at that very moment, and sends any security notice once', function (string $event) {
     // What the guard writes on use, committed by another connection after this one's first reads:
     // MariaDB then refuses the row lock (1020) to a transaction that already has a snapshot.
     config(['database.connections.token_use' => config('database.connections.mysql'), 'session.driver' => 'database']);
@@ -159,7 +160,14 @@ it('revokes a token that is used at that very moment', function (string $event) 
     expect($used)->toBe(1)
         ->and($this->token->refresh()->revoked_at)->not->toBeNull()
         ->and($this->token->last_used_ip)->toBe('192.0.2.7')
-        ->and(AuditEntry::query()->where('action', 'api_token.revoked')->count())->toBe(1);
+        ->and(AuditEntry::query()->where('action', 'api_token.revoked')->count())->toBe(1)
+        ->and(Mail::queued(SecurityNotice::class)->map(fn (SecurityNotice $m): string => $m->kind)->all())->toBe(match ($event) {
+            'password change' => ['password_changed'],
+            'password reset by link' => ['password_reset'],
+            'sign out everywhere' => ['sessions_revoked'],
+            'setup link', 'role change', 'deactivation', 'promotion through an invitation' => [],
+            default => ['two_factor_disabled'],
+        });
 })->with('session endings');
 
 it('changes nothing when the tokens can\'t be revoked', function (string $event) {
@@ -223,4 +231,47 @@ it('keeps a token revoked when its user is reactivated', function () {
     expect($this->user->refresh()->isActive())->toBeTrue();
     withToken($this->plain, 'GET', 'self')->assertUnauthorized()->assertJsonPath('code', 'token_invalid');
     expect(ApiToken::query()->sole()->revoked_at)->not->toBeNull();
+});
+
+it('leaves the token working when only the email changes: no session ends then either', function () {
+    $this->actingAs($this->admin);
+    confirmStepUp();
+    $this->patchJson("/api/v1/users/{$this->user->id}", ['email' => 'victor@console.test'])->assertOk();
+
+    expect($this->user->refresh()->email)->toBe('victor@console.test');
+    withToken($this->plain, 'GET', 'self')->assertOk();
+    expect(AuditEntry::query()->where('action', 'api_token.revoked')->count())->toBe(0);
+});
+
+it('create-admin revokes the tokens of a user it promotes', function () {
+    $this->artisan('emailsquire:create-admin', ['email' => 'vic@console.test', '--reset' => true])
+        ->expectsOutputToContain('/setup/')->assertExitCode(0);
+
+    expect($this->user->refresh()->is_server_admin)->toBeTrue();
+    withToken($this->plain, 'GET', 'self')->assertUnauthorized()->assertJsonPath('code', 'token_invalid');
+    $entry = AuditEntry::query()->where('action', 'api_token.revoked')->sole();
+    expect($entry->changes)->toBe(['name' => 'Laptop', 'reason' => 'sessions_ended'])
+        ->and($entry->object_key)->toBe('vic@console.test')
+        ->and($entry->actor_type)->toBe('cli')
+        ->and(AuditEntry::query()->where('action', 'admin.create')->sole()->changes)->toBe(['created' => false, 'reset' => true]);
+});
+
+it('create-admin promotes nobody when the tokens can\'t be revoked', function () {
+    atrBeforeRevocation(fn () => throw new RuntimeException('no revocation'));
+
+    expect(fn () => $this->artisan('emailsquire:create-admin', ['email' => 'vic@console.test', '--reset' => true])->run())
+        ->toThrow(RuntimeException::class, 'no revocation');
+
+    expect($this->user->refresh()->is_server_admin)->toBeFalse()
+        ->and(DB::table('admin_setup_tokens')->count())->toBe(0)
+        ->and(AuditEntry::query()->where('action', 'admin.create')->count())->toBe(0);
+});
+
+it('create-admin leaves the tokens of a user who is a server admin already', function () {
+    [, $plain] = app(ApiTokens::class)->create($this->admin, 'Desk', [], null, 30);
+
+    $this->artisan('emailsquire:create-admin', ['email' => 'ada@console.test', '--reset' => true])->assertExitCode(0);
+
+    withToken($plain, 'GET', 'self')->assertOk();
+    expect(AuditEntry::query()->where('action', 'api_token.revoked')->count())->toBe(0);
 });
