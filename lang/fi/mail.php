@@ -53,6 +53,11 @@ return [
             'subject' => 'Salasanasi nollattiin',
             'what' => 'EmailSquire-tilisi salasana nollattiin palautuslinkillä.',
         ],
+        'api_token_created' => [
+            'subject' => 'API-tunnus luotiin',
+            'what' => 'EmailSquire-tilillesi luotiin API-tunnus. Sillä voi lukea postipalvelimen tietoja ja muuttaa niitä oikeuksiensa mukaan.',
+            'detail' => 'API-tunnuksen nimi: :name',
+        ],
         'two_factor_disabled' => [
             'subject' => 'Kaksivaiheinen tunnistautuminen poistettiin käytöstä',
             'what' => 'Kaksivaiheinen tunnistautuminen poistettiin käytöstä EmailSquire-tililtäsi.',

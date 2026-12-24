@@ -127,6 +127,10 @@ return [
         'disabled' => 'API-tunnukset eivät ole käytössä tililläsi.',
         'invalid' => 'API-tunnus puuttuu tai ei kelpaa.',
         'ability' => 'Tällä API-tunnuksella ei ole oikeutta “:ability”.',
+        'domains_invalid' => 'Käytä arvoa "all" tai 1–:max eri verkkotunnuksen nimen luetteloa.',
+        'domains_unknown' => 'Jotakin verkkotunnusta ei ole tai et voi käyttää sitä.',
+        'sensitive_needs_forwarding' => 'Oikeus “forwarding:sensitive” vaatii oikeuden “forwarding”.',
+        'needs_all_domains' => 'Oikeudet “domains” ja “blocked” ovat vain API-tunnuksille, jotka ulottuvat kaikkiin verkkotunnuksiin.',
     ],
     'two_factor' => [
         'code_invalid' => 'Koodi on väärä tai vanhentunut.',

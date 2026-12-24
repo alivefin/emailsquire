@@ -222,6 +222,12 @@ class ApiDocumentTransformer implements DocumentTransformer
             422 => 'Validation failed (`validation_failed`, `errors.name`); the credential did not verify (`passkey_failed`, `errors.credential`: one answer whatever failed: no options from POST /me/passkeys/options in this session, options older than 5 minutes or already used (each is good for one attempt), the wrong origin or RP ID, no user verification, a malformed or already registered credential); or the user already has 10 passkeys (`too_many_passkeys`, `errors.credential`)',
             429 => self::STEP_UP_LIMIT,
         ],
+        'post /me/tokens' => [
+            403 => 'The user may have no API tokens (`api_tokens_disabled`: the `api_tokens` setting is `off`, or `admins` and the user is not a server admin, or they are deactivated). Checked after step-up and before the body',
+            409 => 'The user already has 10 live tokens (`token_limit`)',
+            422 => 'Validation failed (`validation_failed`): `errors.name`, `errors.days`, `errors.domains` (not `"all"` or 1–200 distinct domain names; a name that does not exist and one outside the user\'s scope give the same message) or `errors.abilities` (an unknown name, `forwarding:sensitive` without `forwarding`, or `domains`/`blocked` on a token limited to some domains)',
+        ],
+        'delete /me/tokens/{id}' => [404 => 'Not one of your live tokens (`not_found`): another user\'s, an unknown or an already revoked one'],
         'patch /me/passkeys/{id}' => [404 => self::NOT_YOUR_PASSKEY],
         'delete /me/passkeys/{id}' => [404 => self::NOT_YOUR_PASSKEY, 409 => self::LAST_SECOND_FACTOR],
     ];
@@ -286,6 +292,16 @@ class ApiDocumentTransformer implements DocumentTransformer
                 $flag = new BooleanType;
                 $flag->setDescription('`true` signs in to the mailbox only: the console account is not tried, so an address whose console and mail passwords are the same reaches its portal. Absent or `false`, the console account is tried first.');
                 $schema->type->addProperty('mailbox', $flag);
+            }
+            // `domains` is "all" or a list of names, which no single rule says.
+            if (Str::afterLast($name, '\\') === 'StoreApiTokenRequest' && $schema->type instanceof ObjectType) {
+                $names = new ArrayType;
+                $names->setItems(new StringType);
+                $either = new AnyOf;
+                $either->items = [(new StringType)->enum(['all']), $names];
+                $either->setDescription('`"all"`, or 1–200 distinct names of domains the user may reach.');
+                $schema->type->addProperty('domains', $either);
+                $schema->type->addProperty('days', (new IntegerType)->enum([30, 90, 365])->setDescription('How long the token lasts: 30, 90 or 365 days.'));
             }
         }
     }
@@ -354,6 +370,14 @@ class ApiDocumentTransformer implements DocumentTransformer
                 $this->response(202, 'Queued.'),
                 ...array_values(array_filter($operation->responses ?? [], fn (Response|Reference $response) => $this->code($response) !== 202)),
             ];
+        } elseif ($path === '/me/tokens' && strtolower($operation->method) === 'post') {
+            // Always 201; Scramble reads the json() call as a 200.
+            foreach ($operation->responses ?? [] as $response) {
+                if ($response instanceof Response && (int) $response->code === 200) {
+                    $response->code = 201;
+                    $response->setDescription('Created');
+                }
+            }
         } elseif ($path === '/me/passkeys' && strtolower($operation->method) === 'post') {
             // Always 201; Scramble reads the json() call as a 200. The credential is the browser's
             // PublicKeyCredential object, which the `array` rule makes look like a list.
@@ -539,7 +563,8 @@ class ApiDocumentTransformer implements DocumentTransformer
         $capabilities = new ObjectType;
         $capabilities->addProperty('schema_extension', $extension);
         $capabilities->addProperty('catch_all', (new BooleanType)->setDescription('`true` when Postfix\'s virtual_alias_maps include the email2email map, so a catch-all is safe.'));
-        $capabilities->setRequired(['schema_extension', 'catch_all']);
+        $capabilities->addProperty('api_tokens', (new BooleanType)->setDescription('`true` when the user may create API tokens now (the `api_tokens` setting). Listing and revoking their tokens works either way.'));
+        $capabilities->setRequired(['schema_extension', 'catch_all', 'api_tokens']);
         $capabilities->setDescription('What this server supports; the console shows only the controls that would work. Console users only: the portal\'s `/portal/me` has none.');
         $user->addProperty('capabilities', $capabilities);
         $user->setRequired(['id', 'name', 'email', 'is_server_admin', 'locale', 'two_factor', 'second_factor', 'passkeys', 'two_factor_required', 'managers_can_share', 'landing', 'capabilities']);

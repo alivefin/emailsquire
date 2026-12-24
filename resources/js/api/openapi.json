@@ -963,6 +963,340 @@
                 }
             }
         },
+        "/me/tokens": {
+            "get": {
+                "operationId": "apiToken.index",
+                "summary": "The user's live tokens, newest first",
+                "tags": [
+                    "ApiToken"
+                ],
+                "responses": {
+                    "200": {
+                        "description": "",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "id": {
+                                                        "type": "integer"
+                                                    },
+                                                    "name": {
+                                                        "type": "string"
+                                                    },
+                                                    "last_four": {
+                                                        "type": "string"
+                                                    },
+                                                    "abilities": {
+                                                        "type": "array",
+                                                        "items": {
+                                                            "type": "string"
+                                                        }
+                                                    },
+                                                    "domains": {
+                                                        "anyOf": [
+                                                            {
+                                                                "type": "array",
+                                                                "items": {
+                                                                    "type": "string"
+                                                                }
+                                                            },
+                                                            {
+                                                                "type": "string",
+                                                                "enum": [
+                                                                    "all"
+                                                                ]
+                                                            }
+                                                        ]
+                                                    },
+                                                    "created_at": {
+                                                        "type": [
+                                                            "string",
+                                                            "null"
+                                                        ]
+                                                    },
+                                                    "expires_at": {
+                                                        "type": "string"
+                                                    },
+                                                    "last_used_at": {
+                                                        "type": [
+                                                            "string",
+                                                            "null"
+                                                        ]
+                                                    }
+                                                },
+                                                "required": [
+                                                    "id",
+                                                    "name",
+                                                    "last_four",
+                                                    "abilities",
+                                                    "domains",
+                                                    "created_at",
+                                                    "expires_at",
+                                                    "last_used_at"
+                                                ]
+                                            }
+                                        }
+                                    },
+                                    "required": [
+                                        "data"
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Not signed in",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Not allowed (`forbidden`), or two-factor authentication must be set up first (`two_factor_required`)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "operationId": "apiToken.store",
+                "description": "Needs step-up. `read` is always among the abilities. An email notice follows.",
+                "summary": "Creates a token and answers it with its plaintext, shown only here",
+                "tags": [
+                    "ApiToken"
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/StoreApiTokenRequest"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "token": {
+                                            "type": "string"
+                                        },
+                                        "api_token": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {
+                                                    "type": "integer"
+                                                },
+                                                "name": {
+                                                    "type": "string"
+                                                },
+                                                "last_four": {
+                                                    "type": "string"
+                                                },
+                                                "abilities": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "string"
+                                                    }
+                                                },
+                                                "domains": {
+                                                    "anyOf": [
+                                                        {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "string"
+                                                            }
+                                                        },
+                                                        {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "all"
+                                                            ]
+                                                        }
+                                                    ]
+                                                },
+                                                "created_at": {
+                                                    "type": [
+                                                        "string",
+                                                        "null"
+                                                    ]
+                                                },
+                                                "expires_at": {
+                                                    "type": "string"
+                                                },
+                                                "last_used_at": {
+                                                    "type": [
+                                                        "string",
+                                                        "null"
+                                                    ]
+                                                }
+                                            },
+                                            "required": [
+                                                "id",
+                                                "name",
+                                                "last_four",
+                                                "abilities",
+                                                "domains",
+                                                "created_at",
+                                                "expires_at",
+                                                "last_used_at"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "token",
+                                        "api_token"
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Not signed in",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "The user may have no API tokens (`api_tokens_disabled`: the `api_tokens` setting is `off`, or `admins` and the user is not a server admin, or they are deactivated). Checked after step-up and before the body",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "409": {
+                        "description": "The user already has 10 live tokens (`token_limit`)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "419": {
+                        "description": "CSRF token missing or wrong (`csrf_mismatch`)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "Validation failed (`validation_failed`): `errors.name`, `errors.days`, `errors.domains` (not `\"all\"` or 1\u2013200 distinct domain names; a name that does not exist and one outside the user's scope give the same message) or `errors.abilities` (an unknown name, `forwarding:sensitive` without `forwarding`, or `domains`/`blocked` on a token limited to some domains)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "423": {
+                        "description": "Step-up required (`step_up_required`): confirm the password, a code or a passkey with POST /auth/confirm-password, then retry",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/me/tokens/{id}": {
+            "delete": {
+                "operationId": "apiToken.destroy",
+                "summary": "Revokes one of the user's live tokens. No step-up. 404 for another user's, an unknown or an already revoked one",
+                "tags": [
+                    "ApiToken"
+                ],
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {
+                            "type": "integer"
+                        }
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No content"
+                    },
+                    "401": {
+                        "description": "Not signed in",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Not allowed (`forbidden`), or two-factor authentication must be set up first (`two_factor_required`)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not one of your live tokens (`not_found`): another user's, an unknown or an already revoked one",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "419": {
+                        "description": "CSRF token missing or wrong (`csrf_mismatch`)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/audit-log": {
             "get": {
                 "operationId": "auditLog.index",
@@ -1342,11 +1676,16 @@
                                                         "catch_all": {
                                                             "type": "boolean",
                                                             "description": "`true` when Postfix's virtual_alias_maps include the email2email map, so a catch-all is safe."
+                                                        },
+                                                        "api_tokens": {
+                                                            "type": "boolean",
+                                                            "description": "`true` when the user may create API tokens now (the `api_tokens` setting). Listing and revoking their tokens works either way."
                                                         }
                                                     },
                                                     "required": [
                                                         "schema_extension",
-                                                        "catch_all"
+                                                        "catch_all",
+                                                        "api_tokens"
                                                     ]
                                                 },
                                                 "kind": {
@@ -7050,11 +7389,15 @@
                                                 },
                                                 "catch_all": {
                                                     "type": "boolean"
+                                                },
+                                                "api_tokens": {
+                                                    "type": "boolean"
                                                 }
                                             },
                                             "required": [
                                                 "schema_extension",
-                                                "catch_all"
+                                                "catch_all",
+                                                "api_tokens"
                                             ]
                                         },
                                         "modules": {
@@ -7255,11 +7598,15 @@
                                                 },
                                                 "catch_all": {
                                                     "type": "boolean"
+                                                },
+                                                "api_tokens": {
+                                                    "type": "boolean"
                                                 }
                                             },
                                             "required": [
                                                 "schema_extension",
-                                                "catch_all"
+                                                "catch_all",
+                                                "api_tokens"
                                             ]
                                         },
                                         "modules": {
@@ -8969,11 +9316,16 @@
                                                         "catch_all": {
                                                             "type": "boolean",
                                                             "description": "`true` when Postfix's virtual_alias_maps include the email2email map, so a catch-all is safe."
+                                                        },
+                                                        "api_tokens": {
+                                                            "type": "boolean",
+                                                            "description": "`true` when the user may create API tokens now (the `api_tokens` setting). Listing and revoking their tokens works either way."
                                                         }
                                                     },
                                                     "required": [
                                                         "schema_extension",
-                                                        "catch_all"
+                                                        "catch_all",
+                                                        "api_tokens"
                                                     ]
                                                 }
                                             },
@@ -11468,6 +11820,66 @@
                     "local"
                 ],
                 "title": "StoreAliasRequest"
+            },
+            "StoreApiTokenRequest": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "A name to tell the token apart, 1\u201360 characters of plain text (no control or format characters).",
+                        "pattern": "^[^\\p{C}]+$",
+                        "minLength": 1,
+                        "maxLength": 60
+                    },
+                    "abilities": {
+                        "type": "array",
+                        "description": "What the token may do besides reading, which it always may: a list of `mailboxes`, `forwarding`, `forwarding:sensitive` (needs `forwarding`), `domains` and `blocked` (both need `\"all\"` domains).",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "read",
+                                "mailboxes",
+                                "forwarding",
+                                "forwarding:sensitive",
+                                "domains",
+                                "blocked"
+                            ]
+                        }
+                    },
+                    "domains": {
+                        "description": "`\"all\"`, or 1\u2013200 distinct names of domains the user may reach.",
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": [
+                                    "all"
+                                ]
+                            },
+                            {
+                                "type": "array",
+                                "items": {
+                                    "type": "string"
+                                }
+                            }
+                        ]
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "How long the token lasts: 30, 90 or 365 days.",
+                        "enum": [
+                            30,
+                            90,
+                            365
+                        ]
+                    }
+                },
+                "required": [
+                    "name",
+                    "abilities",
+                    "domains",
+                    "days"
+                ],
+                "title": "StoreApiTokenRequest"
             },
             "StoreBlockedAddressRequest": {
                 "type": "object",

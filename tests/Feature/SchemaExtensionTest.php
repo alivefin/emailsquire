@@ -80,13 +80,13 @@ it('flush() forgets what was remembered', function () {
 it('GET /me tells the console what the server supports', function () {
     Cache::put(CatchAllSupport::CACHE_KEY, AliasMaps::MISSING, 600);
     $this->getJson('/api/v1/me')->assertOk()
-        ->assertJsonPath('capabilities', ['schema_extension' => ['receiving' => false, 'sendonly' => false], 'catch_all' => false]);
+        ->assertJsonPath('capabilities', ['schema_extension' => ['receiving' => false, 'sendonly' => false], 'catch_all' => false, 'api_tokens' => true]);
 
     GuideFixture::addMailboxExtension('enabled');
     app(SchemaExtension::class)->flush();
     Cache::put(CatchAllSupport::CACHE_KEY, AliasMaps::SUPPORTED, 600);
     $this->getJson('/api/v1/me')->assertOk()
-        ->assertJsonPath('capabilities', ['schema_extension' => ['receiving' => true, 'sendonly' => false], 'catch_all' => true]);
+        ->assertJsonPath('capabilities', ['schema_extension' => ['receiving' => true, 'sendonly' => false], 'catch_all' => true, 'api_tokens' => true]);
 });
 
 it('lists the switches as true and false per mailbox when the columns exist', function () {

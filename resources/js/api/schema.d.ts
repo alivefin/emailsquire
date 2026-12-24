@@ -162,6 +162,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/me/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The user's live tokens, newest first */
+        get: operations["apiToken.index"];
+        put?: never;
+        /**
+         * Creates a token and answers it with its plaintext, shown only here
+         * @description Needs step-up. `read` is always among the abilities. An email notice follows.
+         */
+        post: operations["apiToken.store"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/me/tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revokes one of the user's live tokens. No step-up. 404 for another user's, an unknown or an already revoked one */
+        delete: operations["apiToken.destroy"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/audit-log": {
         parameters: {
             query?: never;
@@ -1765,6 +1803,20 @@ export interface components {
             /** @description The part before `@`; the domain is always the mailbox's own. Letters, numbers, dots, hyphens and underscores, no `+`. */
             local: string;
         };
+        /** StoreApiTokenRequest */
+        StoreApiTokenRequest: {
+            /** @description A name to tell the token apart, 1–60 characters of plain text (no control or format characters). */
+            name: string;
+            /** @description What the token may do besides reading, which it always may: a list of `mailboxes`, `forwarding`, `forwarding:sensitive` (needs `forwarding`), `domains` and `blocked` (both need `"all"` domains). */
+            abilities: ("read" | "mailboxes" | "forwarding" | "forwarding:sensitive" | "domains" | "blocked")[];
+            /** @description `"all"`, or 1–200 distinct names of domains the user may reach. */
+            domains: "all" | string[];
+            /**
+             * @description How long the token lasts: 30, 90 or 365 days.
+             * @enum {integer}
+             */
+            days: 30 | 90 | 365;
+        };
         /** StoreBlockedAddressRequest */
         StoreBlockedAddressRequest: {
             address: string;
@@ -2573,6 +2625,200 @@ export interface operations {
             };
         };
     };
+    "apiToken.index": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            id: number;
+                            name: string;
+                            last_four: string;
+                            abilities: string[];
+                            domains: string[] | "all";
+                            created_at: string | null;
+                            expires_at: string;
+                            last_used_at: string | null;
+                        }[];
+                    };
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not allowed (`forbidden`), or two-factor authentication must be set up first (`two_factor_required`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    "apiToken.store": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StoreApiTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        token: string;
+                        api_token: {
+                            id: number;
+                            name: string;
+                            last_four: string;
+                            abilities: string[];
+                            domains: string[] | "all";
+                            created_at: string | null;
+                            expires_at: string;
+                            last_used_at: string | null;
+                        };
+                    };
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The user may have no API tokens (`api_tokens_disabled`: the `api_tokens` setting is `off`, or `admins` and the user is not a server admin, or they are deactivated). Checked after step-up and before the body */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The user already has 10 live tokens (`token_limit`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description CSRF token missing or wrong (`csrf_mismatch`) */
+            419: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed (`validation_failed`): `errors.name`, `errors.days`, `errors.domains` (not `"all"` or 1–200 distinct domain names; a name that does not exist and one outside the user's scope give the same message) or `errors.abilities` (an unknown name, `forwarding:sensitive` without `forwarding`, or `domains`/`blocked` on a token limited to some domains) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Step-up required (`step_up_required`): confirm the password, a code or a passkey with POST /auth/confirm-password, then retry */
+            423: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    "apiToken.destroy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not allowed (`forbidden`), or two-factor authentication must be set up first (`two_factor_required`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not one of your live tokens (`not_found`): another user's, an unknown or an already revoked one */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description CSRF token missing or wrong (`csrf_mismatch`) */
+            419: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     "auditLog.index": {
         parameters: {
             query?: {
@@ -2740,6 +2986,8 @@ export interface operations {
                             };
                             /** @description `true` when Postfix's virtual_alias_maps include the email2email map, so a catch-all is safe. */
                             catch_all: boolean;
+                            /** @description `true` when the user may create API tokens now (the `api_tokens` setting). Listing and revoking their tokens works either way. */
+                            api_tokens: boolean;
                         };
                         /** @enum {string} */
                         kind: "console";
@@ -6345,6 +6593,7 @@ export interface operations {
                                 sendonly: boolean;
                             };
                             catch_all: boolean;
+                            api_tokens: boolean;
                         };
                         modules: {
                             name: string;
@@ -6417,6 +6666,7 @@ export interface operations {
                                 sendonly: boolean;
                             };
                             catch_all: boolean;
+                            api_tokens: boolean;
                         };
                         modules: {
                             name: string;
@@ -7455,6 +7705,8 @@ export interface operations {
                             };
                             /** @description `true` when Postfix's virtual_alias_maps include the email2email map, so a catch-all is safe. */
                             catch_all: boolean;
+                            /** @description `true` when the user may create API tokens now (the `api_tokens` setting). Listing and revoking their tokens works either way. */
+                            api_tokens: boolean;
                         };
                     } | {
                         /** @enum {boolean} */

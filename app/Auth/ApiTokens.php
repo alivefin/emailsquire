@@ -41,7 +41,7 @@ class ApiTokens
 
         return match (config('emailsquire.api_tokens')) {
             'everyone' => true,
-            'admins' => $user->is_server_admin,
+            'admins' => $user->is_server_admin === true,
             default => false,
         };
     }

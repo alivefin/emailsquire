@@ -127,6 +127,10 @@ return [
         'disabled' => 'API tokens are not available for your account.',
         'invalid' => 'The API token is missing or not valid.',
         'ability' => 'This API token does not have the permission “:ability”.',
+        'domains_invalid' => 'Use "all" or a list of 1 to :max different domain names.',
+        'domains_unknown' => 'One of the domains does not exist or is not one you can use.',
+        'sensitive_needs_forwarding' => 'The permission “forwarding:sensitive” needs the permission “forwarding”.',
+        'needs_all_domains' => 'The permissions “domains” and “blocked” are only for tokens that reach all domains.',
     ],
     'two_factor' => [
         'code_invalid' => 'The code is wrong or has expired.',
