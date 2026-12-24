@@ -74,6 +74,7 @@ Style: plain, polite and concise. Address the reader as "sinä" (second person s
 | passkey | pääsyavain | A WebAuthn credential (a device's fingerprint, face or PIN) that signs in to the console. Plural "pääsyavaimet"; "pääsyavaimen", "pääsyavainta" ("enintään 10 pääsyavainta"). Activity: "lisäsi pääsyavaimen käyttäjälle …", "poisti käyttäjän … pääsyavaimen", "nimesi uudelleen käyttäjän … pääsyavaimen". |
 | passkey name | pääsyavaimen nimi | A plain-text device label chosen by you, such as "Puhelimeni". |
 | use your passkey | käytä pääsyavaintasi | The two-factor sign-in button; singular "sinä" style. Step-up: "Käytä pääsyavainta"; passwordless sign-in: "Kirjaudu pääsyavaimella". |
+| API token | API-tunnus | A limited bearer token of a console user for scripts and agents. Inflects "API-tunnuksen", "API-tunnuksia". Activity: "loi API-tunnuksen …", "poisti API-tunnuksen … käytöstä". |
 | last used (a passkey) | viimeksi käytetty | The passkey list's date label. A never-used passkey: "Ei koskaan". |
 | way to use two-factor (TOTP or a passkey) | tunnistautumistapa | The last-factor refusal: "… et voi poistaa viimeistä tunnistautumistapaasi." |
 | copied (cloned) passkey | kopioitu pääsyavain | A passkey whose signature counter didn't go up; the app turns it off ("poistettiin käytöstä"). |

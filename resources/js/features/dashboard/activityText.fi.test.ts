@@ -58,6 +58,8 @@ describe('activityText in Finnish', () => {
     });
 
     it.each([
+        ['api_token.created', { object_key: B, domain_name: null, changes: { name: 'Kannettava' } }, 'loi API-tunnuksen Kannettava', 'loit API-tunnuksen Kannettava'],
+        ['api_token.revoked', { object_key: B, domain_name: null, changes: { name: 'Kannettava', reason: 'user' } }, 'poisti API-tunnuksen Kannettava käytöstä', 'poistit API-tunnuksen Kannettava käytöstä'],
         ['user.invited', { object_key: B, domain_name: D, changes: { role: 'manager' } }, 'kutsui osoitteen bob@example.org verkkotunnukselle example.org hallinnoijaksi', 'kutsuit osoitteen bob@example.org verkkotunnukselle example.org hallinnoijaksi'],
         ['user.invited', { object_key: B, domain_name: null, changes: { role: 'server_admin' } }, 'kutsui osoitteen bob@example.org palvelimen ylläpitäjäksi', 'kutsuit osoitteen bob@example.org palvelimen ylläpitäjäksi'],
         ['invitation.resent', { object_key: B, domain_name: D, changes: { role: 'viewer' } }, 'lähetti kutsun uudelleen osoitteeseen bob@example.org', 'lähetit kutsun uudelleen osoitteeseen bob@example.org'],

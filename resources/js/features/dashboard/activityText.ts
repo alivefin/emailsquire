@@ -128,6 +128,12 @@ function sharingSentence(e: ActivityEntry): { key: string; values: Record<string
             const old = pair(changes.email)?.[0];
             return { key: 'userEmailChanged', values: { from: typeof old === 'string' ? old : e.object_key } };
         }
+        case 'api_token.created':
+        case 'api_token.revoked': {
+            const name = changes.name;
+            if (typeof name !== 'string') return null;
+            return { key: e.action === 'api_token.created' ? 'apiTokenCreated' : 'apiTokenRevoked', values: { name } };
+        }
         case 'user.deactivated':
             return { key: 'userDeactivated', values: {} };
         case 'user.reactivated':

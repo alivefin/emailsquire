@@ -58,6 +58,8 @@ const SHARING: [string, { action: string; object_key: string; domain_name: strin
     ['user.reactivated', { action: 'user.reactivated', object_key: B, domain_name: null, changes: null }, 'reactivated user bob@example.org'],
     ['user.deleted', { action: 'user.deleted', object_key: B, domain_name: null, changes: null }, 'deleted user bob@example.org'],
     ['user.two_factor_reset', { action: 'user.two_factor_reset', object_key: B, domain_name: null, changes: null }, 'reset two-factor authentication for bob@example.org'],
+    ['api_token.created', { action: 'api_token.created', object_key: B, domain_name: null, changes: { name: 'Laptop', abilities: ['read'], domains: 'all', expires_at: '2027-01-01T00:00:00+00:00' } }, 'created the API token Laptop'],
+    ['api_token.revoked', { action: 'api_token.revoked', object_key: B, domain_name: null, changes: { name: 'Laptop', reason: 'user' } }, 'revoked the API token Laptop'],
     ['domain.limits_changed', { action: 'domain.limits_changed', object_key: D, domain_name: D, changes: { max_mailboxes: [null, 20] } }, 'changed the limits of example.org'],
     ['domain.self_service_changed', { action: 'domain.self_service_changed', object_key: D, domain_name: D, changes: { aliases: [false, true] } }, 'changed what mailbox owners can change on example.org'],
 ];
@@ -138,7 +140,7 @@ describe('activityText for sharing and users', () => {
     });
 
     it('covers all fifteen new actions', () => {
-        expect(new Set(SHARING.map(([, e]) => e.action)).size).toBe(15);
+        expect(new Set(SHARING.map(([, e]) => e.action)).size).toBe(17);
     });
 
     it('falls back to the raw action when a role it needs is missing or unknown', () => {

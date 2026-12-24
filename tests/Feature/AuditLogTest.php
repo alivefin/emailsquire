@@ -514,3 +514,10 @@ describe('paging', function () {
             ->and($row['actor_name'])->toBe('Max Manager');
     });
 });
+
+it('shows no api_token action to a limited domain scope', function () {
+    $visible = AuditActions::visibleToDomainScopes();
+
+    expect(array_filter(array_merge(...array_values(AuditActions::GROUPS)), fn (string $a) => str_starts_with($a, 'api_token.')))->toHaveCount(2)
+        ->and(array_filter($visible, fn (string $a) => str_starts_with($a, 'api_token.')))->toBe([]);
+});
