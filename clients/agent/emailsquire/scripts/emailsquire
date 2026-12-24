@@ -257,7 +257,7 @@ get() {
 }
 
 write() {
-    local json body=(--data-raw '')
+    local json same body=(--data-raw '')
     case "${1-}" in
         POST | PUT | PATCH | DELETE) ;;
         *) misuse 'emailsquire write <POST|PUT|PATCH|DELETE> <path> [json]' ;;
@@ -265,6 +265,13 @@ write() {
     [[ $# -eq 2 || $# -eq 3 ]] || misuse 'emailsquire write <POST|PUT|PATCH|DELETE> <path> [json]'
     check_path "$2"
     if [[ $# -eq 3 ]]; then
+        # jq puts U+FFFD in place of bytes that are not UTF-8 and of half a surrogate pair (\udc00), and the server
+        # would store that. So the argument must come through jq as it is, and have only whole pairs.
+        # shellcheck disable=SC2016 # jq's variable
+        same="$(jq -jn --arg json "$3" '$json
+            | if [scan("\\\\(?:u[Dd][89ABab]..\\\\u[Dd][C-Fc-f]|u[Dd][89A-Fa-f]|.)")] | any(length == 4) then error("half a pair") else . + "." end' 2> /dev/null)" \
+            && [[ "$same" == "$3." ]] \
+            || misuse 'the last argument must be valid UTF-8, without half of a surrogate pair such as \udc00.'
         # jq also takes what is not quite JSON (01, a byte order mark), and the server would read that as an empty
         # body. So what jq made of it is sent, not the argument itself.
         json="$(printf '%s' "$3" | jq -cs "$functions"' one | if type == "object" then . else error("no object") end' 2> /dev/null)" \

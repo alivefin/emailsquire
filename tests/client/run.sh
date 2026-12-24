@@ -230,6 +230,28 @@ for json in '{"a":01}' '{"a":.5}' '{"a":+1}' '{"a":1.}' '{"a":-01}' $'\xef\xbb\x
     if [ "$code" -eq 2 ]; then sent_nothing; else exits 0; sent .valid; fi
 done
 
+test_case 'write refuses text that would arrive damaged'
+# jq puts U+FFFD in place of a byte that is not UTF-8 and of half a surrogate pair.
+replacement=$'\xef\xbf\xbd'
+for json in $'{"a":"Anna \xff"}' $'{"a":"\xe4iti"}' $'{"a":"\xc3"}' $'{"a":"\xe2\x82"}' $'{"a":"\xc0\xaf"}' $'{"a":"\xed\xa0\x80"}' $'{"a":"\xf4\x90\x80\x80"}' \
+    $'{"\xff":1}' "{\"a\":\"$replacement\""$',"b":"\xff"}' $'{"a":"\xff'"$replacement\"}" \
+    '{"a":"\ud800"}' '{"a":"\udc00"}' '{"a":"\uDBFFx"}' '{"a":"\uDfFf"}' '{"a":"\ud83d\ud83d\ude00"}' '{"a":"\ud83d\n\ude00"}' '{"a":"\ude00\ud83d"}' \
+    '{"a":"\ud83d\\\ude00"}' '{"a":"\\\udc00"}' '{"\udc00":1}' '{"a":{"b":["\udc00"]}}' "{\"a\":\"$replacement\\udc00\"}" '{"a":"\ufffd\udc00"}'; do
+    run write PATCH domains/example.org/mailboxes/anna "$json"
+    refused
+    complained 'UTF-8'
+done
+
+test_case 'write sends text that only looks damaged'
+long="$(printf 'xä€😀%.0s' $(seq 3000))"
+for json in "{\"a\":\"$replacement\"}" '{"a":"\ufffd"}' '{"a":"\ud83d\ude00\uD83D\uDE00"}' '{"a":"\\udc00 \\\\ud800"}' '{"a":"\\\ud83d\ude00"}' '{"a":"\ud7ff\ue000"}' \
+    "{\"a\":\"$long\"}"$'\n\n'; do
+    run write PATCH domains/example.org/mailboxes/anna "$json"
+    exits 0
+    sent .valid
+    is "$(jq -S '.body | fromjson' "$work/stub/requests")" "$(printf '%s' "$json" | jq -S .)"
+done
+
 test_case 'write refuses what is not a known method'
 for method in GET HEAD OPTIONS TRACE post Put '' ' POST' 'POST ' $'POST\n' '*' '-X' PURGE; do
     run write "$method" domains '{}'
@@ -390,6 +412,17 @@ test_case 'a problem that repeats the token'
 answer 500 "{\"code\":\"server_error\",\"detail\":\"No $token here.\"}" "${problem[@]}"
 run get domains
 is "$(cat "$work/err")" 'server_error: No [token] here.'
+
+test_case 'a token where the message is cut'
+# Cut first, the message would end in the middle of the token, and that part would no longer look like one.
+for before_it in 940 960 975; do
+    answer 500 "{\"code\":\"server_error\",\"detail\":\"$(printf 'x%.0s' $(seq "$before_it"))$token$(printf 'y%.0s' $(seq 100))\"}" "${problem[@]}"
+    run get domains
+    exits 1
+    complained 'x[token]y'
+    is "$(wc -c < "$work/err" | tr -d ' ')" 1001
+    if grep -qF esq_ "$work/err"; then bad 'a part of the token was printed'; else ok; fi
+done
 
 test_case 'the server is not there'
 save "url=http://127.0.0.1:1" "token=$token"
