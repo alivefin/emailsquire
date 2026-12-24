@@ -101,6 +101,25 @@ it('accepts symlinks, whatever mode tar shows for them', function () {
     expect($code)->toBe(0, $err);
 });
 
+it('has no agent client in the release: it belongs on the computer of whoever uses the API', function () {
+    $tree = sys_get_temp_dir().'/release-tree-'.bin2hex(random_bytes(8));
+    $files = new Filesystem;
+    // With vendor/ and public/build/ given, build-release.sh runs neither Composer nor npm.
+    $files->makeDirectory($tree.'/built/vendor', 0755, true);
+    $files->makeDirectory($tree.'/built/public/build', 0755, true);
+    file_put_contents($tree.'/built/vendor/autoload.php', '<?php');
+    file_put_contents($tree.'/built/public/build/manifest.json', '{}');
+
+    try {
+        (new Process(['bash', base_path('scripts/build-release.sh'), $tree.'/out', 'HEAD', $tree.'/built'], timeout: 120))->mustRun();
+        $entries = (new Process(['tar', '-tzf', $files->glob($tree.'/out/*.tar.gz')[0]]))->mustRun()->getOutput();
+    } finally {
+        $files->deleteDirectory($tree);
+    }
+
+    expect($entries)->toContain('./artisan')->not->toContain('./clients/');
+});
+
 it('refuses a release that breaks one rule', function (array $change, string $message) {
     [$code, , $err] = verifyReleaseArchive($change);
 

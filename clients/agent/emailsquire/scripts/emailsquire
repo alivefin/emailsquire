@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# The command-line client for EmailSquire's token API; `emailsquire help` shows its commands.
+# Needs curl and jq, and runs in Bash 3.2 (macOS) and newer.
+#
+# It keeps a token and is run by AI agents, with text that may come from anywhere. So:
+# - The token is only in the credentials file, in this process and on curl's stdin: never in an argument,
+#   the environment of another program or a message.
+# - What an argument may contain is listed, and anything else is refused before a request is sent.
+
+# The caller's environment can turn on shell options. Tracing would print the token, and allexport would hand it
+# to every program. A variable that came from the environment also stays exported when it gets a new value.
+set +x +v +a
+shopt -u nocasematch
+unset URL TOKEN LINE
+set -euo pipefail
+umask 077
+LC_ALL=C # [a-z] is exactly these letters
+
+usage() {
+    cat << 'END'
+Usage:
+  emailsquire login                                  save the server's address and an API token (run it yourself)
+  emailsquire self                                   what the token may do, and until when
+  emailsquire get <path> [key=value...]              read; can only send GET
+  emailsquire write <POST|PUT|PATCH|DELETE> <path> [json]
+                                                     change something
+  emailsquire logout                                 delete the saved token from this computer
+  emailsquire help                                   this text
+
+Examples:
+  emailsquire get domains/example.org/mailboxes q=anna
+  emailsquire write PUT domains/example.org/forwarding/sales '{"targets":["anna@example.org"]}'
+
+A path is relative to the token API and has no query. Percent-encode characters other than letters, digits and
+/._~@+=&'- in it. An encoded dot, slash, backslash or control character is refused.
+The answer is JSON on stdout. An error is "<code>: <detail>" on stderr.
+Exit status: 0 done, 1 the request was refused or failed, 2 wrong usage.
+END
+}
+
+# fail CODE DETAIL: the request was refused or failed, or there is no usable token.
+fail() {
+    printf '%s: %s\n' "$1" "$2" >&2
+    exit 1
+}
+# misuse DETAIL: wrong usage. Never repeats an argument, which could be a token or steer the terminal.
+misuse() {
+    printf 'usage: %s\n' "$1" >&2
+    exit 2
+}
+
+DIR="${EMAILSQUIRE_CONFIG_DIR:-${HOME:-}/.config/emailsquire}"
+DIR="${DIR%/}"
+FILE="$DIR/credentials"
+SCRATCH='' # a folder for one request's answer
+NEW=''     # the new credentials file, until it gets its name
+STTY=''    # the terminal's settings from before the token was asked for
+
+cleanup() {
+    if [[ -n "$STTY" ]]; then stty "$STTY" || true; fi
+    if [[ -n "$NEW" ]]; then rm -f "$NEW"; fi
+    if [[ -n "$SCRATCH" ]]; then rm -rf "$SCRATCH"; fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+need_programs() {
+    local program
+    for program in curl jq; do
+        command -v "$program" > /dev/null || misuse "this client needs $program, which is not installed."
+    done
+}
+
+# ---------------------------------------------------------------------------------------------------
+# What may be sent
+
+# The address must be https://host[:port], with http only for this computer. Sets URL.
+check_url() {
+    local pattern='^https?://([a-z0-9]([a-z0-9.-]*[a-z0-9])?)(:[0-9]{1,5})?$'
+    URL="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    URL="${URL%/}"
+    [[ "$URL" =~ $pattern ]] || return 1
+    [[ "$URL" == https://* || "${BASH_REMATCH[1]}" == localhost || "${BASH_REMATCH[1]}" == 127.0.0.1 ]]
+}
+
+# As ApiTokens::create() makes them. Nothing in it can end the quoted string in curl's configuration.
+check_token() {
+    local pattern='^esq_[A-Za-z0-9_-]{43}$'
+    [[ "$1" =~ $pattern ]]
+}
+
+# Refuses what could lead out of the token API, also after decoding it once or twice, and what curl would rewrite.
+check_path() {
+    local allowed="A-Za-z0-9/._~@%+=&'-"
+    local encoded='^([^%]|%[0-9A-Fa-f]{2})*$'
+    # A dot, slash, backslash or control character, or a percent sign that starts another encoded character.
+    local hidden='%(2[EeFf]|5[Cc]|[01][0-9A-Fa-f]|7[Ff]|25[0-9A-Fa-f]{2})'
+    # shellcheck disable=SC2254 # $allowed is a list for the brackets
+    case "/$1/" in
+        *//* | */./* | *..* | *[!$allowed]*) ;;
+        *) if [[ "$1" =~ $encoded && ! "$1" =~ $hidden ]]; then return; fi ;;
+    esac
+    misuse "the path must be like domains/example.org/mailboxes, without '..'. \"emailsquire help\" says what to percent-encode."
+}
+
+# ---------------------------------------------------------------------------------------------------
+# The credentials file: two lines, url=... and token=...
+
+# mine PATH TEST...: PATH itself, not what it links to, belongs to this user and passes find's tests.
+mine() { [[ -n "$(find "$1" -prune -user "$(id -u)" "${@:2}" 2> /dev/null)" ]]; }
+
+load_credentials() {
+    [[ -e "$FILE" || -L "$FILE" ]] || fail not_logged_in 'no token is saved. A person must run "emailsquire login" in a terminal.'
+    mine "$FILE" -type f -perm 600 \
+        || fail credentials_unsafe 'the credentials file must be a regular file of yours with mode 0600. Run "emailsquire login" again.'
+    # It is read as text and never run.
+    if ! { IFS= read -r URL && IFS= read -r TOKEN && ! IFS= read -r LINE; } < "$FILE" || [[ -n "$LINE" ]] \
+        || [[ "$URL" != url=* || "$TOKEN" != token=* ]] || ! check_url "${URL#url=}" || ! check_token "${TOKEN#token=}"; then
+        fail credentials_invalid 'the credentials file is damaged. Run "emailsquire login" again.'
+    fi
+    TOKEN="${TOKEN#token=}"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Requests
+
+# For text from the server or curl: control characters and those that change the direction of text become spaces.
+clean='def clean: explode | map(if . < 32 or (. >= 127 and . < 160) or . == 8206 or . == 8207
+    or (. >= 8232 and . <= 8238) or (. >= 8294 and . <= 8297) then 32 else . end) | implode;'
+
+# request PATH CURL_OPTION...: sends one request and prints the JSON of the answer as it is.
+request() {
+    local answer status text wait error='' code=0 direct=()
+    SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/emailsquire.XXXXXX")"
+    : > "$SCRATCH/body"
+    # Without TLS the token must not leave this computer, not even to a proxy.
+    if [[ "$URL" == http://* ]]; then direct=(--noproxy '*'); fi
+    # -q must be first: it keeps curl from reading the user's .curlrc. printf is part of Bash, so no other program
+    # gets the token as an argument, and a here-document would write it to a file.
+    answer="$(printf 'header = "X-EmailSquire-Token: %s"\n' "$TOKEN" \
+        | curl -q --config - --silent --show-error --globoff --path-as-is --proto "=${URL%%:*}" ${direct[@]+"${direct[@]}"} \
+            --connect-timeout 10 --max-time 60 --header 'Accept: application/json' \
+            --dump-header "$SCRATCH/headers" --output "$SCRATCH/body" --write-out '%{http_code} %{content_type}' \
+            "${@:2}" "$URL/api/v1/token/$1" 2> "$SCRATCH/error")" || code=$?
+    if [[ "$code" -ne 0 ]]; then
+        text="$(jq -Rrs "$clean"' clean | sub(" +$"; "")' "$SCRATCH/error")"
+        if [[ "$2" != --get ]]; then text="$text. The change may have been made all the same: look before you try again."; fi
+        fail connection_failed "$text"
+    fi
+
+    status="${answer%% *}"
+    text="the server answered $status and did not say why."
+    case "$status" in
+        204) return ;;
+        2??)
+            if jq -es 'length == 1' "$SCRATCH/body" > /dev/null 2>&1; then
+                cat "$SCRATCH/body"
+                return
+            fi
+            text='the answer is not JSON. Is the address right?'
+            ;;
+        3??) text='the server answered with a redirect, which is not followed. Is the address right?' ;;
+    esac
+    if [[ "${answer#* }" == application/problem+json* ]]; then
+        # shellcheck disable=SC2016 # jq's variables
+        error="$(jq -r --arg code "http_$status" --arg text "$text" "$clean"'
+            (if (.code | type) == "string" and (.code | test("\\A[a-z0-9_]+\\z")) then .code else $code end) as $code
+            | (if (.detail | type) == "string" then .detail else
+                [(.title | strings), (.errors | objects | to_entries[]
+                    | "\(.key): \([.value | if type == "array" then .[] else . end | tostring] | join(" "))")] | join(" ")
+            end) as $detail
+            | "\($code): \(if $detail == "" then $text else $detail end)" | clean' "$SCRATCH/body" 2> /dev/null)" || error=''
+    fi
+    if [[ -z "$error" ]]; then error="http_$status: $text"; fi
+    wait="$(sed -n 's/^[Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]: *\([0-9][0-9]*\).*/\1/p' "$SCRATCH/headers" | tail -n 1)"
+    if [[ -n "$wait" ]]; then error="$error Try again in $wait seconds."; fi
+    printf '%s\n' "${error//"$TOKEN"/[token]}" >&2
+    exit 1
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Commands
+
+# read_line [-s]: the next line of stdin that is not blank, without the space around it, or nothing. Sets LINE.
+read_line() {
+    local more=yes
+    LINE=''
+    while [[ -z "$LINE" && "$more" == yes ]]; do
+        IFS= read -r "$@" LINE || more=no
+        LINE="${LINE#"${LINE%%[![:space:]]*}"}"
+        LINE="${LINE%"${LINE##*[![:space:]]}"}"
+    done
+}
+
+login() {
+    local asks=no
+    if [[ -t 0 ]]; then asks=yes; fi
+    # The token is for a person to type, not for an agent to pass on. The tests set the folder.
+    if [[ "$asks" == no && -z "${EMAILSQUIRE_CONFIG_DIR:-}" ]]; then misuse 'login must be run by a person, in a terminal.'; fi
+    if [[ -e "$DIR" || -L "$DIR" ]] && ! mine "$DIR" -type d; then
+        fail credentials_unsafe "the folder of the credentials file must be a real folder of yours, not a link."
+    fi
+    if [[ -e "$FILE" || -L "$FILE" ]] && ! mine "$FILE" -type f; then
+        fail credentials_unsafe 'the credentials file is a link or not yours. Remove it first.'
+    fi
+
+    if [[ "$asks" == yes ]]; then printf 'Address of the console, such as https://admin.example.org: ' >&2; fi
+    read_line
+    check_url "$LINE" \
+        || misuse 'the address must be https://host or https://host:port, without a path. http:// is only for localhost and 127.0.0.1.'
+    if [[ "$asks" == yes ]]; then
+        printf 'API token, from your profile in the console (it is not shown): ' >&2
+        STTY="$(stty -g)"
+    fi
+    read_line -s
+    if [[ "$asks" == yes ]]; then printf '\n' >&2; fi
+    check_token "$LINE" || misuse 'that is not an API token: one is esq_ and 43 letters, digits, - or _.'
+    TOKEN="$LINE"
+    request self --get > /dev/null
+
+    mkdir -p "$DIR"
+    chmod 700 "$DIR"
+    NEW="$(mktemp "$DIR/.credentials.XXXXXX")" # mode 0600 from the start
+    printf 'url=%s\ntoken=%s\n' "$URL" "$TOKEN" > "$NEW"
+    mv -f "$NEW" "$FILE"
+    NEW=''
+    printf 'The token works and is saved. "emailsquire self" shows what it may do.\n'
+}
+
+logout() {
+    # The second is what a login that was killed can leave behind.
+    rm -f "$FILE" "$DIR"/.credentials.*
+    printf 'No token is saved on this computer now. It still works until you revoke it in the console, on your profile page.\n'
+}
+
+get() {
+    local path="${1-}" pattern='^[A-Za-z0-9_-]+=' argument query=()
+    [[ $# -ge 1 ]] || misuse 'emailsquire get <path> [key=value...]'
+    check_path "$path"
+    for argument in "${@:2}"; do
+        # Without a = that comes first, curl would read a file for name@file.
+        [[ "$argument" =~ $pattern ]] || misuse 'everything after the path must be key=value, with letters, digits, - and _ in the key.'
+        query+=(--data-urlencode "$argument")
+    done
+    load_credentials
+    request "$path" --get ${query[@]+"${query[@]}"}
+}
+
+write() {
+    local body=(--data-raw '')
+    case "${1-}" in
+        POST | PUT | PATCH | DELETE) ;;
+        *) misuse 'emailsquire write <POST|PUT|PATCH|DELETE> <path> [json]' ;;
+    esac
+    [[ $# -eq 2 || $# -eq 3 ]] || misuse 'emailsquire write <POST|PUT|PATCH|DELETE> <path> [json]'
+    check_path "$2"
+    if [[ $# -eq 3 ]]; then
+        # jq also takes nan, which is not JSON.
+        printf '%s' "$3" | jq -es 'length == 1 and (.[0] | type) == "object" and ([.. | numbers | select(isnan)] == [])' \
+            > /dev/null 2>&1 || misuse 'the last argument must be one JSON object.'
+        # --data-raw, because --data would read a file for a value that starts with @.
+        body=(--header 'Content-Type: application/json' --data-raw "$3")
+    fi
+    load_credentials
+    request "$2" --request "$1" "${body[@]}"
+}
+
+COMMAND="${1-}"
+if [[ $# -gt 0 ]]; then shift; fi
+case "$COMMAND" in
+    help | --help | -h) usage ;;
+    '')
+        usage >&2
+        exit 2
+        ;;
+    login | self | get | write | logout)
+        [[ "$DIR" == /* ]] || misuse 'EMAILSQUIRE_CONFIG_DIR must be a path that starts with /.'
+        case "$COMMAND" in login | self | logout) [[ $# -eq 0 ]] || misuse "$COMMAND takes no arguments." ;; esac
+        if [[ "$COMMAND" != logout ]]; then need_programs; fi
+        case "$COMMAND" in
+            self) get self ;;
+            *) "$COMMAND" "$@" ;;
+        esac
+        ;;
+    *) misuse 'unknown command. "emailsquire help" lists them.' ;;
+esac
