@@ -1,7 +1,9 @@
 <?php
 
 use App\MailServer\GuideSchema;
+use App\MailServer\Models\Domain;
 use App\MailServer\Repositories\DomainRepository;
+use App\Models\ApiTokenDomain;
 use App\Models\AuditEntry;
 use App\Models\DisabledMailbox;
 use App\Models\DomainGrant;
@@ -21,6 +23,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Tests\Support\GuideFixture;
+use Tests\Support\TokenRoutes;
 
 function domainAdmin(): User
 {
@@ -214,6 +217,55 @@ it('deleting a domain removes its grants and keeps the other domains\' grants', 
     $this->deleteJson('/api/v1/domains/example.org', ['confirm_name' => 'example.org'])->assertNoContent();
 
     expect(DomainGrant::query()->pluck('domain_name')->all())->toBe(['keep.example']);
+});
+
+it('deleting a domain takes it from the API tokens limited to it, so the same id and name later give them nothing', function () {
+    GuideFixture::load('trixie');
+    config(['emailsquire.api_tokens' => 'everyone', 'emailsquire.require_two_factor' => 'off']);
+    $admin = domainAdmin();
+    guide('virtual_domains')->insert(['id' => 11, 'name' => 'keep.example']);
+    $only = TokenRoutes::token($admin, ['read'], [10]);
+    $both = TokenRoutes::token($admin, ['read'], [10, 11]);
+    withToken($only, 'GET', 'self')->assertOk()->assertJsonPath('domains', ['example.org']);
+    $this->actingAs($admin);
+    confirmStepUp();
+    Http::fake();
+
+    $this->deleteJson('/api/v1/domains/example.org', ['confirm_name' => 'example.org'])->assertNoContent();
+
+    expect(ApiTokenDomain::query()->pluck('domain_name')->all())->toBe(['keep.example']);
+
+    guide('virtual_domains')->insert(['id' => 10, 'name' => 'example.org']);
+    withToken($only, 'GET', 'self')->assertOk()->assertJsonPath('domains', []);
+    withToken($only, 'GET', 'domains')->assertOk()->assertJsonPath('data', []);
+    withToken($only, 'GET', 'domains/names')->assertOk()->assertJsonPath('data', []);
+    withToken($only, 'GET', 'addresses')->assertOk()->assertJsonPath('data', []);
+    withToken($only, 'GET', 'domains/example.org/mailboxes')->assertNotFound();
+    withToken($only, 'GET', 'domains/keep.example/mailboxes')->assertNotFound();
+    withToken($both, 'GET', 'self')->assertOk()->assertJsonPath('domains', ['keep.example']);
+    withToken($both, 'GET', 'domains/example.org/mailboxes')->assertNotFound();
+    withToken($both, 'GET', 'domains/keep.example/mailboxes')->assertOk();
+});
+
+it('keeps the domains of API tokens when the delete is rolled back', function () {
+    GuideFixture::load('trixie');
+    config(['emailsquire.api_tokens' => 'everyone']);
+    $admin = domainAdmin();
+    TokenRoutes::token($admin, ['read'], [10]);
+    Http::fake();
+    $removed = false;
+    Event::listen(QueryExecuted::class, function (QueryExecuted $q) use (&$removed) {
+        if (str_starts_with($q->sql, 'delete from `api_token_domains`')) {
+            $removed = true;
+            throw new RuntimeException('no delete');
+        }
+    });
+
+    expect(fn () => app(DomainRepository::class)->delete(Domain::query()->findOrFail(10)))->toThrow(RuntimeException::class, 'no delete');
+
+    expect($removed)->toBeTrue()
+        ->and(guide('virtual_domains')->where('id', 10)->exists())->toBeTrue()
+        ->and(ApiTokenDomain::query()->pluck('domain_name')->all())->toBe(['example.org']);
 });
 
 it('deleting removes forwarding from other domains into the deleted domain and counts it', function (string $fixture) {
