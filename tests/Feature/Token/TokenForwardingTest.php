@@ -1,14 +1,18 @@
 <?php
 
 use App\MailServer\GuideSchema;
+use App\MailServer\Models\Mailbox;
+use App\MailServer\Repositories\MailboxRepository;
 use App\Models\AuditEntry;
 use App\Models\BlockedAddress;
+use App\Models\DisabledMailbox;
 use App\Models\User;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Events\TransactionBeginning;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
 use Tests\Support\AuthorizationMatrix as Matrix;
 use Tests\Support\TokenRoutes;
 
@@ -165,6 +169,30 @@ test('the forwarding of a mailbox is refused, whatever else is wrong with the re
         ->and($send('John')->assertForbidden()->getContent())->toBe($first->getContent())
         ->and(tfState())->toBe($before);
 })->with('mailbox source requests');
+
+test('a disabled mailbox and one stored in mixed case are mailboxes too', function (string $method, array $body, string $stored, bool $disabled, array $locals) {
+    $id = DB::table(GuideSchema::table('virtual_users'))->insertGetId(['domain_id' => Matrix::A_ID, 'email' => $stored, 'password' => '{BLF-CRYPT}x', 'quota' => 0]);
+    if ($disabled) {
+        Http::fake();
+        app(MailboxRepository::class)->disable(Mailbox::query()->findOrFail($id));
+        expect(DisabledMailbox::query()->where('mailbox_email', $stored)->exists())->toBeTrue();
+    }
+    foreach ([false, true] as $forwards) {
+        if ($forwards) {
+            seedForwarding(strtolower($stored), ['jack@a.org', $stored]);
+        }
+        $before = tfState();
+        foreach ($locals as $local) {
+            withToken($this->plain, $method, "domains/a.org/forwarding/{$local}", $body)
+                ->assertForbidden()->assertJsonPath('code', 'forwarding_sensitive');
+            expect(tfState())->toBe($before, $local);
+        }
+    }
+})->with('mailbox source requests')->with([
+    'disabled' => ['anna@a.org', true, ['anna', 'Anna']],
+    'mixed case' => ['Anna@A.org', false, ['anna', 'Anna']],
+    'mixed case and disabled' => ['Anna@A.org', true, ['anna', 'Anna']],
+]);
 
 test('with forwarding:sensitive a token forwards anywhere, a mailbox’s mail too, by the console’s rules', function () {
     $put = fn (string $local, array $body) => withToken($this->sensitive, 'PUT', "domains/a.org/forwarding/{$local}", $body);
