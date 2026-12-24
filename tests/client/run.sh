@@ -102,12 +102,15 @@ problem=(Content-Type application/problem+json)
 
 # run ARGUMENT...: runs the client. What it is given on stdin comes from $input.
 input=''
-run() {
+run() { run_with "$BASH" "$@"; }
+# run_with SHELL ARGUMENT...: the same with another command, given as words, to start the client.
+run_with() {
     before="$(grep -c '^call: ' "$CALLS" || true)"
     : > "$work/stub/requests"
     code=0
     printf '%s' "$input" > "$work/in"
-    "$BASH" "$client" "$@" < "$work/in" > "$work/out" 2> "$work/err" || code=$?
+    # shellcheck disable=SC2086 # its words
+    $1 "$client" "${@:2}" < "$work/in" > "$work/out" 2> "$work/err" || code=$?
     cat "$work/out" "$work/err" >> "$work/printed"
 }
 exits() { if [ "$code" -eq "$1" ]; then ok; else bad "exit code $code instead of $1"; fi; }
@@ -176,7 +179,7 @@ if cmp -s "$work/expected" "$work/out"; then ok; else bad 'stdout differs from t
 
 test_case 'the client can be started directly'
 code=0
-"$client" self > "$work/out" 2> "$work/err" || code=$?
+"$client" get domains > "$work/out" 2> "$work/err" || code=$?
 exits 0
 printed '{"ok": true}'
 
@@ -204,16 +207,27 @@ done
 # Writing
 
 test_case 'write sends the method and the body'
-body='{"targets": ["anna@example.org", "@/etc/hosts"], "n": 12345678901234567890}'
+body='{"targets": ["@/etc/hosts", "ä\u00e4\ud83d\ude00\"\\\n\u0000%20 $(id)"], "n": {"a": [1, 2.5, -3e2, {}, [], null, false]}}'
 for method in POST PUT PATCH DELETE; do
     run write "$method" domains/example.org/forwarding/sales "$body"
     exits 0
     printed '{"ok": true}'
     sent ".method == \"$method\"" ".path == \"$api/domains/example.org/forwarding/sales\"" '.type == "application/json"' ".token == \"$token\""
-    is "$(jq -r .body "$work/stub/requests")" "$body"
+    sent .valid
+    is "$(jq -S '.body | fromjson' "$work/stub/requests")" "$(printf '%s' "$body" | jq -S .)"
     run write "$method" blocked-addresses/spam@example.net
     exits 0
     sent ".method == \"$method\"" '.body == ""'
+done
+
+run write PATCH domains/example.org/settings '{}'
+sent '.body == "{}"' .valid
+
+test_case 'write sends nothing that only jq takes for JSON'
+for json in '{"a":01}' '{"a":.5}' '{"a":+1}' '{"a":1.}' '{"a":-01}' $'\xef\xbb\xbf{"a":1}' $'{"a":"\xff"}' $'{"a":"x\ny"}' $'{"a":"\t"}' \
+    '{"a":"\ud800"}' $'{"a":"\x7f"}' '{"a":1,}' '{"a":1E+2}'; do
+    run write PATCH domains/example.org/settings "$json"
+    if [ "$code" -eq 2 ]; then sent_nothing; else exits 0; sent .valid; fi
 done
 
 test_case 'write refuses what is not a known method'
@@ -223,7 +237,8 @@ for method in GET HEAD OPTIONS TRACE post Put '' ' POST' 'POST ' $'POST\n' '*' '
 done
 
 test_case 'write refuses what is not one JSON object'
-for json in '' ' ' '{' '{"a":1} {"b":2}' '{"a":1}{' '@/etc/hosts' '@-' '-' 'targets=x' "{'a': 1}" '[]' '"x"' 1 null true '{"a": nan}'; do
+for json in '' ' ' '{' '{"a":1} {"b":2}' '{"a":1}{' '@/etc/hosts' '@-' '-' 'targets=x' "{'a': 1}" '[]' '"x"' 1 null true '{"a": nan}' \
+    '{"a": [NaN]}' '{"a": Infinity}' '{"a": {"b": -Infinity}}' '{"a": 1e999}'; do
     run write PUT domains/example.org/forwarding/sales "$json"
     refused
 done
@@ -242,9 +257,31 @@ exits 1
 printed ''
 complained 'http_200: '
 if grep -q hotel "$work/err"; then bad 'the body was printed'; else ok; fi
-answer 200 ''
+for json in '' nan '{"a":Infinity}' '{} {}' '{'; do
+    answer 200 "$json"
+    run get domains
+    exits 1
+    printed ''
+    complained 'http_200: '
+done
+
+test_case 'an answer without end'
+for size in 11000000 3000000; do
+    # Without a Content-Length, so that curl has to count.
+    printf '{"status": 422, "size": %s, "body": "{\\"code\\":\\"too_long\\",\\"detail\\":\\"", "headers": {"Content-Type": "application/problem+json"}}' \
+        "$size" > "$work/stub/answer.json"
+    run get domains
+    exits 1
+    if [ "$(wc -c < "$work/err")" -lt 1200 ]; then ok; else bad 'the message is too long'; fi
+    if [ "$size" -gt 10485760 ]; then complained 'connection_failed: '; else complained 'http_422: '; fi
+done
+
+test_case 'a long detail is cut'
+answer 422 "{\"code\":\"too_long\",\"detail\":\"$(printf 'ä%.0s' $(seq 5000))\"}" "${problem[@]}"
 run get domains
 exits 1
+complained 'too_long: ää'
+if [ "$(wc -c < "$work/err")" -lt 2100 ] && jq -Rse 'contains("\ufffd") | not' "$work/err" > /dev/null; then ok; else bad 'not cut, or in the middle of a letter'; fi
 
 # ---------------------------------------------------------------------------------------------------
 # Errors
@@ -285,13 +322,34 @@ for type in text/html application/json; do
     complained 'http_500: '
     if grep -q secret "$work/err"; then bad 'the body was printed'; else ok; fi
 done
-for json in '' 'not json' '[]' '"x"' '{}' '{"code":["x"],"detail":{"a":1},"errors":7}' '{"code":"No Code\n"}' '{"errors":{"a":{"b":1}}}'; do
+for json in '' 'not json' '{"code":"a","detail":"b"}{"code":"c","detail":"d"}' '{"code":"a","detail":nan}' '[]' '"x"' '{}' '{"code":["x"],"detail":{"a":1},"errors":7}' '{"code":"No Code\n"}' '{"errors":{"a":{"b":1}}}'; do
     answer 500 "$json" "${problem[@]}"
     run get domains
     exits 1
     complained 'http_500: '
     is "$(wc -l < "$work/err" | tr -d ' ')" 1
 done
+
+test_case 'the type of a problem in capitals'
+answer 403 '{"code":"token_ability","detail":"No."}' Content-Type 'Application/Problem+JSON; charset=utf-8'
+run get domains
+is "$(cat "$work/err")" 'token_ability: No.'
+
+test_case 'a write that failed on the server may have changed something'
+for status in 200 500 502 504 403 302; do
+    answer "$status" '<html></html>' Content-Type text/html
+    run write POST domains '{}'
+    exits 1
+    case "$status" in
+        2* | 5*) complained "http_$status: "; complained 'may have been made' ;;
+        *) if grep -q 'may have' "$work/err"; then bad 'warns about a change that was refused'; else ok; fi ;;
+    esac
+    run get domains
+    if grep -q 'may have' "$work/err"; then bad 'a read warns about a change'; else ok; fi
+done
+answer 500 '{"code":"server_error","detail":"Oops."}' "${problem[@]}"
+run write POST domains '{}'
+complained 'server_error: Oops. The change may have been made'
 
 test_case 'a redirect is not followed'
 for status in 301 302 307 308; do
@@ -317,10 +375,16 @@ run get domains
 complained 'Try again in 5 seconds.'
 
 test_case 'text from the server cannot steer the terminal'
-answer 422 '{"code":"bad_\u001b[31m","detail":"a\u001b]0;x\u0007b\nc\rd\u009be\u202ef\u007fg ä"}' "${problem[@]}"
+answer 422 '{"code":"bad_\u001b[31m","detail":"a\u001b]0;x\u0007b\nc\rd\u009be\u202ef\u007fg\u061ch ä"}' "${problem[@]}"
 run get domains
 exits 1
-is "$(cat "$work/err")" 'http_422: a ]0;x b c d e f g ä'
+is "$(cat "$work/err")" 'http_422: a ]0;x b c d e f g h ä'
+
+test_case 'headers that are not UTF-8'
+answer 500 '{"code":"server_error","detail":"Oops."}' Content-Type 'application/problem+json; x=%FF' X-Other '%FF%FE' Retry-After 5
+run_with "env -u LC_ALL LANG=en_US.UTF-8 $BASH" get domains
+exits 1
+is "$(cat "$work/err")" 'server_error: Oops. Try again in 5 seconds.'
 
 test_case 'a problem that repeats the token'
 answer 500 "{\"code\":\"server_error\",\"detail\":\"No $token here.\"}" "${problem[@]}"
@@ -359,24 +423,45 @@ names=(REPLY=x)
 while IFS= read -r variable; do names+=("$variable=x"); done < <(grep -oE '[A-Za-z_]+' "$client" | sort -u \
     | grep -vxE 'PATH|HOME|TMPDIR|LC_ALL|IFS|EMAILSQUIRE_CONFIG_DIR|_')
 printf '%s\n%s\n' "$url" "$token" > "$work/in"
+# The programs that the client starts, each noting its arguments and environment first.
+mkdir "$work/spy"
+for program in cat find id jq mktemp mv chmod mkdir rm sed tail tr; do
+    printf '#!/bin/bash\n{ echo "$0 $*"; env; } >> "%s"\nexec "%s" "$@"\n' "$work/spied" "$(command -v "$program")" > "$work/spy/$program"
+    chmod +x "$work/spy/$program"
+done
 for options in xtrace verbose allexport allexport:xtrace:verbose noglob; do
-    for arguments in 'self' 'get domains q=a' 'write POST domains {}'; do
+    for arguments in 'self' 'get domains q=a' 'write POST domains {}' 'get refused' 'write POST refused'; do
+        rm -f "$work/stub/answer.json"
+        expected=0
+        if [[ "$arguments" == *refused ]]; then
+            expected=1
+            answer 500 "{\"code\":\"server_error\",\"detail\":\"No $token here.\"}" Content-Type "application/problem+json; token=$token" Retry-After 5
+        fi
         code=0
         : > "$work/stub/requests"
         # shellcheck disable=SC2086 # three words
-        env "${names[@]}" SHELLOPTS="$options" "$BASH" "$client" $arguments > "$work/out" 2> "$work/err" || code=$?
+        env "${names[@]}" PATH="$work/spy:$PATH" SHELLOPTS="$options" "$BASH" "$client" $arguments > "$work/out" 2> "$work/err" || code=$?
         cat "$work/out" "$work/err" >> "$work/printed"
-        exits 0
+        exits "$expected"
         sent ".token == \"$token\""
     done
+    rm -f "$work/stub/answer.json"
     code=0
-    env "${names[@]}" SHELLOPTS="$options" "$BASH" "$client" login < "$work/in" > "$work/out" 2> "$work/err" || code=$?
+    env "${names[@]}" PATH="$work/spy:$PATH" SHELLOPTS="$options" "$BASH" "$client" login < "$work/in" > "$work/out" 2> "$work/err" || code=$?
     cat "$work/out" "$work/err" >> "$work/printed"
     exits 0
 done
 
-BASHOPTS=nocasematch run write post domains '{}'
-refused
+
+# Bash 3.2 does not read BASHOPTS, so -O sets the same option there.
+test_case 'a shell that ignores capitals'
+input="$url"$'\n'"ESQ_${token#esq_}"$'\n'
+for shell in "env BASHOPTS=nocasematch $BASH" "$BASH -O nocasematch"; do
+    run_with "$shell" write post domains '{}'
+    refused
+    run_with "$shell" login
+    refused
+done
 
 test_case 'a missing program'
 mkdir "$work/few"
@@ -432,6 +517,25 @@ answer 200 '<html></html>' Content-Type text/html
 run login
 exits 1
 saved "$url" "$other_token"
+
+test_case 'login accepts only what GET /self answers'
+save "url=$url" "token=$other_token"
+for json in '{"ok":true}' '{}' '[]' '"name"' null \
+    '{"name":"L","abilities":["read"],"domains":"all","expires_at":"2027"}' \
+    '{"name":"L","abilities":["read"],"expires_at":"2027","user":{}}' \
+    '{"name":"L","abilities":"read","domains":"all","expires_at":"2027","user":{}}'; do
+    answer 200 "$json"
+    run login
+    exits 1
+    saved "$url" "$other_token"
+done
+answer 204 ''
+run login
+exits 1
+saved "$url" "$other_token"
+answer 200 '{"name":"L","abilities":["read"],"domains":["example.org"],"expires_at":"2027","user":{"name":"A"},"more":1}'
+run login
+exits 0
 
 test_case 'addresses that login refuses'
 for address in http://example.org http://localhost.example.org http://127.0.0.1.example.org http://127.0.0.1@example.org \
@@ -621,10 +725,11 @@ name='the token stays secret'
 : > "$work/err"
 if [ "$(grep -c '^call: ' "$CALLS")" -gt 50 ]; then ok; else bad 'the curl in PATH was not used'; fi
 if grep -qE 'esq_[AB]' "$CALLS"; then bad 'a token is in the arguments or the environment of curl'; else ok; fi
+if grep -qiE 'esq_[ab]' "$work/spied"; then bad 'a token is in the arguments or the environment of a program'; else ok; fi
 if grep -qE 'esq_[AB]' "$work/printed"; then bad 'a token was printed'; else ok; fi
 name='curl has time limits and no globbing'
 calls="$(grep -c '^call: ' "$CALLS")"
-for option in '--connect-timeout [1-9]' '--max-time [1-9]' '--globoff'; do
+for option in '--connect-timeout [1-9]' '--max-time [1-9]' '--globoff' '--max-filesize [1-9]'; do
     is "$(grep -c -e "^call: .* $option" "$CALLS")" "$calls"
 done
 name='nothing is left behind'
