@@ -77,6 +77,10 @@ class StoreApiTokenRequest extends FormRequest
 
     private function checkDomains(Validator $validator): void
     {
+        // A missing, null or empty `domains` already has its message from `required`.
+        if ($validator->errors()->has('domains')) {
+            return;
+        }
         $domains = $this->input('domains');
         if ($domains === 'all') {
             return;
@@ -118,7 +122,7 @@ class StoreApiTokenRequest extends FormRequest
         if (in_array('forwarding:sensitive', $abilities, true) && ! in_array('forwarding', $abilities, true)) {
             $validator->errors()->add('abilities', __('emailsquire.api_tokens.sensitive_needs_forwarding'));
         }
-        if ($this->input('domains') !== 'all' && array_intersect(['domains', 'blocked'], $abilities) !== []) {
+        if (! $validator->errors()->has('domains') && $this->input('domains') !== 'all' && array_intersect(['domains', 'blocked'], $abilities) !== []) {
             $validator->errors()->add('abilities', __('emailsquire.api_tokens.needs_all_domains'));
         }
     }

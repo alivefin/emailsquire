@@ -97,3 +97,15 @@ it('delivers the notice in Finnish to a Finnish user and in English to an Englis
 it('drops the queued notice when the user is deleted before the worker runs', function () {
     expect((new SecurityNotice(User::factory()->make(), 'password_changed', null))->deleteWhenMissingModels)->toBeTrue();
 });
+
+it('renders a notice queued before `detail` existed', function () {
+    $user = User::factory()->create();
+    // What unserialize() builds from an older payload: no constructor, and no `detail` in the data.
+    $old = (new ReflectionClass(SecurityNotice::class))->newInstanceWithoutConstructor();
+    $old->user = $user;
+    $old->kind = 'password_changed';
+    $old->ip = '203.0.113.9';
+    $old->at = CarbonImmutable::now();
+
+    expect($old->locale('en')->render())->toContain('203.0.113.9')->and($old->detail)->toBeNull();
+});

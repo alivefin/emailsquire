@@ -1236,7 +1236,7 @@
         "/me/tokens/{id}": {
             "delete": {
                 "operationId": "apiToken.destroy",
-                "summary": "Revokes one of the user's live tokens. No step-up. 404 for another user's, an unknown or an already revoked one",
+                "summary": "Revokes one of the user's live tokens. No step-up. 404 for another user's, an unknown, an already revoked or an expired one",
                 "tags": [
                     "ApiToken"
                 ],
@@ -1275,7 +1275,7 @@
                         }
                     },
                     "404": {
-                        "description": "Not one of your live tokens (`not_found`): another user's, an unknown or an already revoked one",
+                        "description": "Not one of your live tokens (`not_found`): another user's, an unknown, an already revoked or an expired one",
                         "content": {
                             "application/problem+json": {
                                 "schema": {

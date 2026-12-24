@@ -34,18 +34,25 @@ class SecurityNotice extends Mailable implements ShouldQueue
 
     public CarbonImmutable $at;
 
+    /**
+     * Free text about what changed, such as a token's name; shown escaped, on a line of its own. An
+     * ordinary property with a default, not a promoted one: a notice queued by the previous release
+     * has no `detail` in its payload and must still render after an upgrade.
+     */
+    public ?string $detail = null;
+
     public function __construct(
         public User $user,
         public string $kind,
         public ?string $ip,
         ?CarbonInterface $at = null,
-        /** Free text about what changed, such as a token's name; shown escaped, on a line of its own. */
-        public ?string $detail = null,
+        ?string $detail = null,
     ) {
         if (! in_array($kind, self::KINDS, true)) {
             throw new InvalidArgumentException("Unknown security notice kind '{$kind}'.");
         }
         $this->at = CarbonImmutable::instance($at ?? now());
+        $this->detail = $detail;
     }
 
     public function envelope(): Envelope

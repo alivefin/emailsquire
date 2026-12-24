@@ -50,7 +50,7 @@ class ApiTokenController extends Controller
             ->header('Cache-Control', 'no-store');
     }
 
-    /** Revokes one of the user's live tokens. No step-up. 404 for another user's, an unknown or an already revoked one. */
+    /** Revokes one of the user's live tokens. No step-up. 404 for another user's, an unknown, an already revoked or an expired one. */
     public function destroy(Request $request, ApiTokens $tokens, int $id): Response
     {
         $tokens->revoke($this->live($this->user($request))->findOrFail($id));

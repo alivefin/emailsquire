@@ -2,6 +2,7 @@
 
 use App\Auth\ApiTokens;
 use App\Mail\SecurityNotice;
+use App\MailServer\GuideSchema;
 use App\MailServer\Models\Domain;
 use App\Models\ApiToken;
 use App\Models\AuditEntry;
@@ -216,8 +217,50 @@ test('validates the shape of domains', function (mixed $domains) {
     'other string' => ['everything'],
     'not names' => [[1, 2]],
     'duplicates' => [['example.org', 'EXAMPLE.org']],
-    'too many' => [fn () => array_map(fn (int $i) => "d{$i}.example.org", range(1, 201))],
 ]);
+
+/** Adds $count guide domains named d1.example.test … and answers their names. */
+function atrManyDomains(int $count): array
+{
+    GuideFixture::load('trixie');
+    $names = array_map(fn (int $i) => "d{$i}.example.test", range(1, $count));
+    foreach ($names as $name) {
+        DB::table(GuideSchema::table('virtual_domains'))->insert(['name' => $name]);
+    }
+
+    return $names;
+}
+
+test('201 existing domains are refused and exactly 200 are accepted', function () {
+    $names = atrManyDomains(201);
+    $this->actingAs($this->admin);
+
+    atrCreate(['abilities' => ['forwarding'], 'domains' => $names])->assertStatus(422)->assertJsonValidationErrors('domains', 'errors');
+    expect(ApiToken::query()->count())->toBe(0);
+
+    $created = atrCreate(['abilities' => ['forwarding'], 'domains' => array_slice($names, 0, 200)])->assertCreated();
+    expect($created->json('api_token.domains'))->toHaveCount(200);
+});
+
+test('a missing, null or empty domains list gets one message, also with domains or blocked asked for', function (mixed $domains, array $abilities) {
+    GuideFixture::load('trixie');
+    $this->actingAs($this->admin);
+    $body = atrBody(['abilities' => $abilities]);
+    if ($domains === 'absent') {
+        unset($body['domains']);
+    } else {
+        $body['domains'] = $domains;
+    }
+    confirmStepUp();
+
+    $response = $this->postJson('/api/v1/me/tokens', $body)->assertStatus(422);
+
+    expect($response->json('errors.domains'))->toHaveCount(1)->and($response->json('errors'))->not->toHaveKey('abilities');
+})->with([
+    'absent' => ['absent'],
+    'null' => [null],
+    'empty' => [[]],
+])->with([[['mailboxes']], [['domains']], [['blocked']]]);
 
 test('a limited token lists its domains by name, and the list answers the names that still count', function () {
     GuideFixture::load('trixie');
@@ -256,6 +299,20 @@ test('a domain outside the user\'s scope answers like one that does not exist', 
     expect(ApiToken::query()->count())->toBe(0);
 
     atrCreate(['abilities' => ['forwarding'], 'domains' => ['example.org']])->assertCreated();
+});
+
+test('out-of-scope spellings answer exactly like an unknown name', function () {
+    GuideFixture::load('trixie');
+    DB::table(GuideSchema::table('virtual_domains'))->insert(['name' => 'xn--exmple-cua.fi']);
+    config(['emailsquire.api_tokens' => 'everyone']);
+    $this->actingAs(atrManager('example.org'));
+
+    $unknown = atrCreate(['abilities' => ['forwarding'], 'domains' => ['nowhere.test']])->assertStatus(422)->json();
+
+    foreach (['EXAMPLE.NET', 'example.net.', 'exämple.fi', 'xn--exmple-cua.fi'] as $name) {
+        expect(atrCreate(['abilities' => ['forwarding'], 'domains' => [$name]])->assertStatus(422)->json())->toBe($unknown, $name);
+    }
+    expect(ApiToken::query()->count())->toBe(0);
 });
 
 test('a manager may ask for all domains: the token never reaches further than its owner', function () {
@@ -304,7 +361,7 @@ test('deleting revokes the token without step-up, audits it and answers 204', fu
     $this->getJson('/api/v1/me/tokens')->assertJsonCount(0, 'data');
 });
 
-test('deleting answers 404 for another user\'s, a revoked and an unknown token', function () {
+test('deleting answers 404 for another user\'s, a revoked, an expired and an unknown token', function () {
     $this->actingAs($this->admin);
     $theirs = ApiToken::factory()->create(['user_id' => User::factory()->create()->id]);
     $revoked = ApiToken::factory()->create(['user_id' => $this->admin->id]);
@@ -312,6 +369,8 @@ test('deleting answers 404 for another user\'s, a revoked and an unknown token',
 
     $this->deleteJson("/api/v1/me/tokens/{$theirs->id}")->assertNotFound();
     $this->deleteJson("/api/v1/me/tokens/{$revoked->id}")->assertNotFound();
+    $expired = ApiToken::factory()->create(['user_id' => $this->admin->id, 'expires_at' => now()->subMinute()]);
+    $this->deleteJson("/api/v1/me/tokens/{$expired->id}")->assertNotFound();
     $this->deleteJson('/api/v1/me/tokens/999999')->assertNotFound();
     $this->deleteJson('/api/v1/me/tokens/abc')->assertNotFound();
     expect($theirs->fresh()->revoked_at)->toBeNull();

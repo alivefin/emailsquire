@@ -193,7 +193,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Revokes one of the user's live tokens. No step-up. 404 for another user's, an unknown or an already revoked one */
+        /** Revokes one of the user's live tokens. No step-up. 404 for another user's, an unknown, an already revoked or an expired one */
         delete: operations["apiToken.destroy"];
         options?: never;
         head?: never;
@@ -2799,7 +2799,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Not one of your live tokens (`not_found`): another user's, an unknown or an already revoked one */
+            /** @description Not one of your live tokens (`not_found`): another user's, an unknown, an already revoked or an expired one */
             404: {
                 headers: {
                     [name: string]: unknown;

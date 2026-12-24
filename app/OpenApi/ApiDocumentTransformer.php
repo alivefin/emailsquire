@@ -227,7 +227,7 @@ class ApiDocumentTransformer implements DocumentTransformer
             409 => 'The user already has 10 live tokens (`token_limit`)',
             422 => 'Validation failed (`validation_failed`): `errors.name`, `errors.days`, `errors.domains` (not `"all"` or 1–200 distinct domain names; a name that does not exist and one outside the user\'s scope give the same message) or `errors.abilities` (an unknown name, `forwarding:sensitive` without `forwarding`, or `domains`/`blocked` on a token limited to some domains)',
         ],
-        'delete /me/tokens/{id}' => [404 => 'Not one of your live tokens (`not_found`): another user\'s, an unknown or an already revoked one'],
+        'delete /me/tokens/{id}' => [404 => 'Not one of your live tokens (`not_found`): another user\'s, an unknown, an already revoked or an expired one'],
         'patch /me/passkeys/{id}' => [404 => self::NOT_YOUR_PASSKEY],
         'delete /me/passkeys/{id}' => [404 => self::NOT_YOUR_PASSKEY, 409 => self::LAST_SECOND_FACTOR],
     ];
