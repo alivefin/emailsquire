@@ -50,6 +50,7 @@ use App\Http\Middleware\EnsureActiveUser;
 use App\Http\Middleware\EnsureSameOrigin;
 use App\Http\Middleware\RequireSelfService;
 use App\Http\Middleware\RequireTwoFactor;
+use App\Http\Middleware\SetLocale;
 use App\MailServer\Dkim;
 use App\MailServer\Models\Alias;
 use App\MailServer\Models\Domain;
@@ -240,3 +241,9 @@ Route::middleware(['web', EnsureSameOrigin::class])->group(function () {
         Route::delete('blocked-addresses/{address}', [BlockedAddressController::class, 'destroy'])->middleware('can:delete,'.BlockedAddress::class);
     });
 });
+
+// API tokens (X-EmailSquire-Token), outside the `web` group: no session, cookie or CSRF, and a session
+// cookie sent along is ignored. SetLocale comes after auth:token, because it reads the user's language.
+Route::prefix('token')
+    ->middleware(['auth:token', SetLocale::class, RequireTwoFactor::class, 'throttle:api-token'])
+    ->group(base_path('routes/token.php'));

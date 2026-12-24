@@ -125,6 +125,8 @@ return [
     'api_tokens' => [
         'limit' => 'Sinulla on jo :max API-tunnusta. Poista yksi ensin.',
         'disabled' => 'API-tunnukset eivät ole käytössä tililläsi.',
+        'invalid' => 'API-tunnus puuttuu tai ei kelpaa.',
+        'ability' => 'Tällä API-tunnuksella ei ole oikeutta “:ability”.',
     ],
     'two_factor' => [
         'code_invalid' => 'Koodi on väärä tai vanhentunut.',

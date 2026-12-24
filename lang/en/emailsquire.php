@@ -125,6 +125,8 @@ return [
     'api_tokens' => [
         'limit' => 'You already have :max API tokens. Revoke one first.',
         'disabled' => 'API tokens are not available for your account.',
+        'invalid' => 'The API token is missing or not valid.',
+        'ability' => 'This API token does not have the permission “:ability”.',
     ],
     'two_factor' => [
         'code_invalid' => 'The code is wrong or has expired.',

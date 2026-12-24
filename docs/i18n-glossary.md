@@ -75,6 +75,7 @@ Style: plain, polite and concise. Address the reader as "sinä" (second person s
 | passkey name | pääsyavaimen nimi | A plain-text device label chosen by you, such as "Puhelimeni". |
 | use your passkey | käytä pääsyavaintasi | The two-factor sign-in button; singular "sinä" style. Step-up: "Käytä pääsyavainta"; passwordless sign-in: "Kirjaudu pääsyavaimella". |
 | API token | API-tunnus | A limited bearer token of a console user for scripts and agents. Inflects "API-tunnuksen", "API-tunnuksia". Activity: "loi API-tunnuksen …", "poisti API-tunnuksen … käytöstä". |
+| permission (of an API token) | API-tunnuksen oikeus | What a token may do; the ability's name stays in English: "Tällä API-tunnuksella ei ole oikeutta “mailboxes”." Not "käyttöoikeus", which is access to a domain. |
 | last used (a passkey) | viimeksi käytetty | The passkey list's date label. A never-used passkey: "Ei koskaan". |
 | way to use two-factor (TOTP or a passkey) | tunnistautumistapa | The last-factor refusal: "… et voi poistaa viimeistä tunnistautumistapaasi." |
 | copied (cloned) passkey | kopioitu pääsyavain | A passkey whose signature counter didn't go up; the app turns it off ("poistettiin käytöstä"). |

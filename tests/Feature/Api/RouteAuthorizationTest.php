@@ -7,9 +7,9 @@ use Tests\Support\AuthorizationMatrix;
 use Tests\Support\GuideFixture;
 
 /**
- * Every /api/v1 route except the session ones (auth/*), the mailbox portal's (portal/*, its own guard)
- * and the signed-in user's own profile and security routes (GET and PATCH me, me/two-factor*,
- * me/recovery-codes, me/password, me/passkeys*), which act only on that user.
+ * Every /api/v1 route except the session ones (auth/*), the mailbox portal's (portal/*, its own guard),
+ * the API tokens' (token/*, its own guard) and the signed-in user's own profile and security routes (GET
+ * and PATCH me, me/two-factor*, me/recovery-codes, me/password, me/passkeys*), which act only on that user.
  *
  * @return list<LaravelRoute>
  */
@@ -19,6 +19,7 @@ function guardedRoutes(): array
         ->filter(fn (LaravelRoute $r) => str_starts_with($r->uri(), 'api/v1/')
             && ! str_starts_with($r->uri(), 'api/v1/auth/')
             && ! str_starts_with($r->uri(), 'api/v1/portal/')
+            && ! str_starts_with($r->uri(), 'api/v1/token/')
             && ! ($r->uri() === 'api/v1/me' && in_array($r->methods(), [['GET', 'HEAD'], ['PATCH']], true))
             && ! in_array($r->uri(), ['api/v1/me/two-factor', 'api/v1/me/two-factor/setup', 'api/v1/me/two-factor/confirm', 'api/v1/me/recovery-codes', 'api/v1/me/password',
                 'api/v1/me/passkeys', 'api/v1/me/passkeys/options', 'api/v1/me/passkeys/{id}'], true))
@@ -118,7 +119,7 @@ it('on every step-up route the can: check runs first, so an out-of-scope object 
     }
 });
 
-it('every portal route takes only the mailbox guard, and every other signed-in route only the console guard', function () {
+it('every portal route takes only the mailbox guard, every token route only the token guard, and every other signed-in route only the console guard', function () {
     expect(portalRoutes())->not->toBeEmpty();
     $wrong = [];
     foreach (Route::getRoutes()->getRoutes() as $route) {
@@ -131,6 +132,7 @@ it('every portal route takes only the mailbox guard, and every other signed-in r
             // Sign-out ends either kind of session.
             $label === 'POST api/v1/auth/logout' => ['auth:web,mailbox'],
             str_starts_with($route->uri(), 'api/v1/portal/') => ['auth:mailbox'],
+            str_starts_with($route->uri(), 'api/v1/token/') => ['auth:token'],
             default => ['auth:web'],
         };
         if (authMiddleware($route) !== $expected) {

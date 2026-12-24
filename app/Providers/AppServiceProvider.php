@@ -2,9 +2,11 @@
 
 namespace App\Providers;
 
+use App\Auth\ApiTokenGuard;
 use App\Auth\AuthFailureLogger;
 use App\Auth\ConsoleCredentials;
 use App\Auth\ConsolePasswordBrokerManager;
+use App\Auth\CurrentApiToken;
 use App\Auth\DomainAccess;
 use App\Auth\GuardSessionHandler;
 use App\Auth\LoginResponse;
@@ -99,8 +101,11 @@ class AppServiceProvider extends ServiceProvider
         // /me/passkeys (App\Auth\Passkeys).
         Passkeys::usePasskeyModel(Passkey::class);
         Scramble::configure()->withDocumentTransformers(ApiDocumentTransformer::class);
-        // Module routes are documented by their module (emailsquire:openapi --module=<name>), never in the core's document.
-        Scramble::configure()->routes(fn (Route $route) => str_starts_with($route->uri(), 'api/v1/') && ! str_starts_with($route->uri(), 'api/v1/modules/'));
+        // Module routes are documented by their module (emailsquire:openapi --module=<name>), never in the
+        // core's document. The API token routes are not the console's either.
+        Scramble::configure()->routes(fn (Route $route) => str_starts_with($route->uri(), 'api/v1/')
+            && ! str_starts_with($route->uri(), 'api/v1/modules/')
+            && ! str_starts_with($route->uri(), 'api/v1/token/'));
         // The interactive API docs exist only in local and testing; the export command needs no route.
         if (! $this->app->environment(['local', 'testing'])) {
             Scramble::ignoreDefaultRoutes();
@@ -114,6 +119,8 @@ class AppServiceProvider extends ServiceProvider
         // requests is gone on the second one. PHP-FPM starts every request afresh; a process that serves
         // several (the test suite, a worker) drops scoped instances when each one ends.
         $this->app->scoped(DomainAccess::class);
+        // Likewise the API token that signed the request in.
+        $this->app->scoped(CurrentApiToken::class);
         $this->app->terminating(fn () => $this->app->forgetScopedInstances());
 
         // Operator-listed modules (EMAILSQUIRE_MODULES), loaded last and now, so their providers register
@@ -139,6 +146,7 @@ class AppServiceProvider extends ServiceProvider
 
         $this->bootConsoleSignIn();
         $this->bootMailboxSignIn();
+        $this->bootApiTokens();
 
         $modules = $this->app->make(ModuleRegistry::class);
         ModuleRoutes::register($modules);
@@ -187,6 +195,25 @@ class AppServiceProvider extends ServiceProvider
         });
 
         Event::listen(Login::class, [SingleGuardSession::class, 'handle']);
+    }
+
+    private function bootApiTokens(): void
+    {
+        // The `token` guard's driver (config/auth.php). Resolved per call: CurrentApiToken is scoped.
+        Auth::viaRequest('api-token', fn (Request $request): ?User => $this->app->make(ApiTokenGuard::class)($request));
+
+        // Token requests: 120 a minute per token and, of those, 30 writes. Runs after auth:token, so
+        // there is a token; failed ones are counted by the guard.
+        RateLimiter::for('api-token', function (Request $request) {
+            $token = $this->app->make(CurrentApiToken::class)->get();
+            $by = $token !== null ? 'token:'.$token->id : 'ip:'.$request->ip();
+            $limits = [Limit::perMinute(120)->by($by)];
+            if (! $request->isMethodSafe()) {
+                $limits[] = Limit::perMinute(30)->by('write:'.$by);
+            }
+
+            return $limits;
+        });
     }
 
     private function bootConsoleSignIn(): void

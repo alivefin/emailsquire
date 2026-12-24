@@ -5,6 +5,7 @@ use App\Http\Locale;
 use App\Http\Middleware\Authenticate;
 use App\Http\Middleware\RefuseDebugInProduction;
 use App\Http\Middleware\RequireStepUp;
+use App\Http\Middleware\RequireTokenAbility;
 use App\Http\Middleware\SecurityHeaders;
 use App\Http\Middleware\SetLocale;
 use App\Http\Middleware\ValidateCsrfToken;
@@ -47,7 +48,8 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->authenticateSessions();
         // Routes that need a fresh password or code (POST /auth/confirm-password) answer 423 without one.
         // `auth` also ends a portal session whose mailbox is gone or disabled (App\Http\Middleware\Authenticate).
-        $middleware->alias(['step-up' => RequireStepUp::class, 'auth' => Authenticate::class]);
+        // `token-can:<ability>` guards the API token routes (routes/token.php).
+        $middleware->alias(['step-up' => RequireStepUp::class, 'auth' => Authenticate::class, 'token-can' => RequireTokenAbility::class]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->shouldRenderJsonWhen(
@@ -77,6 +79,8 @@ return Application::configure(basePath: dirname(__DIR__))
                     'validation_failed',
                     ['errors' => $e->errors()],
                 ),
+                // One answer for a missing, unknown, expired or revoked token, so it tells nobody which.
+                $e instanceof AuthenticationException && in_array('token', $e->guards(), true) => Problem::response(401, 'Unauthorized', __('emailsquire.api_tokens.invalid'), 'token_invalid'),
                 $e instanceof AuthenticationException => Problem::response(401, 'Unauthorized', __('emailsquire.problem.unauthenticated'), 'unauthenticated'),
                 $e instanceof Conflict && $e->retryAfter !== null => Problem::response(409, 'Conflict', $e->getMessage(), $e->errorCode, ['retry_after' => $e->retryAfter])
                     ->header('Retry-After', (string) $e->retryAfter),

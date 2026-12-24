@@ -37,12 +37,12 @@ test('passkey request bodies describe WebAuthn JSON credentials', function (stri
     'step-up' => ['/auth/confirm-password', 'passkey', false],
 ]);
 
-test('the exported spec lists every api route', function () {
+test('the exported spec lists every api route, without the modules’ and the API tokens’', function () {
     $paths = openApiSpec()['paths'];
     $missing = [];
     foreach (Route::getRoutes() as $route) {
         $uri = $route->uri();
-        if (! str_starts_with($uri, 'api/v1/') || str_starts_with($uri, 'api/v1/modules/') || $uri === 'api/v1/auth/csrf') {
+        if (! str_starts_with($uri, 'api/v1/') || str_starts_with($uri, 'api/v1/modules/') || str_starts_with($uri, 'api/v1/token/') || $uri === 'api/v1/auth/csrf') {
             continue;
         }
         $path = '/'.substr($uri, strlen('api/v1/'));
@@ -53,7 +53,8 @@ test('the exported spec lists every api route', function () {
         }
     }
 
-    expect($missing)->toBe([]);
+    expect($missing)->toBe([])
+        ->and(array_filter(array_keys($paths), fn (string $path) => str_starts_with($path, '/token/')))->toBe([]);
 });
 
 test('MailboxResource is fully typed in the spec', function () {
