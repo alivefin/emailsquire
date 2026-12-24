@@ -121,6 +121,7 @@
         "loading": "Ladataan API-tunnuksia…",
         "retry": "Yritä uudelleen",
         "failed": "Tämä ei onnistunut. Yritä uudelleen.",
+        "unanswered": "Palvelimelta ei saatu selvää vastausta, joten API-tunnus on voitu luoda. Sulje tämä ikkuna ja tarkista luettelo: jos tunnus on siellä, poista se käytöstä, koska sitä ei voi enää näyttää.",
         "limit": "Sinulla voi olla enintään 10 API-tunnusta. Poista yksi käytöstä ennen uuden luomista.",
         "endsIn": "Päättyy merkkeihin",
         "abilitiesLine": "Oikeudet: {{abilities}}",
@@ -158,7 +159,7 @@
         "domainsLimit": "Voit valita enintään 200 verkkotunnusta.",
         "abilities": "Oikeudet",
         "needsAllDomains": "Vain tunnukselle, jolle on valittu kaikki verkkotunnukset.",
-        "needsForwarding": "Valitse ensin “Edelleenlähetys”.",
+        "needsForwarding": "Valitse ensin ”Edelleenlähetys”.",
         "ability": {
             "read": "Lukeminen",
             "mailboxes": "Postilaatikot",
@@ -169,11 +170,11 @@
         },
         "abilityHint": {
             "read": "Kuuluu aina mukaan. Tunnuksella voi katsella verkkotunnuksia, postilaatikoita, edelleenlähetyksiä, estettyjä osoitteita ja tapahtumalokia.",
-            "mailboxes": "Luo postilaatikoita, poista niitä käytöstä ja ota niitä käyttöön sekä muuta niiden nimeä, tallennustilan rajaa ja viestien vastaanottoa. Salasanoja sillä ei voi asettaa.",
-            "forwarding": "Luo, muuta ja poista edelleenlähetyksiä osoitteista, jotka eivät ole postilaatikoita, tunnukselle valittuihin verkkotunnuksiin.",
+            "mailboxes": "Tunnuksella voi luoda postilaatikoita, poistaa niitä käytöstä ja ottaa niitä käyttöön sekä muuttaa niiden nimeä, tallennustilan rajaa ja viestien vastaanottoa. Salasanoja sillä ei voi asettaa.",
+            "forwarding": "Tunnuksella voi luoda, muuttaa ja poistaa edelleenlähetyksiä osoitteista, jotka eivät ole postilaatikoita, tunnukselle valittuihin verkkotunnuksiin.",
             "forwardingSensitive": "Tunnuksella voi ohjata postia ulkopuolisiin osoitteisiin ja edelleenlähettää olemassa olevan postilaatikon viestejä. Jos tunnus päätyy vääriin käsiin, sillä voi ohjata viestejä itselleen.",
-            "domains": "Lisää verkkotunnuksia, muuta niiden rajoja ja tee DNS-tarkistuksia.",
-            "blocked": "Lisää ja poista estettyjä osoitteita."
+            "domains": "Tunnuksella voi lisätä verkkotunnuksia, muuttaa niiden rajoja ja tehdä DNS-tarkistuksia.",
+            "blocked": "Tunnuksella voi lisätä ja poistaa estettyjä osoitteita."
         },
         "days": "Voimassaoloaika",
         "daysOption": "{{days}} päivää",

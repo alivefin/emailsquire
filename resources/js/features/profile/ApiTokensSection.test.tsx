@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Outlet } from 'react-router';
 import { queryKeys } from '../../api/types';
@@ -35,8 +35,8 @@ const problem = (status: number, code: string, extra: Record<string, unknown> = 
 
 let tokens: Row[];
 let names: unknown[];
-/** Answers for the next requests to `METHOD /path`, before the normal ones. */
-let queued: Record<string, (Response | Promise<Response>)[]>;
+/** Answers for the next requests to `METHOD /path`, before the normal ones; an Error is a lost connection. */
+let queued: Record<string, (Response | Promise<Response> | Error)[]>;
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
@@ -47,6 +47,7 @@ beforeEach(() => {
         const path = url.replace('/api/v1', '');
         const key = `${init.method} ${path}`;
         const next = queued[key]?.shift();
+        if (next instanceof Error) return Promise.reject(next);
         if (next !== undefined) return Promise.resolve(next);
         if (key === 'GET /me') return Promise.resolve(reply(ME));
         if (key === 'GET /me/passkeys') return Promise.resolve(reply({ data: [] }));
@@ -98,6 +99,12 @@ async function openCreate(user: User) {
     return screen.getByRole('dialog', { name: 'Create an API token' });
 }
 const box = (dialog: HTMLElement, name: string) => within(dialog).getByRole('checkbox', { name });
+/** The section goes away under the user without a change of path, which would close every dialog by itself. */
+async function dropSection(client: ReturnType<typeof testQueryClient>) {
+    client.setQueryData(queryKeys.me, { ...ME, capabilities: { ...ME.capabilities, api_tokens: false } });
+    // `hidden`: an open dialog doesn't matter here.
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'API tokens', hidden: true })).not.toBeInTheDocument());
+}
 const submit = (user: User, dialog: HTMLElement) => user.click(within(dialog).getByRole('button', { name: 'Create token' }));
 function describedBy(el: HTMLElement) {
     return (el.getAttribute('aria-describedby') ?? '').split(' ').map((id) => document.getElementById(id)?.textContent ?? '').join(' ');
@@ -198,7 +205,7 @@ describe('creating an API token', () => {
         const { user } = setup();
         const dialog = await openCreate(user);
         await user.type(within(dialog).getByLabelText('Name'), 'Agent');
-        await user.click(within(dialog).getByRole('radio', { name: /^Only the domains I choose/ }));
+        await user.click(within(dialog).getByRole('radio', { name: 'Only the domains I choose' }));
         await user.click(await within(dialog).findByRole('checkbox', { name: 'häydä.fi' }));
         await user.click(box(dialog, 'Forwarding'));
         await user.click(box(dialog, 'Sensitive forwarding'));
@@ -229,7 +236,7 @@ describe('creating an API token', () => {
             expect(box(dialog, name)).toBeChecked();
             expect(describedBy(box(dialog, name))).not.toContain('Only for a token that reaches all domains.');
         }
-        await user.click(within(dialog).getByRole('radio', { name: /^Only the domains I choose/ }));
+        await user.click(within(dialog).getByRole('radio', { name: 'Only the domains I choose' }));
         for (const name of ['Domains', 'Blocked addresses']) {
             expect(box(dialog, name)).toBeDisabled();
             expect(box(dialog, name)).not.toBeChecked();
@@ -237,7 +244,7 @@ describe('creating an API token', () => {
         }
         await user.click(await within(dialog).findByRole('checkbox', { name: 'example.org' }));
         // Back to all domains: the domain picked meanwhile and the dropped permissions are not sent.
-        await user.click(within(dialog).getByRole('radio', { name: /^All domains/ }));
+        await user.click(within(dialog).getByRole('radio', { name: 'All domains' }));
         expect(box(dialog, 'Domains')).toBeEnabled();
         await submit(user, dialog);
         await screen.findByText(PLAIN);
@@ -269,11 +276,15 @@ describe('creating an API token', () => {
     it('asks for a name and for at least one domain before sending', async () => {
         const { user } = setup();
         const dialog = await openCreate(user);
-        await user.click(within(dialog).getByRole('radio', { name: /^Only the domains I choose/ }));
+        await user.click(within(dialog).getByRole('radio', { name: 'Only the domains I choose' }));
         await within(dialog).findByRole('checkbox', { name: 'example.org' });
         await submit(user, dialog);
         expect(describedBy(within(dialog).getByLabelText('Name'))).toContain('Enter a name for the token.');
         expect(describedBy(within(dialog).getByRole('group', { name: 'Domains' }))).toContain('Choose at least one domain.');
+        expect(within(dialog).getByLabelText('Name')).toHaveFocus();
+        await user.type(within(dialog).getByLabelText('Name'), 'Laptop');
+        await submit(user, dialog);
+        expect(within(dialog).getByRole('group', { name: 'Domains' })).toHaveFocus();
         expect(requests('POST /me/tokens')).toHaveLength(0);
     });
 
@@ -281,7 +292,7 @@ describe('creating an API token', () => {
         names = Array.from({ length: 201 }, (_, i) => ({ name: `d${i}.example`, unicode_name: `d${i}.example`, mailbox_count: 0, role: 'admin' }));
         const { user } = setup();
         const dialog = await openCreate(user);
-        await user.click(within(dialog).getByRole('radio', { name: /^Only the domains I choose/ }));
+        await user.click(within(dialog).getByRole('radio', { name: 'Only the domains I choose' }));
         await user.click(await within(dialog).findByRole('checkbox', { name: 'd3.example' }));
         await user.type(within(dialog).getByLabelText('Find a domain'), 'D200');
         expect(box(dialog, 'd3.example')).toBeChecked();
@@ -304,7 +315,7 @@ describe('creating an API token', () => {
         queued['GET /domains/names'] = [problem(500, 'server_error', { detail: 'Broken.' })];
         const { user } = setup();
         const dialog = await openCreate(user);
-        await user.click(within(dialog).getByRole('radio', { name: /^Only the domains I choose/ }));
+        await user.click(within(dialog).getByRole('radio', { name: 'Only the domains I choose' }));
         expect(await within(dialog).findByText('Broken.')).toBeInTheDocument();
         await user.click(within(dialog).getByRole('button', { name: 'Retry' }));
         expect(await within(dialog).findByText('There are no domains to choose.')).toBeInTheDocument();
@@ -348,6 +359,11 @@ describe('creating an API token', () => {
         await user.keyboard('{Escape}');
         await user.click(screen.getByTestId('overlay-backdrop'));
         expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+        // What was sent is fixed, so nothing in the form may be changed any more.
+        expect(within(dialog).getByLabelText('Name')).toBeDisabled();
+        expect(within(dialog).getByRole('radio', { name: 'All domains' })).toBeDisabled();
+        expect(box(dialog, 'Mailboxes')).toBeDisabled();
+        expect(within(dialog).getByRole('combobox', { name: 'Valid for' })).toBeDisabled();
         answer(reply({ token: PLAIN, api_token: row() }, 201));
         expect(await screen.findByText(PLAIN)).toBeInTheDocument();
     });
@@ -385,17 +401,130 @@ describe('creating an API token', () => {
         expect(within(again).getByLabelText('Name')).toHaveValue('');
     });
 
-    it('forgets the token when the page is left', async () => {
-        const { user, unmount, client } = setup();
+    it('forgets the token on pagehide', async () => {
+        const { user, client } = setup();
         const dialog = await openCreate(user);
         await user.type(within(dialog).getByLabelText('Name'), 'Laptop');
         await submit(user, dialog);
         await screen.findByText(PLAIN);
         window.dispatchEvent(new Event('pagehide'));
-        expect(screen.queryByText(PLAIN)).not.toBeInTheDocument();
-        unmount();
         expect(document.documentElement.outerHTML).not.toContain(PLAIN);
         expect(cacheText(client)).not.toContain(PLAIN);
+    });
+
+    it('forgets the token when it is unmounted', async () => {
+        const { user, client } = setup();
+        const dialog = await openCreate(user);
+        await user.type(within(dialog).getByLabelText('Name'), 'Laptop');
+        await submit(user, dialog);
+        await screen.findByText(PLAIN);
+        await dropSection(client);
+        expect(document.documentElement.outerHTML).not.toContain(PLAIN);
+        expect(cacheText(client)).not.toContain(PLAIN);
+        client.setQueryData(queryKeys.me, ME);
+        expect(await createButton()).toBeInTheDocument();
+        expect(document.documentElement.outerHTML).not.toContain(PLAIN);
+    });
+
+    it('aborts the request when unmounted while it is out', async () => {
+        let answer: (r: Response) => void = () => {};
+        queued['POST /me/tokens'] = [new Promise<Response>((resolve) => { answer = resolve; })];
+        const { user, client } = setup();
+        const dialog = await openCreate(user);
+        await user.type(within(dialog).getByLabelText('Name'), 'Laptop');
+        await submit(user, dialog);
+        await waitFor(() => expect(requests('POST /me/tokens')).toHaveLength(1));
+        const { signal } = requests('POST /me/tokens')[0]![1] as RequestInit;
+        expect(signal?.aborted).toBe(false);
+        await dropSection(client);
+        expect(signal?.aborted).toBe(true);
+        await act(async () => { answer(reply({ token: PLAIN, api_token: row() }, 201)); await Promise.resolve(); });
+        expect(document.documentElement.outerHTML).not.toContain(PLAIN);
+        expect(cacheText(client)).not.toContain(PLAIN);
+    });
+
+    it('closes step-up and does not retry when unmounted while it asks', async () => {
+        queued['POST /me/tokens'] = [problem(423, 'step_up_required')];
+        const { user, client } = setup();
+        const dialog = await openCreate(user);
+        await user.type(within(dialog).getByLabelText('Name'), 'Laptop');
+        await submit(user, dialog);
+        await screen.findByRole('dialog', { name: "Confirm it's you" });
+        await dropSection(client);
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+        expect(requests('POST /me/tokens')).toHaveLength(1);
+    });
+
+    it('sends one request for a double submit', async () => {
+        const { user } = setup();
+        const dialog = await openCreate(user);
+        await user.type(within(dialog).getByLabelText('Name'), 'Laptop');
+        const form = dialog.querySelector('form')!;
+        // Both before React can draw the form as busy.
+        act(() => {
+            fireEvent.submit(form);
+            fireEvent.submit(form);
+        });
+        await screen.findByText(PLAIN);
+        expect(requests('POST /me/tokens')).toHaveLength(1);
+    });
+
+    it.each([
+        ['en', 'a lost connection', () => new TypeError('Failed to fetch')],
+        ['en', 'a 500', () => problem(500, 'server_error', { detail: 'Broken.' })],
+        ['fi', 'a 500', () => problem(500, 'server_error', { detail: 'Broken.' })],
+    ] as const)('says in %s after %s that the token may exist, and lists it', async (locale, _what, failure) => {
+        await setLocale(locale);
+        const fi = locale === 'fi';
+        const { user } = setup({ ...ME, locale });
+        const open = await screen.findByRole('button', { name: fi ? 'Luo API-tunnus' : 'Create a token' });
+        await waitFor(() => expect(open).toBeEnabled());
+        await user.click(open);
+        const dialog = screen.getByRole('dialog');
+        await user.type(within(dialog).getByLabelText(fi ? 'Nimi' : 'Name'), 'Laptop');
+        queued['POST /me/tokens'] = [failure()];
+        tokens = [row()];
+        await user.click(within(dialog).getByRole('button', { name: fi ? 'Luo tunnus' : 'Create token' }));
+        const alert = await within(dialog).findByRole('alert');
+        expect(alert).toHaveTextContent(fi
+            ? 'Palvelimelta ei saatu selvää vastausta, joten API-tunnus on voitu luoda. Sulje tämä ikkuna ja tarkista luettelo: jos tunnus on siellä, poista se käytöstä, koska sitä ei voi enää näyttää.'
+            : "The server gave no clear answer, so the token may have been created. Close this dialog and check the list: if the token is there, revoke it, because it can't be shown again.");
+        expect(alert).toHaveFocus();
+        expect(await screen.findByText('Laptop')).toBeInTheDocument();
+    });
+
+    it('looks again on closing, for a token the server finished late', async () => {
+        const { user } = setup();
+        const dialog = await openCreate(user);
+        await user.type(within(dialog).getByLabelText('Name'), 'Laptop');
+        const before = requests('GET /me/tokens').length;
+        queued['POST /me/tokens'] = [new TypeError('Failed to fetch')];
+        await submit(user, dialog);
+        await within(dialog).findByRole('alert');
+        await waitFor(() => expect(requests('GET /me/tokens')).toHaveLength(before + 1));
+        tokens = [row()];
+        await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+        expect(await screen.findByRole('button', { name: 'Revoke Laptop' })).toBeInTheDocument();
+    });
+
+    it('describes the domain choices without making the hint part of their name', async () => {
+        const { user } = setup();
+        const dialog = await openCreate(user);
+        expect(describedBy(within(dialog).getByRole('radio', { name: 'All domains' }))).toBe('Every domain you can use, also those you get later.');
+        expect(describedBy(within(dialog).getByRole('radio', { name: 'Only the domains I choose' }))).toBe("You can't add domains to the token later.");
+    });
+
+    it.each([
+        ['abilities.1', (d: HTMLElement) => within(d).getByRole('group', { name: 'Permissions' })],
+        ['days', (d: HTMLElement) => within(d).getByRole('combobox', { name: 'Valid for' })],
+    ] as const)('moves the focus to the field a server error is about (%s)', async (key, field) => {
+        queued['POST /me/tokens'] = [problem(422, 'validation_failed', { errors: { [key]: ['Bad.'] } })];
+        const { user } = setup();
+        const dialog = await openCreate(user);
+        await user.type(within(dialog).getByLabelText('Name'), 'Laptop');
+        await submit(user, dialog);
+        await within(dialog).findByText('Bad.');
+        expect(field(dialog)).toHaveFocus();
     });
 
     it('says so when copying fails', async () => {
@@ -418,6 +547,7 @@ describe('creating an API token', () => {
         await user.type(within(dialog).getByLabelText('Name'), 'Laptop');
         await submit(user, dialog);
         expect(await within(dialog).findAllByRole('alert')).toHaveLength(4);
+        expect(within(dialog).getByLabelText('Name')).toHaveFocus();
         expect(describedBy(within(dialog).getByLabelText('Name'))).toContain('Bad name.');
         expect(describedBy(within(dialog).getByRole('group', { name: 'Permissions' }))).toContain('Bad permission.');
         expect(describedBy(within(dialog).getByRole('group', { name: 'Domains' }))).toContain('Bad domain.');

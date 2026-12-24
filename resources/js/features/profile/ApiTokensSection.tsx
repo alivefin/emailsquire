@@ -104,7 +104,11 @@ export function ApiTokensSection() {
             {full && <p id={limitId} className="mt-2 text-[13px] text-muted">{t('tokens.limit')}</p>}
             {creating && (
                 <CreateApiTokenDialog
-                    onClose={() => setCreating(false)}
+                    onClose={() => {
+                        setCreating(false);
+                        // A request that got no answer may have made a token after the last look.
+                        void queryClient.invalidateQueries({ queryKey: queryKeys.apiTokens });
+                    }}
                     onDone={() => {
                         // Not the button: it is disabled if this was the last token allowed.
                         section.current?.focus();

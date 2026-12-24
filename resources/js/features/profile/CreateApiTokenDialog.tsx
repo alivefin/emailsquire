@@ -28,6 +28,12 @@ const NEEDS_ALL_DOMAINS: Ability[] = ['domains', 'blocked'];
 const FIELDS = ['name', 'domains', 'abilities', 'days'] as const;
 type Errors = Partial<Record<(typeof FIELDS)[number] | 'form', string>>;
 
+/** No refusal but no answer either (lost connection, 5xx, unreadable body): the server may have made the token. */
+const isUnanswered = (e: unknown) => !(e instanceof ApiProblem) || e.status >= 500;
+
+/** What to focus after a refused submit, first in the form's order. */
+const PROBLEMS = '[aria-invalid="true"], [data-invalid], [data-form-error]';
+
 /** A 422's messages by form field; one about a list item (`abilities.1`) belongs to the list's field. */
 function toErrors(e: unknown, fallback: string): Errors {
     const out: Errors = {};
@@ -63,10 +69,19 @@ export function CreateApiTokenDialog({ onClose, onDone }: CreateApiTokenDialogPr
     const [busy, setBusy] = useState(false);
     const [token, setToken] = useState<string | null>(null);
     const request = useRef<AbortController | null>(null);
+    const form = useRef<HTMLFormElement>(null);
+    const showProblem = useRef(false);
 
     // Leaving the page also closes a step-up dialog that waits for this request.
     useEffect(() => () => request.current?.abort(), []);
     useForgetOnPageHide(token !== null, onClose);
+
+    // A long form can have its problem out of sight. Waits for `busy`: a disabled field takes no focus.
+    useEffect(() => {
+        if (busy || !showProblem.current) return;
+        showProblem.current = false;
+        form.current?.querySelector<HTMLElement>(PROBLEMS)?.focus();
+    }, [errors, busy]);
 
     // Only domains still in the list: one that went away meanwhile must not be sent unseen.
     const domains = (names.data ?? []).map((d) => d.name).filter((d) => picked.has(d));
@@ -115,7 +130,10 @@ export function CreateApiTokenDialog({ onClose, onDone }: CreateApiTokenDialogPr
         if (trimmed === '') missing.name = t('tokens.nameRequired');
         if (!allDomains && domains.length === 0) missing.domains = t('tokens.domainsRequired');
         setErrors(missing);
-        if (Object.keys(missing).length > 0) return;
+        if (Object.keys(missing).length > 0) {
+            showProblem.current = true;
+            return;
+        }
 
         const controller = new AbortController();
         request.current = controller;
@@ -134,11 +152,12 @@ export function CreateApiTokenDialog({ onClose, onDone }: CreateApiTokenDialogPr
             void queryClient.invalidateQueries({ queryKey: queryKeys.apiTokens });
         } catch (err) {
             if (controller.signal.aborted || isStepUpCancelled(err)) return;
-            const next = toErrors(err, t('tokens.failed'));
+            const next: Errors = isUnanswered(err) ? { form: t('tokens.unanswered') } : toErrors(err, t('tokens.failed'));
             setErrors(next);
-            // The refusal means a list on screen is out of date.
+            showProblem.current = true;
+            // Either list on screen may be out of date: a token may have been made, or the limit reached elsewhere.
+            void queryClient.invalidateQueries({ queryKey: queryKeys.apiTokens });
             if (next.domains) void queryClient.invalidateQueries({ queryKey: queryKeys.domainNames });
-            if (err instanceof ApiProblem && err.code === 'token_limit') void queryClient.invalidateQueries({ queryKey: queryKeys.apiTokens });
         } finally {
             request.current = null;
             setBusy(false);
@@ -168,80 +187,98 @@ export function CreateApiTokenDialog({ onClose, onDone }: CreateApiTokenDialogPr
                 </>
             }
         >
-            <form id={formId} noValidate onSubmit={(e) => void create(e)} className="flex flex-col gap-4">
-                <TextInput
-                    label={t('tokens.name')}
-                    hint={t('tokens.nameHint')}
-                    autoComplete="off"
-                    maxLength={NAME_MAX}
-                    value={name}
-                    error={errors.name}
-                    onChange={(e) => {
-                        setName(e.target.value);
-                        clearError('name');
-                    }}
-                />
-                <Group legend={t('tokens.domains')} error={errors.domains}>
-                    <div className="flex flex-col gap-2">
-                        <Reach checked={allDomains} label={t('tokens.allDomains')} hint={t('tokens.allDomainsHint')} onChoose={() => chooseReach(true)} />
-                        <Reach checked={!allDomains} label={t('tokens.someDomains')} hint={t('tokens.someDomainsHint')} onChoose={() => chooseReach(false)} />
-                    </div>
-                    {!allDomains && <DomainPicker names={names} chosen={domains} onToggle={toggleDomain} />}
-                </Group>
-                <Group legend={t('tokens.abilities')} error={errors.abilities}>
-                    <div className="flex flex-col gap-3">
-                        {ABILITIES.map((ability) => {
-                            const note = abilityNote(ability);
-                            return (
-                                <AbilityOption
-                                    key={ability}
-                                    label={t(`tokens.ability.${ABILITY_KEYS[ability]}`)}
-                                    hint={t(`tokens.abilityHint.${ABILITY_KEYS[ability]}`)}
-                                    note={note}
-                                    checked={abilities.has(ability)}
-                                    disabled={ability === 'read' || note !== undefined}
-                                    onToggle={() => toggleAbility(ability)}
-                                />
-                            );
-                        })}
-                    </div>
-                </Group>
-                <Select
-                    label={t('tokens.days')}
-                    value={days}
-                    error={errors.days}
-                    onChange={(e) => {
-                        setDays(DAYS.find((d) => String(d) === e.target.value) ?? 90);
-                        clearError('days');
-                    }}
-                >
-                    {DAYS.map((d) => <option key={d} value={d}>{t('tokens.daysOption', { days: d })}</option>)}
-                </Select>
-                {errors.form !== undefined && <p role="alert" className="text-[12.5px] text-danger">{errors.form}</p>}
+            <form ref={form} id={formId} noValidate onSubmit={(e) => void create(e)}>
+                {/* What is sent is fixed at submit, so nothing may change while the request is out. */}
+                <fieldset disabled={busy} className="flex min-w-0 flex-col gap-4">
+                    <TextInput
+                        label={t('tokens.name')}
+                        hint={t('tokens.nameHint')}
+                        autoComplete="off"
+                        maxLength={NAME_MAX}
+                        value={name}
+                        error={errors.name}
+                        onChange={(e) => {
+                            setName(e.target.value);
+                            clearError('name');
+                        }}
+                    />
+                    <Group legend={t('tokens.domains')} error={errors.domains}>
+                        <div className="flex flex-col gap-2">
+                            <Reach checked={allDomains} label={t('tokens.allDomains')} hint={t('tokens.allDomainsHint')} onChoose={() => chooseReach(true)} />
+                            <Reach checked={!allDomains} label={t('tokens.someDomains')} hint={t('tokens.someDomainsHint')} onChoose={() => chooseReach(false)} />
+                        </div>
+                        {!allDomains && <DomainPicker names={names} chosen={domains} onToggle={toggleDomain} />}
+                    </Group>
+                    <Group legend={t('tokens.abilities')} error={errors.abilities}>
+                        <div className="flex flex-col gap-3">
+                            {ABILITIES.map((ability) => {
+                                const note = abilityNote(ability);
+                                return (
+                                    <AbilityOption
+                                        key={ability}
+                                        label={t(`tokens.ability.${ABILITY_KEYS[ability]}`)}
+                                        hint={t(`tokens.abilityHint.${ABILITY_KEYS[ability]}`)}
+                                        note={note}
+                                        checked={abilities.has(ability)}
+                                        disabled={ability === 'read' || note !== undefined}
+                                        onToggle={() => toggleAbility(ability)}
+                                    />
+                                );
+                            })}
+                        </div>
+                    </Group>
+                    <Select
+                        label={t('tokens.days')}
+                        value={days}
+                        error={errors.days}
+                        onChange={(e) => {
+                            setDays(DAYS.find((d) => String(d) === e.target.value) ?? 90);
+                            clearError('days');
+                        }}
+                    >
+                        {DAYS.map((d) => <option key={d} value={d}>{t('tokens.daysOption', { days: d })}</option>)}
+                    </Select>
+                    {errors.form !== undefined && <p role="alert" data-form-error tabIndex={-1} className="text-[12.5px] text-danger outline-none">{errors.form}</p>}
+                </fieldset>
             </form>
         </Dialog>
     );
 }
 
-/** A named group of choices with its error, which also describes the group. */
+/** A named group of choices. Its error describes it and sits on top, in sight when the group gets the focus. */
 function Group({ legend, error, children }: { legend: ReactNode; error?: string; children: ReactNode }) {
     const id = useId();
     return (
-        <fieldset className="min-w-0" aria-describedby={error ? id : undefined}>
+        <fieldset
+            tabIndex={-1}
+            data-invalid={error ? true : undefined}
+            aria-describedby={error ? id : undefined}
+            className="min-w-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-teal/40"
+        >
             <legend className={labelClass}>{legend}</legend>
+            {error && <p id={id} role="alert" className="mb-1.5 text-[12.5px] text-danger">{error}</p>}
             {children}
-            {error && <p id={id} role="alert" className="mt-1 text-[12.5px] text-danger">{error}</p>}
         </fieldset>
     );
 }
 
 function Reach({ checked, label, hint, onChoose }: { checked: boolean; label: string; hint: string; onChoose: () => void }) {
+    const id = useId();
     return (
         <label className={cx('flex cursor-pointer items-start gap-2.5 rounded-md border px-3 py-2.5', checked ? 'border-teal bg-tint' : 'border-line-strong')}>
-            <input type="radio" name="reach" checked={checked} onChange={onChoose} className="mt-0.5 size-4 flex-none accent-teal" />
+            <input
+                type="radio"
+                name="reach"
+                checked={checked}
+                onChange={onChoose}
+                // The hint sits in the label so that a click on it chooses too, but only the label names the choice.
+                aria-labelledby={`${id}-label`}
+                aria-describedby={`${id}-hint`}
+                className="mt-0.5 size-4 flex-none accent-teal"
+            />
             <span className="min-w-0">
-                <span className="block font-semibold text-ink">{label}</span>
-                <span className="block text-[12.5px] text-muted">{hint}</span>
+                <span id={`${id}-label`} className="block font-semibold text-ink">{label}</span>
+                <span id={`${id}-hint`} className="block text-[12.5px] text-muted">{hint}</span>
             </span>
         </label>
     );

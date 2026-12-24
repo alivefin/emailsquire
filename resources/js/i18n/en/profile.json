@@ -121,6 +121,7 @@
         "loading": "Loading API tokens…",
         "retry": "Retry",
         "failed": "That did not work. Try again.",
+        "unanswered": "The server gave no clear answer, so the token may have been created. Close this dialog and check the list: if the token is there, revoke it, because it can't be shown again.",
         "limit": "You can have at most 10 API tokens. Revoke one before creating another.",
         "endsIn": "Ends in",
         "abilitiesLine": "Permissions: {{abilities}}",
