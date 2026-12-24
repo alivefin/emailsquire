@@ -146,12 +146,26 @@ describe('the actions behind a confirmation', () => {
         renderRoutes(routes, URL);
 
         await user.click(within(await section('Role')).getByRole('switch', { name: 'Server admin' }));
-        await confirmIn(user, 'Make Laura Kivi a server admin?', 'Make server admin');
+        const dialog = await confirmIn(user, 'Make Laura Kivi a server admin?', 'Make server admin');
+        expect(dialog).toHaveTextContent('they are signed out everywhere, and their API tokens are revoked.');
         expect(await screen.findByText('Laura Kivi is now a server admin.')).toBeInTheDocument();
         expect(writes()).toEqual([['/users/7', { method: 'PATCH', json: { is_server_admin: true } }]]);
     });
 
-    it('deactivates them, saying it signs them out everywhere', async () => {
+    it.each([
+        ['en', 'Role', 'Server admin', "Remove Laura Kivi's server admin role?", 'They are also signed out everywhere, and their API tokens are revoked.'],
+        ['fi', 'Rooli', 'Palvelimen ylläpitäjä', 'Poistetaanko käyttäjältä Laura Kivi palvelimen ylläpitäjän rooli?', 'Hänet kirjataan myös ulos kaikkialta, ja hänen API-tunnuksensa poistetaan käytöstä.'],
+    ] as const)('says in %s that taking the role away ends their sessions and API tokens', async (locale, role, name, title, text) => {
+        await setLocale(locale);
+        const user = userEvent.setup();
+        usersServer({ details: { 7: { ...LAURA_DETAIL, is_server_admin: true } } });
+        renderRoutes(routes, URL);
+
+        await user.click(within(await section(role)).getByRole('switch', { name }));
+        expect(await screen.findByRole('dialog', { name: title })).toHaveTextContent(text);
+    });
+
+    it('deactivates them, saying it signs them out everywhere and revokes their API tokens', async () => {
         const user = userEvent.setup();
         const server = usersServer();
         server.write = () => ({ ...LAURA, status: 'deactivated' });
@@ -159,7 +173,7 @@ describe('the actions behind a confirmation', () => {
 
         await user.click(within(await section('Status')).getByRole('button', { name: 'Deactivate…' }));
         const dialog = await screen.findByRole('dialog', { name: 'Deactivate Laura Kivi?' });
-        expect(dialog).toHaveTextContent(/signs them out everywhere/);
+        expect(dialog).toHaveTextContent('This signs them out everywhere and revokes their API tokens.');
         await confirmIn(user, 'Deactivate Laura Kivi?', 'Deactivate');
         expect(await screen.findByText('Laura Kivi was deactivated.')).toBeInTheDocument();
         expect(writes()).toEqual([['/users/7', { method: 'PATCH', json: { status: 'deactivated' } }]]);
@@ -381,6 +395,10 @@ describe('a user’s page in Finnish', () => {
         expect(within(await section('Odottavat kutsut')).getByText('Katselija verkkotunnuksessa zeta.example')).toBeInTheDocument();
         await user.click(within(await section('Tila')).getByRole('button', { name: 'Poista käytöstä…' }));
         const dialog = await screen.findByRole('dialog', { name: 'Poistetaanko käyttäjä Laura Kivi käytöstä?' });
-        expect(dialog).toHaveTextContent('Tämä kirjaa käyttäjän ulos kaikkialta.');
+        expect(dialog).toHaveTextContent('Tämä kirjaa käyttäjän ulos kaikkialta ja poistaa hänen API-tunnuksensa käytöstä.');
+        await user.click(within(dialog).getByRole('button', { name: 'Peruuta' }));
+        await user.click(within(await section('Rooli')).getByRole('switch', { name: 'Palvelimen ylläpitäjä' }));
+        expect(await screen.findByRole('dialog', { name: 'Tehdäänkö käyttäjästä Laura Kivi palvelimen ylläpitäjä?' }))
+            .toHaveTextContent('hänet kirjataan ulos kaikkialta, ja hänen API-tunnuksensa poistetaan käytöstä.');
     });
 });

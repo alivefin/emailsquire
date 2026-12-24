@@ -1,6 +1,9 @@
 <?php
 
+use App\Auth\CurrentApiToken;
+use App\Http\Resources\AuditEntryResource;
 use App\MailServer\AuditLog;
+use App\Models\ApiToken;
 use App\Models\AuditEntry;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
@@ -57,4 +60,38 @@ it('records a given actor when nobody is signed in', function () {
 
     $entry = AuditEntry::sole();
     expect($entry->actor_type)->toBe('user')->and($entry->actor_id)->toBe((string) $user->id);
+});
+
+it('names the API token a change was made with, and no token otherwise', function () {
+    $user = User::factory()->create();
+    $token = ApiToken::factory()->create(['user_id' => $user->id, 'name' => 'Laptop']);
+    $this->actingAs($user);
+    $record = fn (string $key, ?User $actor = null) => DB::transaction(fn () => app(AuditLog::class)->record('domain.create', 'domain', $key, actor: $actor));
+
+    $record('without');
+    app(CurrentApiToken::class)->set($token);
+    $record('with');
+    // A row in someone else's name was not made with this user's token.
+    $record('other', User::factory()->create());
+
+    $rows = AuditEntry::query()->get()->keyBy('object_key');
+    expect($rows['with']->actor_type)->toBe('user')
+        ->and($rows['with']->actor_id)->toBe((string) $user->id)
+        ->and($rows['with']->api_token_id)->toBe($token->id)
+        ->and($rows['with']->api_token_name)->toBe('Laptop')
+        ->and([$rows['without']->api_token_id, $rows['without']->api_token_name])->toBe([null, null])
+        ->and([$rows['other']->api_token_id, $rows['other']->api_token_name])->toBe([null, null]);
+});
+
+it('still names the token after its user is deleted', function () {
+    $user = User::factory()->create();
+    $this->actingAs($user);
+    app(CurrentApiToken::class)->set(ApiToken::factory()->create(['user_id' => $user->id, 'name' => 'Laptop']));
+    DB::transaction(fn () => app(AuditLog::class)->record('domain.create', 'domain', 'x.fi'));
+    $user->delete();
+    $this->actingAs(User::factory()->create());
+
+    expect(ApiToken::query()->count())->toBe(0);
+    $row = AuditEntryResource::list([AuditEntry::sole()], request())[0];
+    expect($row['actor_kind'])->toBe('deleted_user')->and($row['via_token'])->toBe('Laptop');
 });

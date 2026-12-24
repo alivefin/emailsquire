@@ -48,6 +48,35 @@ class Domain extends Model
         return $ascii === null ? null : self::query()->where('name', $ascii)->first();
     }
 
+    /**
+     * Of the domains remembered by id and name ($names: id => name), those that are still the same: the
+     * guide row has that id and, in any case, that name. A deleted domain, one created again under its old
+     * name and an id reused for another domain are left out. $names' order is kept.
+     *
+     * @param  array<int, string>  $names
+     * @return array<int, string> id => the name as the guide has it now
+     */
+    public static function unchanged(array $names): array
+    {
+        if ($names === []) {
+            return [];
+        }
+
+        $now = [];
+        foreach (self::query()->whereIn('id', array_keys($names))->get(['id', 'name']) as $domain) {
+            $now[$domain->id] = $domain->name;
+        }
+
+        $unchanged = [];
+        foreach ($names as $id => $name) {
+            if (isset($now[$id]) && strtolower($now[$id]) === strtolower($name)) {
+                $unchanged[$id] = $now[$id];
+            }
+        }
+
+        return $unchanged;
+    }
+
     private static function asciiName(mixed $name): ?string
     {
         try {

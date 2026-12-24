@@ -53,6 +53,11 @@ return [
             'subject' => 'Your password was reset',
             'what' => 'The password for your EmailSquire account was reset with a reset link.',
         ],
+        'api_token_created' => [
+            'subject' => 'An API token was created',
+            'what' => 'An API token was created for your EmailSquire account. It can read mail server data and change it as far as its permissions allow.',
+            'detail' => 'Name of the token: :name',
+        ],
         'two_factor_disabled' => [
             'subject' => 'Two-factor authentication was turned off',
             'what' => 'Two-factor authentication was turned off for your EmailSquire account.',

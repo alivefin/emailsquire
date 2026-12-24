@@ -162,6 +162,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/me/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The user's live tokens, newest first */
+        get: operations["apiToken.index"];
+        put?: never;
+        /**
+         * Creates a token and answers it with its plaintext, shown only here
+         * @description Needs step-up. `read` is always among the abilities. An email notice follows.
+         */
+        post: operations["apiToken.store"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/me/tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revokes one of the user's live tokens. No step-up. 404 for another user's, an unknown, an already revoked or an expired one */
+        delete: operations["apiToken.destroy"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/audit-log": {
         parameters: {
             query?: never;
@@ -172,7 +210,7 @@ export interface paths {
         /**
          * What happened on the user's domains, newest first (ties broken by id); a server admin sees every row
          * @description Anyone else sees the rows of the domains they have a role on, without account and server
-         *     history (`admin.*`, `maildir.*`, `user.*` except `user.invited`). `domain` follows the console's
+         *     history (`admin.*`, `maildir.*`, `api_token.*`, `user.*` except `user.invited`). `domain` follows the console's
          *     domain rules (422 when malformed); one that is unknown or outside the user's domains gives an
          *     empty page. `actor` is a user id, `mailbox:` plus a mailbox's address, `cli` or `system`
          *     (GET /audit-log/actors lists them). `from` (inclusive) and `to` (exclusive) are ISO 8601
@@ -1514,6 +1552,8 @@ export interface components {
             actor_kind: "you" | "user" | "deleted_user" | "cli" | "system" | "mailbox";
             /** @description The user's name, or the mailbox's address; an English label for the other kinds. */
             actor_name: string;
+            /** @description The name of the API token the change was made with; null for none. */
+            via_token: string | null;
             action: string;
             object_type: string;
             object_key: string;
@@ -1657,7 +1697,7 @@ export interface components {
             /** @description ISO 8601, or null when usage was never read */
             usage_checked_at: string | null;
             forwarding_count: number;
-            /** @description `false` while the mailbox's mail is refused; null when the server lacks the optional `enabled` column (backend plan section 10) */
+            /** @description `false` while the mailbox's mail is refused; null when the server lacks the optional `enabled` column */
             receiving: boolean | null;
             /** @description `true` for a mailbox that sends but receives nothing; null when the server lacks the optional `sendonly` column */
             sendonly: boolean | null;
@@ -1712,8 +1752,11 @@ export interface components {
         };
         /** PutForwardingRequest */
         PutForwardingRequest: {
+            /** @description The addresses the mail goes to, 1 to 50, replacing the whole list: send the ones that stay too. Repeats count once. */
             targets: string[];
+            /** @description Only for an address that is a mailbox: `true` keeps a copy of each mail in the mailbox as well. Left out, no copy is kept. */
             keep_copy?: boolean;
+            /** @description Only for an address that is a mailbox: `true` confirms that its mail goes only to `targets` and none stays in the mailbox. Needed when `keep_copy` is not true, else 422 `redirect_not_confirmed`. */
             redirect_mailbox?: boolean;
         };
         /**
@@ -1763,6 +1806,20 @@ export interface components {
             /** @description The part before `@`; the domain is always the mailbox's own. Letters, numbers, dots, hyphens and underscores, no `+`. */
             local: string;
         };
+        /** StoreApiTokenRequest */
+        StoreApiTokenRequest: {
+            /** @description A name to tell the token apart, 1–60 characters of plain text (no control or format characters). */
+            name: string;
+            /** @description What the token may do besides reading, which it always may: a list of `mailboxes`, `forwarding`, `forwarding:sensitive` (needs `forwarding`), `domains` and `blocked` (both need `"all"` domains). */
+            abilities: ("read" | "mailboxes" | "forwarding" | "forwarding:sensitive" | "domains" | "blocked")[];
+            /** @description `"all"`, or 1–200 distinct names of domains the user may reach. */
+            domains: "all" | string[];
+            /**
+             * @description How long the token lasts: 30, 90 or 365 days.
+             * @enum {integer}
+             */
+            days: 30 | 90 | 365;
+        };
         /** StoreBlockedAddressRequest */
         StoreBlockedAddressRequest: {
             address: string;
@@ -1796,9 +1853,12 @@ export interface components {
         };
         /** StoreMailboxRequest */
         StoreMailboxRequest: {
+            /** @description The part of the new address before the `@`, such as `anna`; it is saved in lowercase. */
             local: string;
+            /** @description A name shown for the mailbox, up to 100 characters. */
             display_name?: string | null;
             password: string;
+            /** @description The storage limit in bytes, from 1 MiB to 1 TiB. */
             quota_bytes: number;
         };
         /**
@@ -1849,8 +1909,9 @@ export interface components {
         };
         /** UpdateDomainSettingsRequest */
         UpdateDomainSettingsRequest: {
-            /** @description null is unlimited. */
+            /** @description How many mailboxes the domain may have, 1 to 100000; `null` is no limit. */
             max_mailboxes?: number | null;
+            /** @description The most storage, in bytes, the domain's mailboxes may be given together, from 1 MiB to 1 PiB; `null` is no limit. */
             max_quota_bytes_total?: number | null;
         };
         /** UpdateMailboxRequest */
@@ -2452,10 +2513,15 @@ export interface operations {
     address: {
         parameters: {
             query?: {
+                /** @description Keeps addresses containing this text, or forwarding to an address containing it, in any case. Empty: no filter. */
                 q?: string;
-                type?: string;
+                /** @description Which addresses: `all` (default), `mailbox`, or `forward` for the forwarding sources that are not mailboxes. Any other value, `forwarding` included, is read as `all`: nothing is refused and nothing is filtered. */
+                type?: "all" | "mailbox" | "forward";
+                /** @description Only this domain, by name in any case, ASCII or Unicode. A name that is malformed, unknown or out of reach gives an empty list, not an error. */
                 domain?: string;
+                /** @description The page, counted from 1; a lower value reads as 1. */
                 page?: number;
+                /** @description Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it. */
                 limit?: number;
             };
             header?: never;
@@ -2512,6 +2578,7 @@ export interface operations {
     addressCheck: {
         parameters: {
             query?: {
+                /** @description The part of the address before the `@`, such as `sales`. An empty or malformed one answers 200 with `status` `invalid` and a message, not an error. */
                 local?: string;
             };
             header?: never;
@@ -2571,25 +2638,222 @@ export interface operations {
             };
         };
     };
+    "apiToken.index": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            id: number;
+                            name: string;
+                            last_four: string;
+                            abilities: string[];
+                            domains: string[] | "all";
+                            created_at: string | null;
+                            expires_at: string;
+                            last_used_at: string | null;
+                        }[];
+                    };
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not allowed (`forbidden`), or two-factor authentication must be set up first (`two_factor_required`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    "apiToken.store": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StoreApiTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        token: string;
+                        api_token: {
+                            id: number;
+                            name: string;
+                            last_four: string;
+                            abilities: string[];
+                            domains: string[] | "all";
+                            created_at: string | null;
+                            expires_at: string;
+                            last_used_at: string | null;
+                        };
+                    };
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The user may have no API tokens (`api_tokens_disabled`: the `api_tokens` setting is `off`, or `admins` and the user is not a server admin, or they are deactivated). Checked after step-up and before the body */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The user already has 10 live tokens (`token_limit`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description CSRF token missing or wrong (`csrf_mismatch`) */
+            419: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed (`validation_failed`): `errors.name`, `errors.days`, `errors.domains` (not `"all"` or 1–200 distinct domain names; a name that does not exist and one outside the user's scope give the same message) or `errors.abilities` (an unknown name, `forwarding:sensitive` without `forwarding`, or `domains`/`blocked` on a token limited to some domains) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Step-up required (`step_up_required`): confirm the password, a code or a passkey with POST /auth/confirm-password, then retry */
+            423: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    "apiToken.destroy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not allowed (`forbidden`), or two-factor authentication must be set up first (`two_factor_required`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not one of your live tokens (`not_found`): another user's, an unknown, an already revoked or an expired one */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description CSRF token missing or wrong (`csrf_mismatch`) */
+            419: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     "auditLog.index": {
         parameters: {
             query?: {
                 /** @description A domain name in ASCII (punycode) or Unicode, any case: 422 when malformed, an empty page when unknown or not yours. */
                 domain?: string | null;
-                /** @description A user id, `mailbox:` plus a mailbox's address, `cli` or `system` (GET /audit-log/actors lists them). */
+                /** @description A user id, `mailbox:` plus a mailbox's address, `cli` or `system` (GET /audit-log/actors lists them). Anything else is a 422; an id or address nobody has gives an empty page. */
                 actor?: string | null;
+                /** @description Only rows of this group of actions. The groups are the core's and those of the modules loaded on the server, so one not listed here may exist; a name the server does not know is a 422. */
                 action_group?: "mailboxes" | "forwarding" | "domains" | "blocked" | "access" | "account" | null;
-                /** @description Inclusive: an ISO 8601 date-time with an offset (`Z` or `±hh:mm`); seconds and fractions optional. */
+                /** @description Inclusive: an ISO 8601 date-time with an offset (`Z` or `±hh:mm`); seconds and fractions optional. Any other form, or a date that does not exist, is a 422. */
                 from?: string | null;
-                /** @description Exclusive: an ISO 8601 date-time with an offset, as `from`. */
+                /** @description Exclusive: an ISO 8601 date-time with an offset, as `from`, and a 422 in the same cases. */
                 to?: string | null;
                 /**
                  * @description The paging anchor: only rows with an id up to this one. Send the first page's newest id
                  *     with every later page, so rows written meanwhile don't shift the pages; drop it when the
-                 *     filters change.
+                 *     filters change. Not a positive integer: 422.
                  */
                 before_id?: number | null;
+                /** @description The page, counted from 1; a lower value reads as 1. */
                 page?: number;
+                /** @description Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it. `per_page` does the same and wins when both are sent. */
                 limit?: number;
                 /** @description How many rows a page holds: 10 by default, at most 200. `limit` is accepted too, as on the other lists. */
                 per_page?: number;
@@ -2738,6 +3002,8 @@ export interface operations {
                             };
                             /** @description `true` when Postfix's virtual_alias_maps include the email2email map, so a catch-all is safe. */
                             catch_all: boolean;
+                            /** @description `true` when the user may create API tokens now (the `api_tokens` setting). Listing and revoking their tokens works either way. */
+                            api_tokens: boolean;
                         };
                         /** @enum {string} */
                         kind: "console";
@@ -2793,8 +3059,11 @@ export interface operations {
     "blockedAddress.index": {
         parameters: {
             query?: {
+                /** @description Keeps blocked addresses containing this text, in any case. Empty: no filter. */
                 q?: string;
+                /** @description The page, counted from 1; a lower value reads as 1. */
                 page?: number;
+                /** @description Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it. */
                 limit?: number;
             };
             header?: never;
@@ -3336,6 +3605,7 @@ export interface operations {
                             /** @enum {string} */
                             actor_kind: "you" | "user" | "deleted_user" | "cli" | "system" | "mailbox";
                             actor_name: string;
+                            via_token: string | null;
                             action: string;
                             object_type: string;
                             object_key: string;
@@ -3377,8 +3647,11 @@ export interface operations {
     "domain.index": {
         parameters: {
             query?: {
+                /** @description Keeps domains whose name contains this text, in any case. Empty: no filter. */
                 q?: string;
+                /** @description The page, counted from 1; a lower value reads as 1. */
                 page?: number;
+                /** @description Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it. */
                 limit?: number;
             };
             header?: never;
@@ -5052,10 +5325,15 @@ export interface operations {
     "forwarding.index": {
         parameters: {
             query?: {
+                /** @description Keeps sources whose address, or any of whose targets, contains this text, in any case. Empty: no filter. */
                 q?: string;
-                kind?: string;
+                /** @description Which sources: `all` (default), `local` (some target is a mailbox on this server) or `external` (some target is off this server, or out of reach). Any other value is read as `all`. */
+                kind?: "all" | "local" | "external";
+                /** @description Only sources that forward to this address (a mailbox's own keep-copy row does not count). An empty or malformed address is ignored: no filter, no error. */
                 target?: string;
+                /** @description The page, counted from 1; a lower value reads as 1. */
                 page?: number;
+                /** @description Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it. */
                 limit?: number;
             };
             header?: never;
@@ -5192,7 +5470,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Validation failed */
+            /** @description Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` for a missing list or more than 50 targets, `errors.targets.N` for a malformed or own-address target, or one whose mail would loop back or pass through more than 1000 addresses, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -5509,10 +5787,15 @@ export interface operations {
     "mailbox.index": {
         parameters: {
             query?: {
+                /** @description Keeps mailboxes whose address or display name contains this text, in any case. Empty: no filter. */
                 q?: string;
-                status?: string;
-                sort?: string;
+                /** @description Which mailboxes: `all` (default), `active`, `disabled` (switched off with disable), or `full` (at 80 % of the quota or more at the last usage reading). Any other value is read as `all`. */
+                status?: "all" | "active" | "disabled" | "full";
+                /** @description Order by address: `asc` (default) or `desc`. Any other value is read as `asc`. */
+                sort?: "asc" | "desc";
+                /** @description The page, counted from 1; a lower value reads as 1. */
                 page?: number;
+                /** @description Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it. */
                 limit?: number;
             };
             header?: never;
@@ -5639,7 +5922,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage) */
+            /** @description Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage), or the address is taken or refused, all on `errors.local`: `blocked` (it is on the blocked list), `exists_mailbox` (a mailbox is there already) or `exists_forwarding` (the address forwards somewhere: remove that first) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -5657,8 +5940,8 @@ export interface operations {
             path: {
                 /** @description The domain name */
                 domain: string;
-                /** @description The mailbox ID */
-                mailbox: number;
+                /** @description The mailbox's local part: `anna` for anna@example.org, in any case. */
+                mailbox: string;
             };
             cookie?: never;
         };
@@ -5709,8 +5992,8 @@ export interface operations {
             path: {
                 /** @description The domain name */
                 domain: string;
-                /** @description The mailbox ID */
-                mailbox: number;
+                /** @description The mailbox's local part: `anna` for anna@example.org, in any case. */
+                mailbox: string;
             };
             cookie?: never;
         };
@@ -5780,8 +6063,8 @@ export interface operations {
             path: {
                 /** @description The domain name */
                 domain: string;
-                /** @description The mailbox ID */
-                mailbox: number;
+                /** @description The mailbox's local part: `anna` for anna@example.org, in any case. */
+                mailbox: string;
             };
             cookie?: never;
         };
@@ -5845,7 +6128,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage), or `receiving` / `sendonly` is asked for while the server lacks the optional column (`schema_extension_missing`, `errors.receiving` or `errors.sendonly`; nothing of the request is applied) */
+            /** @description Validation failed (`validation_failed`), or the new quota would take the domain over its total storage limit (`domain_limit`, with the message in `errors.quota_bytes`), or `receiving` / `sendonly` is asked for while the server lacks the optional column (`schema_extension_missing`, `errors.receiving` or `errors.sendonly`; nothing of the request is applied) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -5945,8 +6228,8 @@ export interface operations {
             path: {
                 /** @description The domain name */
                 domain: string;
-                /** @description The mailbox ID */
-                mailbox: number;
+                /** @description The mailbox's local part: `anna` for anna@example.org, in any case. */
+                mailbox: string;
             };
             cookie?: never;
         };
@@ -6031,8 +6314,8 @@ export interface operations {
             path: {
                 /** @description The domain name */
                 domain: string;
-                /** @description The mailbox ID */
-                mailbox: number;
+                /** @description The mailbox's local part: `anna` for anna@example.org, in any case. */
+                mailbox: string;
             };
             cookie?: never;
         };
@@ -6099,8 +6382,8 @@ export interface operations {
             path: {
                 /** @description The domain name */
                 domain: string;
-                /** @description The mailbox ID */
-                mailbox: number;
+                /** @description The mailbox's local part: `anna` for anna@example.org, in any case. */
+                mailbox: string;
             };
             cookie?: never;
         };
@@ -6167,8 +6450,8 @@ export interface operations {
             path: {
                 /** @description The domain name */
                 domain: string;
-                /** @description The mailbox ID */
-                mailbox: number;
+                /** @description The mailbox's local part: `anna` for anna@example.org, in any case. */
+                mailbox: string;
             };
             cookie?: never;
         };
@@ -6231,8 +6514,8 @@ export interface operations {
             path: {
                 /** @description The domain name */
                 domain: string;
-                /** @description The mailbox ID */
-                mailbox: number;
+                /** @description The mailbox's local part: `anna` for anna@example.org, in any case. */
+                mailbox: string;
             };
             cookie?: never;
         };
@@ -6342,6 +6625,7 @@ export interface operations {
                                 sendonly: boolean;
                             };
                             catch_all: boolean;
+                            api_tokens: boolean;
                         };
                         modules: {
                             name: string;
@@ -6414,6 +6698,7 @@ export interface operations {
                                 sendonly: boolean;
                             };
                             catch_all: boolean;
+                            api_tokens: boolean;
                         };
                         modules: {
                             name: string;
@@ -7357,6 +7642,7 @@ export interface operations {
     search: {
         parameters: {
             query?: {
+                /** @description Text to find in domain names and addresses. Under 2 characters answers empty lists. At most 5 domains and 10 addresses come back. */
                 q?: string;
             };
             header?: never;
@@ -7452,6 +7738,8 @@ export interface operations {
                             };
                             /** @description `true` when Postfix's virtual_alias_maps include the email2email map, so a catch-all is safe. */
                             catch_all: boolean;
+                            /** @description `true` when the user may create API tokens now (the `api_tokens` setting). Listing and revoking their tokens works either way. */
+                            api_tokens: boolean;
                         };
                     } | {
                         /** @enum {boolean} */

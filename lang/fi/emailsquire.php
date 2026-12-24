@@ -122,6 +122,17 @@ return [
         'code_invalid' => 'Koodi on väärä tai vanhentunut.',
         'no_two_factor' => 'Kaksivaiheinen tunnistautuminen ei ole käytössä tililläsi. Käytä salasanaa.',
     ],
+    'api_tokens' => [
+        'limit' => 'Sinulla on jo :max API-tunnusta. Poista yksi ensin.',
+        'disabled' => 'API-tunnukset eivät ole käytössä tililläsi.',
+        'invalid' => 'API-tunnus puuttuu tai ei kelpaa.',
+        'ability' => 'Tällä API-tunnuksella ei ole oikeutta “:ability”.',
+        'domains_invalid' => 'Käytä arvoa "all" tai 1–:max eri verkkotunnuksen nimen luetteloa.',
+        'domains_unknown' => 'Jotakin verkkotunnusta ei ole tai et voi käyttää sitä.',
+        'sensitive_needs_forwarding' => 'Oikeus “forwarding:sensitive” vaatii oikeuden “forwarding”.',
+        'needs_all_domains' => 'Oikeudet “domains” ja “blocked” ovat vain API-tunnuksille, jotka ulottuvat kaikkiin verkkotunnuksiin.',
+        'forwarding_sensitive' => 'Tällä API-tunnuksella ei voi muuttaa postilaatikon edelleenlähetystä eikä lisätä kohdetta, joka on API-tunnuksen verkkotunnusten ulkopuolella. Siihen tarvitaan oikeus “forwarding:sensitive”.',
+    ],
     'two_factor' => [
         'code_invalid' => 'Koodi on väärä tai vanhentunut.',
         'recovery_code_invalid' => 'Varakoodi on väärä tai jo käytetty.',

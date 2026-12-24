@@ -209,7 +209,7 @@ it('audits the reset as the user, with no password-like value anywhere in the ro
         ->and($audit->actor_type)->toBe('user')
         ->and($audit->actor_id)->toBe((string) $user->id);
     $row = json_encode(DB::table('audit_log')->where('id', $audit->id)->first());
-    expect($row)->not->toContain('passphrase')->not->toContain($token)->not->toMatch('/"[^"]*(pass|token|secret|hash)[^"]*":/i');
+    expect($row)->not->toContain('passphrase')->not->toContain($token)->not->toMatch('/"(?!api_token_(id|name)")[^"]*(pass|token|secret|hash)[^"]*":/i');
 });
 
 it('refuses a link a second time', function () {

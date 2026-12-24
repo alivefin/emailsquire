@@ -8,6 +8,7 @@ use Dedoc\Scramble\OpenApiContext;
 use Dedoc\Scramble\Support\Generator\Combined\AnyOf;
 use Dedoc\Scramble\Support\Generator\OpenApi;
 use Dedoc\Scramble\Support\Generator\Operation;
+use Dedoc\Scramble\Support\Generator\Parameter;
 use Dedoc\Scramble\Support\Generator\Reference;
 use Dedoc\Scramble\Support\Generator\RequestBodyObject;
 use Dedoc\Scramble\Support\Generator\Response;
@@ -45,6 +46,10 @@ class ApiDocumentTransformer implements DocumentTransformer
     private const BUSY = 'Conflict: `busy` (someone else is changing this address; retry)';
 
     private const DOMAIN_LIMIT = 'Validation failed (`validation_failed`), or the domain\'s mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage)';
+
+    private const FORWARDING_422 = 'Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` for a missing list or more than 50 targets, `errors.targets.N` for a malformed or own-address target, or one whose mail would loop back or pass through more than 1000 addresses, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`)';
+
+    private const QUOTA_LIMIT = 'Validation failed (`validation_failed`), or the new quota would take the domain over its total storage limit (`domain_limit`, with the message in `errors.quota_bytes`)';
 
     private const NOT_ENABLED = 'Two-factor authentication is not turned on (`two_factor_not_enabled`)';
 
@@ -84,6 +89,60 @@ class ApiDocumentTransformer implements DocumentTransformer
 
     private const TWO_FACTOR_REQUIRED = 'Not allowed (`forbidden`), or two-factor authentication must be set up first (`two_factor_required`)';
 
+    private const PAGE = 'The page, counted from 1; a lower value reads as 1.';
+
+    private const LIMIT = 'Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.';
+
+    /**
+     * What the list controllers read with `$request->query()` and Scramble cannot describe, keyed by
+     * "method path": [description, the fixed values or null]. A value outside the fixed ones is not an
+     * error here: the code reads it as the default, which each description says.
+     */
+    private const QUERY = [
+        'get /addresses' => [
+            'q' => ['Keeps addresses containing this text, or forwarding to an address containing it, in any case. Empty: no filter.', null],
+            'type' => ['Which addresses: `all` (default), `mailbox`, or `forward` for the forwarding sources that are not mailboxes. Any other value, `forwarding` included, is read as `all`: nothing is refused and nothing is filtered.', ['all', 'mailbox', 'forward']],
+            'domain' => ['Only this domain, by name in any case, ASCII or Unicode. A name that is malformed, unknown or out of reach gives an empty list, not an error.', null],
+            'page' => [self::PAGE, null],
+            'limit' => [self::LIMIT, null],
+        ],
+        'get /domains/{domain}/addresses/check' => [
+            'local' => ['The part of the address before the `@`, such as `sales`. An empty or malformed one answers 200 with `status` `invalid` and a message, not an error.', null],
+        ],
+        'get /audit-log' => [
+            'action_group' => ['Only rows of this group of actions. The groups are the core\'s and those of the modules loaded on the server, so one not listed here may exist; a name the server does not know is a 422.', null],
+            'page' => [self::PAGE, null],
+            'limit' => [self::LIMIT.' `per_page` does the same and wins when both are sent.', null],
+        ],
+        'get /blocked-addresses' => [
+            'q' => ['Keeps blocked addresses containing this text, in any case. Empty: no filter.', null],
+            'page' => [self::PAGE, null],
+            'limit' => [self::LIMIT, null],
+        ],
+        'get /domains' => [
+            'q' => ['Keeps domains whose name contains this text, in any case. Empty: no filter.', null],
+            'page' => [self::PAGE, null],
+            'limit' => [self::LIMIT, null],
+        ],
+        'get /domains/{domain}/forwarding' => [
+            'q' => ['Keeps sources whose address, or any of whose targets, contains this text, in any case. Empty: no filter.', null],
+            'kind' => ['Which sources: `all` (default), `local` (some target is a mailbox on this server) or `external` (some target is off this server, or out of reach). Any other value is read as `all`.', ['all', 'local', 'external']],
+            'target' => ['Only sources that forward to this address (a mailbox\'s own keep-copy row does not count). An empty or malformed address is ignored: no filter, no error.', null],
+            'page' => [self::PAGE, null],
+            'limit' => [self::LIMIT, null],
+        ],
+        'get /domains/{domain}/mailboxes' => [
+            'q' => ['Keeps mailboxes whose address or display name contains this text, in any case. Empty: no filter.', null],
+            'status' => ['Which mailboxes: `all` (default), `active`, `disabled` (switched off with disable), or `full` (at 80 % of the quota or more at the last usage reading). Any other value is read as `all`.', ['all', 'active', 'disabled', 'full']],
+            'sort' => ['Order by address: `asc` (default) or `desc`. Any other value is read as `asc`.', ['asc', 'desc']],
+            'page' => [self::PAGE, null],
+            'limit' => [self::LIMIT, null],
+        ],
+        'get /search' => [
+            'q' => ['Text to find in domain names and addresses. Under 2 characters answers empty lists. At most 5 domains and 10 addresses come back.', null],
+        ],
+    ];
+
     /**
      * Problems Scramble cannot see because they are thrown below the controller (Conflict from the
      * repositories, Grants, ConsoleUsers and SourceLock, DomainLimitExceeded from DomainLimits), by
@@ -117,15 +176,18 @@ class ApiDocumentTransformer implements DocumentTransformer
         'delete /users/{user}' => [409 => self::USER_GUARDS],
         'post /users/{user}/grants' => [409 => 'Conflict: `already_has_access` (the user is a server admin, who has every domain)'],
         'post /users/{user}/two-factor/reset' => [409 => 'Conflict: `cannot_change_self` (not on yourself) or `two_factor_not_enabled` (the user has neither confirmed two-factor authentication nor a passkey)'],
-        'post /domains/{domain}/mailboxes' => [409 => 'Conflict: `busy` or `archiving` (the address is still being archived)', 422 => self::DOMAIN_LIMIT],
-        'patch /domains/{domain}/mailboxes/{mailbox}' => [409 => self::BUSY, 422 => self::DOMAIN_LIMIT.', or `receiving` / `sendonly` is asked for while the server lacks the optional column (`schema_extension_missing`, `errors.receiving` or `errors.sendonly`; nothing of the request is applied)'],
+        'post /domains/{domain}/mailboxes' => [409 => 'Conflict: `busy` or `archiving` (the address is still being archived)', 422 => self::DOMAIN_LIMIT.', or the address is taken or refused, all on `errors.local`: `blocked` (it is on the blocked list), `exists_mailbox` (a mailbox is there already) or `exists_forwarding` (the address forwards somewhere: remove that first)'],
+        'patch /domains/{domain}/mailboxes/{mailbox}' => [409 => self::BUSY, 422 => self::QUOTA_LIMIT.', or `receiving` / `sendonly` is asked for while the server lacks the optional column (`schema_extension_missing`, `errors.receiving` or `errors.sendonly`; nothing of the request is applied)'],
         'delete /domains/{domain}/mailboxes/{mailbox}' => [409 => self::BUSY],
         'post /domains/{domain}/mailboxes/{mailbox}/password' => [409 => self::BUSY],
         'post /domains/{domain}/mailboxes/{mailbox}/welcome' => [429 => 'Too many requests (`too_many_requests`): 10 welcome emails an hour per user'],
         'post /domains/{domain}/mailboxes/{mailbox}/disable' => [409 => self::BUSY],
         'post /domains/{domain}/mailboxes/{mailbox}/enable' => [409 => self::BUSY],
         'post /domains/{domain}/mailboxes/bulk' => [409 => self::BUSY, 422 => self::DOMAIN_LIMIT],
-        'put /domains/{domain}/forwarding/{local}' => [409 => 'Conflict: `busy` or `archiving` (the address is still being archived)'],
+        'put /domains/{domain}/forwarding/{local}' => [
+            409 => 'Conflict: `busy` or `archiving` (the address is still being archived)',
+            422 => self::FORWARDING_422,
+        ],
         'delete /domains/{domain}/forwarding/{local}' => [409 => self::BUSY],
         'put /domains/{domain}/forwarding/@' => [409 => 'Conflict: `catch_all_unsupported` (Postfix\'s virtual_alias_maps has no email2email map, or the app can\'t read the Postfix configuration to tell; `detail` says which) or `busy`'],
         'delete /domains/{domain}/forwarding/@' => [404 => 'The domain is not found, or has no catch-all (`not_found`)', 409 => self::BUSY],
@@ -222,6 +284,12 @@ class ApiDocumentTransformer implements DocumentTransformer
             422 => 'Validation failed (`validation_failed`, `errors.name`); the credential did not verify (`passkey_failed`, `errors.credential`: one answer whatever failed: no options from POST /me/passkeys/options in this session, options older than 5 minutes or already used (each is good for one attempt), the wrong origin or RP ID, no user verification, a malformed or already registered credential); or the user already has 10 passkeys (`too_many_passkeys`, `errors.credential`)',
             429 => self::STEP_UP_LIMIT,
         ],
+        'post /me/tokens' => [
+            403 => 'The user may have no API tokens (`api_tokens_disabled`: the `api_tokens` setting is `off`, or `admins` and the user is not a server admin, or they are deactivated). Checked after step-up and before the body',
+            409 => 'The user already has 10 live tokens (`token_limit`)',
+            422 => 'Validation failed (`validation_failed`): `errors.name`, `errors.days`, `errors.domains` (not `"all"` or 1–200 distinct domain names; a name that does not exist and one outside the user\'s scope give the same message) or `errors.abilities` (an unknown name, `forwarding:sensitive` without `forwarding`, or `domains`/`blocked` on a token limited to some domains)',
+        ],
+        'delete /me/tokens/{id}' => [404 => 'Not one of your live tokens (`not_found`): another user\'s, an unknown, an already revoked or an expired one'],
         'patch /me/passkeys/{id}' => [404 => self::NOT_YOUR_PASSKEY],
         'delete /me/passkeys/{id}' => [404 => self::NOT_YOUR_PASSKEY, 409 => self::LAST_SECOND_FACTOR],
     ];
@@ -241,9 +309,13 @@ class ApiDocumentTransformer implements DocumentTransformer
         foreach ($document->paths as $path) {
             foreach ($path->operations as $operation) {
                 $route = '/'.ltrim($path->path, '/');
-                $this->fixOperation($operation, $route);
+                // An API token route answers as its console twin does where the code is shared, so it
+                // finds that twin's extra problems and path fixes; the middleware lists use the full path.
+                $twin = str_starts_with($route, '/token/') ? substr($route, strlen('/token')) : $route;
+                $this->fixOperation($operation, $twin);
+                $this->fixParameters($operation, strtolower($operation->method).' '.$twin);
                 $key = strtolower($operation->method).' '.$route;
-                $extra = self::EXTRA_PROBLEMS[$key] ?? [];
+                $extra = self::EXTRA_PROBLEMS[strtolower($operation->method).' '.$twin] ?? [];
                 if (isset($stepUp[$key])) {
                     $extra += [423 => self::DESCRIPTIONS[423]];
                 }
@@ -286,6 +358,37 @@ class ApiDocumentTransformer implements DocumentTransformer
                 $flag = new BooleanType;
                 $flag->setDescription('`true` signs in to the mailbox only: the console account is not tried, so an address whose console and mail passwords are the same reaches its portal. Absent or `false`, the console account is tried first.');
                 $schema->type->addProperty('mailbox', $flag);
+            }
+            // `domains` is "all" or a list of names, which no single rule says.
+            if (Str::afterLast($name, '\\') === 'StoreApiTokenRequest' && $schema->type instanceof ObjectType) {
+                $names = new ArrayType;
+                $names->setItems(new StringType);
+                $either = new AnyOf;
+                $either->items = [(new StringType)->enum(['all']), $names];
+                $either->setDescription('`"all"`, or 1–200 distinct names of domains the user may reach.');
+                $schema->type->addProperty('domains', $either);
+                $schema->type->addProperty('days', (new IntegerType)->enum([30, 90, 365])->setDescription('How long the token lasts: 30, 90 or 365 days.'));
+            }
+        }
+    }
+
+    /** The `{mailbox}` of a route is the address's local part, not the id Scramble reads off the model; the query parameters get their meaning. */
+    private function fixParameters(Operation $operation, string $key): void
+    {
+        foreach ($operation->parameters as $parameter) {
+            if (! $parameter instanceof Parameter) {
+                continue;
+            }
+            if ($parameter->in === 'path' && $parameter->name === 'mailbox') {
+                $parameter->description = 'The mailbox\'s local part: `anna` for anna@example.org, in any case.';
+                $parameter->schema = $this->schema(new StringType);
+            }
+            if ($parameter->in === 'query' && isset(self::QUERY[$key][$parameter->name])) {
+                [$description, $values] = self::QUERY[$key][$parameter->name];
+                $parameter->description = $description;
+                if ($values !== null) {
+                    $parameter->schema = $this->schema((new StringType)->enum($values));
+                }
             }
         }
     }
@@ -354,6 +457,14 @@ class ApiDocumentTransformer implements DocumentTransformer
                 $this->response(202, 'Queued.'),
                 ...array_values(array_filter($operation->responses ?? [], fn (Response|Reference $response) => $this->code($response) !== 202)),
             ];
+        } elseif ($path === '/me/tokens' && strtolower($operation->method) === 'post') {
+            // Always 201; Scramble reads the json() call as a 200.
+            foreach ($operation->responses ?? [] as $response) {
+                if ($response instanceof Response && (int) $response->code === 200) {
+                    $response->code = 201;
+                    $response->setDescription('Created');
+                }
+            }
         } elseif ($path === '/me/passkeys' && strtolower($operation->method) === 'post') {
             // Always 201; Scramble reads the json() call as a 200. The credential is the browser's
             // PublicKeyCredential object, which the `array` rule makes look like a list.
@@ -539,7 +650,8 @@ class ApiDocumentTransformer implements DocumentTransformer
         $capabilities = new ObjectType;
         $capabilities->addProperty('schema_extension', $extension);
         $capabilities->addProperty('catch_all', (new BooleanType)->setDescription('`true` when Postfix\'s virtual_alias_maps include the email2email map, so a catch-all is safe.'));
-        $capabilities->setRequired(['schema_extension', 'catch_all']);
+        $capabilities->addProperty('api_tokens', (new BooleanType)->setDescription('`true` when the user may create API tokens now (the `api_tokens` setting). Listing and revoking their tokens works either way.'));
+        $capabilities->setRequired(['schema_extension', 'catch_all', 'api_tokens']);
         $capabilities->setDescription('What this server supports; the console shows only the controls that would work. Console users only: the portal\'s `/portal/me` has none.');
         $user->addProperty('capabilities', $capabilities);
         $user->setRequired(['id', 'name', 'email', 'is_server_admin', 'locale', 'two_factor', 'second_factor', 'passkeys', 'two_factor_required', 'managers_can_share', 'landing', 'capabilities']);

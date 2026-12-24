@@ -19,12 +19,14 @@ jobs:
           tools: composer:v2
       - run: composer install --no-interaction --prefer-dist
       # A fixed version: the one on the runner is older and reports code that newer ones accept.
-      - run: docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:v0.12.0 scripts/*.sh scripts/setup/*.sh scripts/root-artisan scripts/emailsquire-setup tests/install/*.sh tests/install/scenarios/*.sh tests/install/self-test/*.sh
+      - run: docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:v0.12.0 scripts/*.sh scripts/setup/*.sh scripts/root-artisan scripts/emailsquire-setup tests/install/*.sh tests/install/scenarios/*.sh tests/install/self-test/*.sh clients/agent/emailsquire/scripts/emailsquire tests/client/run.sh
+      - run: tests/client/run.sh
       - run: vendor/bin/pint --test
       - run: vendor/bin/phpstan analyse
       - run: vendor/bin/psalm --taint-analysis --no-cache
       - run: composer audit
       - run: php artisan emailsquire:openapi /tmp/openapi.json && diff -u resources/js/api/openapi.json /tmp/openapi.json
+      - run: php artisan emailsquire:openapi --token --output=/tmp/token.json && diff -u clients/agent/emailsquire/reference/openapi.json /tmp/token.json
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

@@ -83,7 +83,11 @@ export function useModal(
                 return;
             }
             const active = document.activeElement;
-            if (e.shiftKey && (active === firstItem || active === panel.current || !panel.current.contains(active))) {
+            // Nothing to stop at before the first item: from there, from the panel itself, or from something focused
+            // by script ahead of it (a heading, say), Shift+Tab would leave the panel.
+            const atStart =
+                active === firstItem || (active !== null && (active.compareDocumentPosition(firstItem) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+            if (e.shiftKey && (atStart || !panel.current.contains(active))) {
                 e.preventDefault();
                 lastItem.focus();
             } else if (!e.shiftKey && (active === lastItem || !panel.current.contains(active))) {

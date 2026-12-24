@@ -22,7 +22,7 @@ it('turns off confirmed two-factor for an admin who lost both phone and recovery
     tfaEnrol($user);
 
     $this->artisan('emailsquire:reset-two-factor', ['email' => 'Boss@Example.org'])
-        ->expectsOutput('Two-factor authentication is off and the passkeys are deleted for boss@example.org; they can sign in with their password and set it up again.')
+        ->expectsOutput('Two-factor authentication is off, and the passkeys are deleted and the API tokens revoked for boss@example.org; they can sign in with their password and set it up again.')
         ->assertExitCode(0);
 
     $user->refresh();
@@ -85,7 +85,7 @@ it('deletes the passkeys of a passkey-only user, disabled ones too, and their re
     passkeyEnrol($user, new FakeAuthenticator, 'Old phone', disabled: true);
 
     $this->artisan('emailsquire:reset-two-factor', ['email' => 'boss@example.org'])
-        ->expectsOutput('Two-factor authentication is off and the passkeys are deleted for boss@example.org; they can sign in with their password and set it up again.')
+        ->expectsOutput('Two-factor authentication is off, and the passkeys are deleted and the API tokens revoked for boss@example.org; they can sign in with their password and set it up again.')
         ->assertExitCode(0);
 
     expect(Passkey::query()->where('user_id', $user->id)->count())->toBe(0)

@@ -4,6 +4,7 @@ namespace App\Auth;
 
 use App\Models\User;
 use Illuminate\Auth\Passwords\PasswordBroker;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Password;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -11,6 +12,8 @@ use Illuminate\Validation\ValidationException;
 /** One-time setup links for console users: a password-reset token on the `admin_setup` broker. */
 class AdminSetup
 {
+    public function __construct(private readonly ApiTokens $tokens) {}
+
     /** Creates (replacing any earlier) setup token for the user and returns its plaintext. */
     public function issue(User $user): string
     {
@@ -18,8 +21,8 @@ class AdminSetup
     }
 
     /**
-     * Sets the user's first password if the token is valid for that email and the user is active, and
-     * spends the token.
+     * Sets the user's password if the token is valid for that email and the user is active, revokes their
+     * API tokens in the same transaction, and spends the token. The caller ends the other sessions.
      *
      * @throws ValidationException
      */
@@ -35,7 +38,11 @@ class AdminSetup
                 if (! $user->isActive()) {
                     return;
                 }
-                $user->forceFill(['password' => $password, 'password_set_at' => now(), 'remember_token' => null])->save();
+                DB::transaction(function () use ($user, $password): void {
+                    $user->forceFill(['password' => $password, 'password_set_at' => now(), 'remember_token' => null])->save();
+                    // Nobody is signed in on this request; the user acted, with the link.
+                    $this->tokens->revokeAllFor($user, 'sessions_ended', $user);
+                });
                 $completed = $user;
             },
         );

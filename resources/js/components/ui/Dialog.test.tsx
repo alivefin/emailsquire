@@ -61,6 +61,26 @@ describe('Dialog', () => {
         expect(onClose).toHaveBeenCalledTimes(2);
     });
 
+    it('keeps Shift+Tab inside from a heading before the first control', async () => {
+        render(
+            <MemoryRouter>
+                <Nav />
+                <Dialog open onClose={vi.fn()} title="Done" footer={<button>Close</button>}>
+                    <h3 tabIndex={-1}>Copy it now</h3>
+                    <button>Copy</button>
+                </Dialog>
+            </MemoryRouter>,
+        );
+        screen.getByRole('heading', { name: 'Copy it now' }).focus();
+        await userEvent.tab({ shift: true });
+        expect(screen.getByRole('button', { name: 'Close' })).toHaveFocus();
+        await userEvent.tab({ shift: true });
+        expect(screen.getByRole('button', { name: 'Copy' })).toHaveFocus();
+        screen.getByRole('heading', { name: 'Copy it now' }).focus();
+        await userEvent.tab();
+        expect(screen.getByRole('button', { name: 'Copy' })).toHaveFocus();
+    });
+
     it('closes on a pathname change but not a search-only change', async () => {
         const onClose = setup();
         await userEvent.click(screen.getByText('Go search'));

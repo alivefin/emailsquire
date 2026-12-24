@@ -122,6 +122,17 @@ return [
         'code_invalid' => 'The code is wrong or has expired.',
         'no_two_factor' => 'Two-factor authentication is not turned on for your account. Use your password.',
     ],
+    'api_tokens' => [
+        'limit' => 'You already have :max API tokens. Revoke one first.',
+        'disabled' => 'API tokens are not available for your account.',
+        'invalid' => 'The API token is missing or not valid.',
+        'ability' => 'This API token does not have the permission “:ability”.',
+        'domains_invalid' => 'Use "all" or a list of 1 to :max different domain names.',
+        'domains_unknown' => 'One of the domains does not exist or is not one you can use.',
+        'sensitive_needs_forwarding' => 'The permission “forwarding:sensitive” needs the permission “forwarding”.',
+        'needs_all_domains' => 'The permissions “domains” and “blocked” are only for tokens that reach all domains.',
+        'forwarding_sensitive' => 'This API token can’t change a mailbox’s forwarding or add a destination outside the token’s domains. That needs the permission “forwarding:sensitive”.',
+    ],
     'two_factor' => [
         'code_invalid' => 'The code is wrong or has expired.',
         'recovery_code_invalid' => 'That recovery code is wrong or has already been used.',

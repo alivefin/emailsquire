@@ -1,8 +1,10 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import i18next from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { apiFetch } from '../../api/client';
 import { ApiProblem, fieldErrors, problemMessage } from '../../api/problems';
+import { queryKeys } from '../../api/types';
 import { Button } from '../../components/ui/Button';
 import { PasswordField } from '../../components/ui/PasswordField';
 import { TextInput } from '../../components/ui/TextInput';
@@ -26,6 +28,7 @@ function toErrors(e: unknown): Errors {
  */
 export function PasswordSection() {
     const { t } = useTranslation('profile');
+    const queryClient = useQueryClient();
     const toast = useToast();
     const locale = useLocale();
     const newMsgId = useId();
@@ -57,6 +60,8 @@ export function PasswordSection() {
             setPassword('');
             setConfirmation('');
             toast.show({ kind: 'success', text: t('password.changed') });
+            // The server revoked them with the other sessions.
+            void queryClient.invalidateQueries({ queryKey: queryKeys.apiTokens });
         } catch (err) {
             setErrors(toErrors(err));
         } finally {

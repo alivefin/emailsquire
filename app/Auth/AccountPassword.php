@@ -12,13 +12,17 @@ use Illuminate\Support\Facades\Password;
 use Illuminate\Support\Str;
 
 /**
- * Password and session changes a user makes to their own account. Each change, the sessions it ends
- * and its audit row commit together; the security notice is queued after the commit. Audit rows name
- * the user by email and never carry a password or a token.
+ * Password and session changes a user makes to their own account. Each change, the sessions it ends,
+ * the API tokens it revokes (all of the user's) and its audit rows commit together; the security
+ * notice is queued after the commit. Audit rows name the user by email and never carry a password or
+ * a token.
  */
 final class AccountPassword
 {
-    public function __construct(private readonly AuditLog $audit) {}
+    public function __construct(
+        private readonly AuditLog $audit,
+        private readonly ApiTokens $tokens,
+    ) {}
 
     /**
      * Sets a new password with a forgotten-password token (the `users` broker) and ends every session
@@ -43,6 +47,7 @@ final class AccountPassword
                     $user->forceFill(['password' => $password, 'password_set_at' => now(), 'remember_token' => null])->save();
                     OtherSessions::end($user, null);
                     // Nobody is signed in on this request; the user acted, with the emailed link.
+                    $this->tokens->revokeAllFor($user, 'sessions_ended', $user);
                     $this->audit->record('user.password_reset', 'user', $user->email, actor: $user);
                 });
                 $done = $user;
@@ -69,16 +74,23 @@ final class AccountPassword
             // after the request, so it stays valid while the others are gone.
             $session->regenerate(true);
             OtherSessions::end($user, $session->getId());
+            $this->tokens->revokeAllFor($user, 'sessions_ended');
             $this->audit->record('user.password_changed', 'user', $user->email);
         });
         Notify::security($user, 'password_changed');
     }
 
-    /** "Sign out everywhere": ends every session of the user but $keepSessionId; answers how many. */
+    /**
+     * "Sign out everywhere": ends every session of the user but $keepSessionId and revokes their API
+     * tokens; answers how many sessions.
+     */
     public function signOutOthers(User $user, string $keepSessionId): int
     {
         $count = DB::transaction(function () use ($user, $keepSessionId): int {
+            // The user's row before their tokens, as ApiTokens::create() takes them.
+            User::query()->whereKey($user->getKey())->lockForUpdate()->first();
             $count = OtherSessions::end($user, $keepSessionId);
+            $this->tokens->revokeAllFor($user, 'sessions_ended');
             $this->audit->record('user.sessions_revoked', 'user', $user->email, null, ['count' => $count]);
 
             return $count;

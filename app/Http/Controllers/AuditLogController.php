@@ -16,7 +16,7 @@ class AuditLogController extends Controller
      * What happened on the user's domains, newest first (ties broken by id); a server admin sees every row.
      *
      * Anyone else sees the rows of the domains they have a role on, without account and server
-     * history (`admin.*`, `maildir.*`, `user.*` except `user.invited`). `domain` follows the console's
+     * history (`admin.*`, `maildir.*`, `api_token.*`, `user.*` except `user.invited`). `domain` follows the console's
      * domain rules (422 when malformed); one that is unknown or outside the user's domains gives an
      * empty page. `actor` is a user id, `mailbox:` plus a mailbox's address, `cli` or `system`
      * (GET /audit-log/actors lists them). `from` (inclusive) and `to` (exclusive) are ISO 8601

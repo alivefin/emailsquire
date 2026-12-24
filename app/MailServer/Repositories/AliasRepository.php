@@ -2,12 +2,14 @@
 
 namespace App\MailServer\Repositories;
 
+use App\Auth\DomainScope;
 use App\Auth\Mailbox\MailboxPrincipal;
 use App\MailServer\Address\DomainName;
 use App\MailServer\Address\EmailAddress;
 use App\MailServer\AddressClaims;
 use App\MailServer\AuditLog;
 use App\MailServer\Exceptions\ClaimRefused;
+use App\MailServer\Exceptions\ForwardingSensitive;
 use App\MailServer\Exceptions\SelfServiceDisabled;
 use App\MailServer\Models\Alias;
 use App\MailServer\Models\Domain;
@@ -52,10 +54,15 @@ class AliasRepository
      * 422 on `targets.N`, and so is, when the domain has a catch-all, a target on the domain that is
      * neither a mailbox nor forwarding (a typo the catch-all would swallow).
      *
+     * $reach limits the change to what an API token without `forwarding:sensitive` may do; null is no
+     * limit. Refused with ForwardingSensitive: a source that is a mailbox, before anything else is said
+     * about it; and, before the targets are walked, one the source does not have yet on a domain outside
+     * $reach, whether that domain is on this server or not.
+     *
      * @param  array<int, EmailAddress>  $targets  normalised and de-duplicated, 1 to 50, keyed by their
      *                                             position in the request (for the error's field)
      */
-    public function replace(Domain $d, EmailAddress $source, array $targets, bool $keepCopy, bool $redirectMailbox): void
+    public function replace(Domain $d, EmailAddress $source, array $targets, bool $keepCopy, bool $redirectMailbox, ?DomainScope $reach = null): void
     {
         $address = $source->address();
         $destinations = array_map(fn (EmailAddress $t) => $t->address(), $targets);
@@ -64,10 +71,17 @@ class AliasRepository
             $this->claims->assertCanSetCatchAll();
         }
 
-        SourceLock::run($address, fn () => DB::transaction(function () use ($d, $source, $address, $destinations, $keepCopy, $redirectMailbox, $catchAll) {
+        SourceLock::run($address, fn () => DB::transaction(function () use ($d, $source, $address, $destinations, $keepCopy, $redirectMailbox, $catchAll, $reach) {
             // Lock order: domain row, then mailbox rows, then alias rows. A domain delete holds the row
             // FOR UPDATE, so this waits for it and then 404s instead of writing rows under a deleted domain.
             Domain::query()->whereKey($d->getKey())->sharedLock()->firstOrFail();
+
+            $reachable = $reach === null ? null : $this->lockReachable($destinations, $reach);
+            // Locking the source where no mailbox is keeps one from being created there until we commit,
+            // even by a writer that takes neither SourceLock nor the domain row's lock.
+            if ($reach !== null && Mailbox::query()->where('email', $address)->sharedLock()->exists()) {
+                throw new ForwardingSensitive;
+            }
 
             if (! $catchAll) {
                 $this->claims->assertCanForward($source, $keepCopy, $redirectMailbox);
@@ -83,6 +97,15 @@ class AliasRepository
 
             $existing = Alias::query()->whereRaw(self::LOWER_BINARY.' = ?', [$address])->orderBy('id')->lockForUpdate()->get();
             [$oldTargets, $oldSelfCopy] = $this->split($existing, $address);
+
+            // Before the walk below, whose answers would tell about a domain out of reach.
+            if ($reachable !== null) {
+                foreach (array_diff($destinations, $oldTargets) as $added) {
+                    if (! isset($reachable[substr($added, (int) strrpos($added, '@') + 1)])) {
+                        throw new ForwardingSensitive;
+                    }
+                }
+            }
 
             // Plain reads: every alias row is already locked FOR UPDATE above (the source has no index,
             // so the locking read covers the table), and share-locking the mailboxes the walk meets now
@@ -125,18 +148,24 @@ class AliasRepository
     /**
      * Removes every row of a source. An empty $local is the domain's catch-all, audited as
      * `forwarding.catch_all_removed`; removing one needs no server support (it only gives existing
-     * mailboxes their mail back).
+     * mailboxes their mail back). With $reach (see replace()) a source that is a mailbox is refused with
+     * ForwardingSensitive, whether or not it has rows.
      *
      * @return int rows deleted; 404 when the source had none
      */
-    public function remove(Domain $d, string $local): int
+    public function remove(Domain $d, string $local, ?DomainScope $reach = null): int
     {
         $address = strtolower($local.'@'.$d->name);
         $catchAll = $local === '';
 
-        $removed = SourceLock::run($address, fn () => DB::transaction(function () use ($d, $address, $catchAll) {
+        $removed = SourceLock::run($address, fn () => DB::transaction(function () use ($d, $address, $catchAll, $reach) {
             $query = Alias::query()->where('domain_id', $d->id)->whereRaw(self::LOWER_BINARY.' = ?', [$address]);
             $existing = (clone $query)->orderBy('id')->lockForUpdate()->get();
+            // A plain read: a mailbox lock after the alias locks would go against the lock order. The
+            // console creates mailboxes under the same SourceLock, so none of its own can appear meanwhile.
+            if ($reach !== null && Mailbox::query()->where('email', $address)->exists()) {
+                throw new ForwardingSensitive;
+            }
             if ($existing->isEmpty()) {
                 return 0;
             }
@@ -358,6 +387,28 @@ class AliasRepository
         }
 
         return $result === 'removed';
+    }
+
+    /**
+     * The domains of $destinations that are on this server within $reach, share-locked so that none is
+     * deleted (and its addresses left pointing outside) before the caller commits. Taken with the
+     * domain locks, before any mailbox or alias lock.
+     *
+     * @param  array<int, string>  $destinations  lowercased addresses
+     * @return array<string, true> lowercased domain names
+     */
+    private function lockReachable(array $destinations, DomainScope $reach): array
+    {
+        $names = array_map(fn (string $t): string => substr($t, (int) strrpos($t, '@') + 1), $destinations);
+        $query = Domain::query()->whereIn('name', array_values(array_unique($names)));
+        $reach->constrain($query, 'id');
+
+        $reachable = [];
+        foreach ($query->orderBy('id')->sharedLock()->get() as $domain) {
+            $reachable[strtolower($domain->name)] = true;
+        }
+
+        return $reachable;
     }
 
     /**

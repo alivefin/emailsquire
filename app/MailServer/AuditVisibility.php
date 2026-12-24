@@ -32,7 +32,7 @@ class AuditVisibility
 
     /**
      * The same rule from a DomainScope: DomainAccess::scope() is every domain exactly for an active
-     * server admin, so a scope that is not "all" is a non-admin's.
+     * server admin without a limited API token, so any other scope reads as a non-admin's.
      *
      * @param  Builder<AuditEntry>  $q
      */
