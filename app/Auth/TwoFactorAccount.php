@@ -22,12 +22,16 @@ use Laravel\Fortify\Fortify;
  */
 final class TwoFactorAccount
 {
+    /** How often reset() runs its transaction on a deadlock or error 1020 (DB::transaction's attempts). */
+    private const ATTEMPTS = 3;
+
     public function __construct(
         private readonly EnableTwoFactorAuthentication $enable,
         private readonly ConfirmTwoFactorAuthentication $confirm,
         private readonly DisableTwoFactorAuthentication $disable,
         private readonly GenerateNewRecoveryCodes $generate,
         private readonly AuditLog $audit,
+        private readonly ApiTokens $tokens,
     ) {}
 
     /**
@@ -136,15 +140,17 @@ final class TwoFactorAccount
     /**
      * Turns another user's second factors off, for a user who lost their authenticator, their passkeys
      * and the recovery codes (passkeys spec decision 10): under a row lock, deletes every passkey
-     * (disabled ones too), clears a confirmed TOTP secret and its confirmation, and the recovery codes;
-     * audits it and emails the user. A server admin does it with POST /users/{user}/two-factor/reset
-     * (audited as `user.two_factor_reset`, the notice naming the request's IP); an operator with
+     * (disabled ones too), clears a confirmed TOTP secret and its confirmation, and the recovery codes,
+     * and revokes the user's API tokens; audits it and emails the user. A server admin does it with
+     * POST /users/{user}/two-factor/reset (audited as `user.two_factor_reset`, the notice naming the request's IP); an operator with
      * `emailsquire:reset-two-factor` ($fromConsole: audited as `user.two_factor_disabled`, as since 2b,
      * the notice naming no IP). False, changing nothing, when $target has neither confirmed TOTP nor a
      * passkey. An unconfirmed TOTP secret is left alone, but its recovery codes are cleared too.
      */
     public function reset(User $target, bool $fromConsole = false): bool
     {
+        // Retried like ConsoleUsers' writes: a token used after our first read makes MariaDB refuse its lock
+        // (1020), and the retry reads afresh. Inside ConsoleUsers' transaction, that one is retried.
         $reset = DB::transaction(function () use ($target, $fromConsole): bool {
             $locked = User::query()->lockForUpdate()->find($target->id);
             if (! $locked instanceof User) {
@@ -163,10 +169,11 @@ final class TwoFactorAccount
                 $locked->forceFill(['two_factor_recovery_codes' => null])->save();
             }
             $this->audit->record($fromConsole ? 'user.two_factor_disabled' : 'user.two_factor_reset', 'user', $locked->email);
+            $this->tokens->revokeAllFor($locked, 'two_factor_reset');
             $target->setRawAttributes($locked->getAttributes(), true);
 
             return true;
-        });
+        }, self::ATTEMPTS);
 
         if ($reset) {
             // After the outermost transaction commits: ConsoleUsers runs this inside its own, which a

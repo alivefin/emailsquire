@@ -20,7 +20,7 @@
     },
     "password": {
         "title": "Password",
-        "subtitle": "Changing it signs you out everywhere else. This browser stays signed in.",
+        "subtitle": "Changing it signs you out everywhere else. This browser stays signed in. This also revokes your API tokens.",
         "current": "Current password",
         "new": "New password",
         "confirm": "Confirm new password",
@@ -79,7 +79,7 @@
         "text": "Still signed in on a computer or phone you no longer use? Sign out there from here. This browser stays signed in.",
         "signOutEverywhere": "Sign out everywhere",
         "confirmTitle": "Sign out everywhere?",
-        "confirmBody": "Every other browser where you are signed in is signed out. This one stays signed in. We'll email you about it.",
+        "confirmBody": "Every other browser where you are signed in is signed out. This one stays signed in. This also revokes your API tokens. We'll email you about it.",
         "done": "Signed out everywhere else. This browser stays signed in.",
         "failed": "The other sessions could not be signed out."
     },

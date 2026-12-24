@@ -54,6 +54,7 @@ class Invitations
         private readonly DomainAccess $access,
         private readonly Grants $grants,
         private readonly AddressNormalizer $normalizer,
+        private readonly ApiTokens $tokens,
     ) {}
 
     /**
@@ -270,10 +271,9 @@ class Invitations
      * An existing user must be $signedIn (409 `sign_in_required`, or `wrong_account` when someone
      * else is); a new person needs $newUser and becomes an active user in the invitation's language.
      * A domain role is granted through Grants with the inviter as granter; a server-admin invitation
-     * sets `is_server_admin`, clears the user's grants, audits `user.role_changed` and ends the user's
-     * other sessions, as every role change does (ConsoleUsers), keeping $currentSessionId: the browser
-     * that accepted. An existing role
-     * is never lowered, and a server admin gets no grant; the invitation is accepted all the same. Audits
+     * sets `is_server_admin`, clears the user's grants, audits `user.role_changed`, ends the user's other
+     * sessions and revokes their API tokens, as every role change does (ConsoleUsers), keeping
+     * $currentSessionId: the browser that accepted. An existing role is never lowered, and a server admin gets no grant; the invitation is accepted all the same. Audits
      * `invitation.accepted` `{role}` with the invitee as actor. Signs nobody in.
      *
      * Locks, in this order: the guide domain row shared (as DomainRepository::delete takes it before it
@@ -461,7 +461,7 @@ class Invitations
     /**
      * Makes $user (locked FOR UPDATE by invitee()) a server admin. A server admin has every domain, so
      * grants they held are removed with their `grant.removed` rows, and their sessions but
-     * $keepSessionId end, as on the Users screen (ConsoleUsers).
+     * $keepSessionId end and their API tokens are revoked, as on the Users screen (ConsoleUsers).
      */
     private function promote(User $user, User $inviter, ?string $keepSessionId): void
     {
@@ -481,6 +481,7 @@ class Invitations
         // Rolled back with the promotion only while the session connection is the default one
         // (session.connection unset, as in docs/backend-plan.md).
         OtherSessions::end($user, $keepSessionId);
+        $this->tokens->revokeAllFor($user, 'sessions_ended', $user);
     }
 
     /**

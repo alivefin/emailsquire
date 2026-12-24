@@ -20,7 +20,7 @@
     },
     "password": {
         "title": "Salasana",
-        "subtitle": "Salasanan vaihtaminen kirjaa sinut ulos kaikkialta muualta. Tämä selain pysyy kirjautuneena.",
+        "subtitle": "Salasanan vaihtaminen kirjaa sinut ulos kaikkialta muualta. Tämä selain pysyy kirjautuneena. Samalla API-tunnuksesi poistetaan käytöstä.",
         "current": "Nykyinen salasana",
         "new": "Uusi salasana",
         "confirm": "Vahvista uusi salasana",
@@ -79,7 +79,7 @@
         "text": "Oletko yhä kirjautuneena tietokoneella tai puhelimella, jota et enää käytä? Kirjaudu sieltä ulos täältä käsin. Tämä selain pysyy kirjautuneena.",
         "signOutEverywhere": "Kirjaudu ulos kaikkialta",
         "confirmTitle": "Kirjaudutaanko ulos kaikkialta?",
-        "confirmBody": "Kaikki muut selaimet, joissa olet kirjautuneena, kirjataan ulos. Tämä selain pysyy kirjautuneena. Lähetämme sinulle tästä sähköpostin.",
+        "confirmBody": "Kaikki muut selaimet, joissa olet kirjautuneena, kirjataan ulos. Tämä selain pysyy kirjautuneena. Samalla API-tunnuksesi poistetaan käytöstä. Lähetämme sinulle tästä sähköpostin.",
         "done": "Kirjauduit ulos kaikkialta muualta. Tämä selain pysyy kirjautuneena.",
         "failed": "Muita istuntoja ei voitu kirjata ulos."
     },

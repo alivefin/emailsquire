@@ -39,7 +39,8 @@ class SetupController extends Controller
             $request->session()->regenerate();
             $response = response()->json(MeController::payload($user));
         }
-        // A setup link from create-admin --reset changes a password: every other session ends.
+        // A setup link from create-admin --reset changes a password: every other session ends;
+        // complete() has revoked the API tokens.
         OtherSessions::end($user, $request->session()->getId());
 
         $audit->record('admin.setup', 'user', $user->email, actor: $user);
