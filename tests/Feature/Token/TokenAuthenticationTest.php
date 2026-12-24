@@ -89,6 +89,20 @@ test('self lists the domains of a limited token by name', function () {
     withToken($plain, 'GET', 'self')->assertOk()->assertJsonPath('domains', ['a.example', 'example.org']);
 });
 
+test('self leaves out a domain that was deleted, also when it was created again', function () {
+    GuideFixture::load('trixie');
+    $guide = fn () => DB::connection((new Domain)->getConnectionName())->table((new Domain)->getTable());
+    $guide()->insert([['id' => 60, 'name' => 'a.example'], ['id' => 61, 'name' => 'b.example']]);
+    [, $plain] = app(ApiTokens::class)->create($this->admin, 'Scoped', [], Domain::query()->findMany([60, 61])->all(), 30);
+
+    $guide()->where('id', 60)->delete();
+    withToken($plain, 'GET', 'self')->assertOk()->assertJsonPath('domains', ['b.example']);
+    $guide()->insert(['id' => 62, 'name' => 'a.example']);
+    withToken($plain, 'GET', 'self')->assertOk()->assertJsonPath('domains', ['b.example']);
+    $guide()->where('id', 61)->delete();
+    withToken($plain, 'GET', 'self')->assertOk()->assertJsonPath('domains', []);
+});
+
 test('every refused token gets the same 401, byte for byte', function () {
     $user = fn (array $with = []) => User::factory()->create(['is_server_admin' => true, 'password_set_at' => now(), ...$with]);
     $answers = [

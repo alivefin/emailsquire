@@ -509,7 +509,8 @@ describe('paging', function () {
         $this->actingAs($this->principals['admin']);
         $row = $this->getJson('/api/v1/audit-log?per_page=1')->assertOk()->json('data.0');
 
-        expect(array_keys($row))->toBe(['id', 'occurred_at', 'actor_kind', 'actor_name', 'action', 'object_type', 'object_key', 'domain_name', 'changes'])
+        expect(array_keys($row))->toBe(['id', 'occurred_at', 'actor_kind', 'actor_name', 'via_token', 'action', 'object_type', 'object_key', 'domain_name', 'changes'])
+            ->and($row['via_token'])->toBeNull()
             ->and($row['id'])->toBeInt()
             ->and($row['actor_name'])->toBe('Max Manager');
     });

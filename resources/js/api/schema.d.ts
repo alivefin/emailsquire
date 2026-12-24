@@ -1514,6 +1514,8 @@ export interface components {
             actor_kind: "you" | "user" | "deleted_user" | "cli" | "system" | "mailbox";
             /** @description The user's name, or the mailbox's address; an English label for the other kinds. */
             actor_name: string;
+            /** @description The name of the API token the change was made with; null for none. */
+            via_token: string | null;
             action: string;
             object_type: string;
             object_key: string;
@@ -3336,6 +3338,7 @@ export interface operations {
                             /** @enum {string} */
                             actor_kind: "you" | "user" | "deleted_user" | "cli" | "system" | "mailbox";
                             actor_name: string;
+                            via_token: string | null;
                             action: string;
                             object_type: string;
                             object_key: string;

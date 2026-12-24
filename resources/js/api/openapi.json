@@ -2260,6 +2260,12 @@
                                                     "actor_name": {
                                                         "type": "string"
                                                     },
+                                                    "via_token": {
+                                                        "type": [
+                                                            "string",
+                                                            "null"
+                                                        ]
+                                                    },
                                                     "action": {
                                                         "type": "string"
                                                     },
@@ -2288,6 +2294,7 @@
                                                     "occurred_at",
                                                     "actor_kind",
                                                     "actor_name",
+                                                    "via_token",
                                                     "action",
                                                     "object_type",
                                                     "object_key",
@@ -10697,6 +10704,13 @@
                         "type": "string",
                         "description": "The user's name, or the mailbox's address; an English label for the other kinds."
                     },
+                    "via_token": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The name of the API token the change was made with; null for none."
+                    },
                     "action": {
                         "type": "string"
                     },
@@ -10725,6 +10739,7 @@
                     "occurred_at",
                     "actor_kind",
                     "actor_name",
+                    "via_token",
                     "action",
                     "object_type",
                     "object_key",

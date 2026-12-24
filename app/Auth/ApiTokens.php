@@ -119,6 +119,22 @@ class ApiTokens
         return $user !== null && $this->allowedFor($user) ? $token : null;
     }
 
+    /**
+     * The domains listed on $token that still count, by name: one whose guide row is gone or now carries
+     * another name counts for nothing, as with grants. For a token without `all_domains`.
+     *
+     * @return array<int, string> domain id => name
+     */
+    public static function liveDomains(ApiToken $token): array
+    {
+        $names = [];
+        foreach ($token->domains()->orderBy('domain_name')->get() as $row) {
+            $names[$row->domain_id] = $row->domain_name;
+        }
+
+        return Domain::unchanged($names);
+    }
+
     /** Revokes $token for the reason `user` and audits it; does nothing when it is already revoked. */
     public function revoke(ApiToken $token): void
     {

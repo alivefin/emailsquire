@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Token;
 
+use App\Auth\ApiTokens;
 use App\Auth\CurrentApiToken;
 use App\Http\Controllers\Controller;
 use Illuminate\Auth\AuthenticationException;
@@ -11,7 +12,7 @@ use Illuminate\Http\JsonResponse;
 class SelfController extends Controller
 {
     /**
-     * The token's name, abilities, domains (`all`, or their names), expiry and user.
+     * The token's name, abilities, domains (`all`, or the names of those that still exist), expiry and user.
      *
      * @response array{name: string, abilities: list<string>, domains: "all"|list<string>, expires_at: string, user: array{name: string, email: string}}
      */
@@ -26,7 +27,7 @@ class SelfController extends Controller
         return response()->json([
             'name' => $token->name,
             'abilities' => $token->abilities,
-            'domains' => $token->all_domains ? 'all' : $token->domains()->orderBy('domain_name')->pluck('domain_name')->all(),
+            'domains' => $token->all_domains ? 'all' : array_values(ApiTokens::liveDomains($token)),
             'expires_at' => $token->expires_at->toIso8601String(),
             'user' => ['name' => $user->name, 'email' => $user->email],
         ]);
