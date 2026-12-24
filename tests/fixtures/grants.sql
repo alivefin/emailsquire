@@ -9,6 +9,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON `mailserver_test`.`virtual_domains` TO '
 GRANT SELECT, INSERT, UPDATE, DELETE ON `mailserver_test`.`virtual_users` TO 'emailsquire_app'@'localhost';
 GRANT SELECT, INSERT, UPDATE, DELETE ON `mailserver_test`.`virtual_aliases` TO 'emailsquire_app'@'localhost';
 GRANT SELECT, INSERT, UPDATE, DELETE ON `emailsquire_test`.`admin_setup_tokens` TO 'emailsquire_app'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON `emailsquire_test`.`api_tokens` TO 'emailsquire_app'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON `emailsquire_test`.`api_token_domains` TO 'emailsquire_app'@'localhost';
 GRANT INSERT, SELECT ON `emailsquire_test`.`audit_log` TO 'emailsquire_app'@'localhost';
 GRANT SELECT, INSERT, UPDATE, DELETE ON `emailsquire_test`.`blocked_addresses` TO 'emailsquire_app'@'localhost';
 GRANT SELECT, INSERT, UPDATE, DELETE ON `emailsquire_test`.`cache` TO 'emailsquire_app'@'localhost';

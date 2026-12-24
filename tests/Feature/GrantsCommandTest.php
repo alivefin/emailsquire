@@ -55,6 +55,17 @@ it('grants read and write on the usage, server storage and pinned domain tables'
     }
 });
 
+it('grants read and write on the API token tables, and audit_log stays insert and select', function () {
+    Artisan::call('emailsquire:grants');
+    $sql = Artisan::output();
+
+    foreach (['api_tokens', 'api_token_domains'] as $table) {
+        expect($sql)->toContain("GRANT SELECT, INSERT, UPDATE, DELETE ON `emailsquire_test`.`{$table}` TO 'emailsquire_app'@'localhost';");
+    }
+
+    expect($sql)->toContain("GRANT INSERT, SELECT ON `emailsquire_test`.`audit_log` TO 'emailsquire_app'@'localhost';");
+});
+
 it('rejects an app user, host or connection that is not usable', function () {
     expect(Artisan::call('emailsquire:grants', ['--app-user' => "x'@'%"]))->toBe(1)
         ->and(Artisan::call('emailsquire:grants', ['--host' => "x' OR 1"]))->toBe(1)
