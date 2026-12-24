@@ -47,7 +47,7 @@ class ApiDocumentTransformer implements DocumentTransformer
 
     private const DOMAIN_LIMIT = 'Validation failed (`validation_failed`), or the domain\'s mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage)';
 
-    private const FORWARDING_422 = 'Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` or `errors.targets.N` for a missing, malformed or own-address target, or one whose mail would loop back, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`)';
+    private const FORWARDING_422 = 'Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` for a missing list or more than 50 targets, `errors.targets.N` for a malformed or own-address target, or one whose mail would loop back or pass through more than 1000 addresses, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`)';
 
     private const QUOTA_LIMIT = 'Validation failed (`validation_failed`), or the new quota would take the domain over its total storage limit (`domain_limit`, with the message in `errors.quota_bytes`)';
 
@@ -110,7 +110,7 @@ class ApiDocumentTransformer implements DocumentTransformer
             'local' => ['The part of the address before the `@`, such as `sales`. An empty or malformed one answers 200 with `status` `invalid` and a message, not an error.', null],
         ],
         'get /audit-log' => [
-            'action_group' => ['Only rows of this group of actions. Any other value is a 422.', null],
+            'action_group' => ['Only rows of this group of actions. The groups are the core\'s and those of the modules loaded on the server, so one not listed here may exist; a name the server does not know is a 422.', null],
             'page' => [self::PAGE, null],
             'limit' => [self::LIMIT.' `per_page` does the same and wins when both are sent.', null],
         ],

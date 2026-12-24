@@ -26,12 +26,14 @@ What a request may do is the overlap of three things: the token's abilities (`re
 
 A token limited to some domains is never counted as a server admin's, even when its user is one: it is at most a manager on those domains, sees only their rows in the activity log (without account and server history), gets `server_storage: null` on the dashboard, and cannot hold the abilities `domains` and `blocked`, which need a token for all domains. Adding a domain, changing a domain's limits and blocking addresses also need a user who is a server admin, or they answer 403 `forbidden`; a DNS check needs only a manager.
 
-Some things no token can do: deleting a domain or a mailbox, resetting a mailbox's password, welcome emails, bulk changes of mailboxes, the domains' self-service switches (they can only be read), DKIM keys, access, invitations and users, and the catch-all (`/forwarding/@`). A mailbox made with a token cannot be signed in to (`password_set: false`) until its password is reset in the console. If a task needs one of these, tell the user instead of looking for another way.
+Some things no token can do: deleting a domain or a mailbox, resetting a mailbox's password, welcome emails, bulk changes of mailboxes, the domains' self-service switches (they can only be read), changing DKIM keys, access, invitations and users, and the catch-all (`/forwarding/@`). A mailbox made with a token cannot be signed in to (`password_set: false`) until its password is reset in the console. If a task needs one of these, tell the user instead of looking for another way.
 
 Limits: 120 requests a minute per token, of which 30 may be writes. Over them is 429 `too_many_requests` with a `Retry-After` header (seconds). Domain names in the examples are `example.org`.
 TXT;
 
-    private const FORWARDING = 'Without `forwarding:sensitive` a token may only change the forwarding of an address that is not a mailbox, and only add targets on domains it reaches (targets that are already there may stay); anything else is 403 `forwarding_sensitive`. The catch-all (`/forwarding/@`) is not available to tokens. With `forwarding:sensitive`, a mailbox may be forwarded too: send `keep_copy: true` to keep a copy in it, or `redirect_mailbox: true` to confirm that its mail goes only to the targets; neither is 422 `redirect_not_confirmed`.';
+    private const FORWARDING_PUT = 'Without `forwarding:sensitive` a token may only change the forwarding of an address that is not a mailbox, and only add targets on domains it reaches (targets that are already there may stay); anything else is 403 `forwarding_sensitive`. The catch-all (`/forwarding/@`) is not available to tokens. With `forwarding:sensitive`, a mailbox may be forwarded too: send `keep_copy: true` to keep a copy in it, or `redirect_mailbox: true` to confirm that its mail goes only to the targets; neither is 422 `redirect_not_confirmed`.';
+
+    private const FORWARDING_DELETE = 'Removes every forwarding row of the address at once, with no body and no confirmation step; 404 when it has none. The catch-all (`/forwarding/@`) is not available to tokens. Without `forwarding:sensitive` a token may not do this for a mailbox\'s address (403 `forwarding_sensitive`); with it, it may, and the mailbox then simply receives its own mail, with nothing forwarded and no copy sent on.';
 
     /** One line for every operation, "METHOD /path" => summary. An operation without one stops the export. */
     private const SUMMARIES = [
@@ -67,7 +69,7 @@ TXT;
 
     /** What an operation does that its controller leaves out. */
     private const NOTES = [
-        'POST /domains/{domain}/mailboxes/{mailbox}/disable' => 'Swaps the mailbox\'s password for one nobody knows, so every sign-in fails (IMAP, SMTP and the rest), and ends the connections it has open. The old password is kept for `enable`. Mail to the address keeps arriving and waits in the mailbox: that is the difference from `receiving: false` in PATCH, which stops the mailbox receiving mail (and needs the server\'s optional `enabled` column). Disabling a disabled mailbox does nothing. Answers 204.',
+        'POST /domains/{domain}/mailboxes/{mailbox}/disable' => 'Swaps the mailbox\'s password for one nobody knows, so every sign-in fails (IMAP, SMTP and the rest), and tries to end the connections it has open (best effort: if the mail server cannot be asked, they stay until they close). The old password is kept for `enable`. Mail to the address keeps arriving and waits in the mailbox: that is the difference from `receiving: false` in PATCH, which stops the mailbox receiving mail (and needs the server\'s optional `enabled` column). Disabling a disabled mailbox does nothing. Answers 204.',
         'POST /domains/{domain}/mailboxes/{mailbox}/enable' => 'Puts the kept password back, so signing in works again. Enabling a mailbox that is not disabled does nothing. Answers 204.',
     ];
 
@@ -86,6 +88,10 @@ TXT;
         '`server_storage` is for server admins only (null for anyone else).' => '`server_storage` is the server\'s disk, for a token for all domains of a server admin only; any other token, a limited one always, gets null.',
         "anyone but a server admin sees only their domains' rows,\nwithout account and server history." => "any token but a server admin's for all domains sees only the rows of its domains,\nwithout account and server history.",
         'The domain name' => 'The domain name, such as `example.org`',
+        "What happened on the user's domains" => 'What happened on the domains the token reaches',
+        "outside the user's domains gives an\nempty page" => "outside the token's domains gives an\nempty page",
+        'an empty page when unknown or not yours.' => 'an empty page when unknown or not reached by the token.',
+        'Figures for the domains the user has a role on' => 'Figures for the domains the token reaches (not the user\'s totals, when the token is limited)',
     ];
 
     /** Keys whose empty value is an empty JSON object, which PHP's arrays cannot tell from an empty list. */
@@ -190,7 +196,7 @@ TXT;
             default => "Needs the ability `$ability`.",
         };
         // What the controller wrote as its summary or description stays, as description.
-        $written = array_filter([self::text($operation['summary'] ?? null), self::NOTES[$key] ?? null, self::text($operation['description'] ?? null), $ability === 'forwarding' ? self::FORWARDING : null, $needs]);
+        $written = array_filter([self::text($operation['summary'] ?? null), self::NOTES[$key] ?? null, self::text($operation['description'] ?? null), $ability === 'forwarding' ? ($method === 'put' ? self::FORWARDING_PUT : self::FORWARDING_DELETE) : null, $needs]);
         $operation['summary'] = $summary;
         $operation['description'] = implode("\n\n", $written);
 
@@ -301,6 +307,9 @@ TXT;
             $mailbox = self::map($schemas['StoreTokenMailboxRequest']);
             $properties = self::map($mailbox['properties'] ?? null);
             unset($properties['password']);
+            foreach (['local' => 'The part of the new address before the `@`, such as `anna`; it is saved in lowercase.', 'display_name' => 'A name shown for the mailbox, up to 100 characters.', 'quota_bytes' => 'The storage limit in bytes, from 1 MiB to 1 TiB.'] as $field => $description) {
+                $properties[$field] = ['description' => $description] + self::map($properties[$field] ?? null);
+            }
             $mailbox['properties'] = $properties;
             $mailbox['description'] = 'A new mailbox. `password` is not accepted (422, `errors.password`): the mailbox gets a random password nobody sees.';
             $schemas['StoreTokenMailboxRequest'] = $mailbox;

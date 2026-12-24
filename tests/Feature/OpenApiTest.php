@@ -513,9 +513,32 @@ test('every token operation has a one-line summary, and disable and enable say w
         ->and($operations['POST /domains/{domain}/mailboxes/{mailbox}/enable']['description'])->toContain('kept password');
 });
 
-test('a replacement that matches nothing, or an operation without a summary, stops the token export', function () {
-    $spec = json_decode((string) json_encode(['info' => [], 'paths' => ['/token/self' => ['get' => ['responses' => ['401' => ['description' => '', 'content' => []]]]]], 'components' => ['schemas' => []]]), true);
+test('the token export stops on an operation without a summary', function () {
+    $spec = ['info' => [], 'paths' => ['/token/nowhere' => ['get' => ['responses' => ['401' => ['description' => '', 'content' => []]]]]], 'components' => ['schemas' => []]];
 
-    // The tiny spec has none of the console wording the replacements look for.
-    expect(fn () => TokenDocument::from($spec))->toThrow(LogicException::class);
+    expect(fn () => TokenDocument::from($spec))->toThrow(LogicException::class, 'has no summary for GET /nowhere');
+});
+
+test('the token export stops on a replacement that matches nothing', function () {
+    // /self has a summary, but the tiny spec holds none of the console wording the replacements look for.
+    $spec = ['info' => [], 'paths' => ['/token/self' => ['get' => ['responses' => ['401' => ['description' => '', 'content' => []]]]]], 'components' => ['schemas' => []]];
+
+    expect(fn () => TokenDocument::from($spec))->toThrow(LogicException::class, 'replacement matches nothing');
+});
+
+test('removing forwarding is described as removing, not as setting', function () {
+    $operations = tokenOperations(tokenSpec());
+    $delete = json_encode($operations['DELETE /domains/{domain}/forwarding/{local}']);
+    $put = json_encode($operations['PUT /domains/{domain}/forwarding/{local}']);
+
+    expectNoneOf($delete, ['keep_copy', 'redirect_mailbox', 'redirect_not_confirmed', 'only add targets'], 'DELETE forwarding');
+    expect($delete)->toContain('at once')->toContain('no confirmation')->toContain('forwarding_sensitive')
+        ->and($put)->toContain('keep_copy')->toContain('redirect_not_confirmed');
+});
+
+test('the token document speaks of the token\'s domains, not the user\'s', function () {
+    $text = tokenSpecText();
+
+    expectNoneOf($text, ["on the user's domains", 'domains the user has a role on', 'outside the user\'s domains', 'not yours'], 'the token document');
+    expect(tokenSpec()['components']['schemas']['StoreTokenMailboxRequest']['properties']['quota_bytes']['description'])->toContain('1 TiB');
 });

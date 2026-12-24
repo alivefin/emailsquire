@@ -25,17 +25,17 @@ class AuditLogRequest extends FormRequest
         return [
             /** A domain name in ASCII (punycode) or Unicode, any case: 422 when malformed, an empty page when unknown or not yours. */
             'domain' => ['nullable', 'string'],
-            /** A user id, `mailbox:` plus a mailbox's address, `cli` or `system` (GET /audit-log/actors lists them). */
+            /** A user id, `mailbox:` plus a mailbox's address, `cli` or `system` (GET /audit-log/actors lists them). Anything else is a 422; an id or address nobody has gives an empty page. */
             'actor' => ['nullable', 'string', 'regex:/^(cli|system|[1-9][0-9]{0,18}|mailbox:[\x21-\x7e]{3,100})$/D'],
             'action_group' => ['nullable', 'string', Rule::in(array_keys(AuditActions::groups()))],
-            /** Inclusive: an ISO 8601 date-time with an offset (`Z` or `±hh:mm`); seconds and fractions optional. */
+            /** Inclusive: an ISO 8601 date-time with an offset (`Z` or `±hh:mm`); seconds and fractions optional. Any other form, or a date that does not exist, is a 422. */
             'from' => ['nullable', 'string', 'regex:/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})$/D', 'date'],
-            /** Exclusive: an ISO 8601 date-time with an offset, as `from`. */
+            /** Exclusive: an ISO 8601 date-time with an offset, as `from`, and a 422 in the same cases. */
             'to' => ['nullable', 'string', 'regex:/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})$/D', 'date'],
             /**
              * The paging anchor: only rows with an id up to this one. Send the first page's newest id
              * with every later page, so rows written meanwhile don't shift the pages; drop it when the
-             * filters change.
+             * filters change. Not a positive integer: 422.
              */
             'before_id' => ['nullable', 'integer', 'min:1'],
         ];

@@ -2837,18 +2837,18 @@ export interface operations {
             query?: {
                 /** @description A domain name in ASCII (punycode) or Unicode, any case: 422 when malformed, an empty page when unknown or not yours. */
                 domain?: string | null;
-                /** @description A user id, `mailbox:` plus a mailbox's address, `cli` or `system` (GET /audit-log/actors lists them). */
+                /** @description A user id, `mailbox:` plus a mailbox's address, `cli` or `system` (GET /audit-log/actors lists them). Anything else is a 422; an id or address nobody has gives an empty page. */
                 actor?: string | null;
-                /** @description Only rows of this group of actions. Any other value is a 422. */
+                /** @description Only rows of this group of actions. The groups are the core's and those of the modules loaded on the server, so one not listed here may exist; a name the server does not know is a 422. */
                 action_group?: "mailboxes" | "forwarding" | "domains" | "blocked" | "access" | "account" | null;
-                /** @description Inclusive: an ISO 8601 date-time with an offset (`Z` or `±hh:mm`); seconds and fractions optional. */
+                /** @description Inclusive: an ISO 8601 date-time with an offset (`Z` or `±hh:mm`); seconds and fractions optional. Any other form, or a date that does not exist, is a 422. */
                 from?: string | null;
-                /** @description Exclusive: an ISO 8601 date-time with an offset, as `from`. */
+                /** @description Exclusive: an ISO 8601 date-time with an offset, as `from`, and a 422 in the same cases. */
                 to?: string | null;
                 /**
                  * @description The paging anchor: only rows with an id up to this one. Send the first page's newest id
                  *     with every later page, so rows written meanwhile don't shift the pages; drop it when the
-                 *     filters change.
+                 *     filters change. Not a positive integer: 422.
                  */
                 before_id?: number | null;
                 /** @description The page, counted from 1; a lower value reads as 1. */
@@ -5470,7 +5470,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` or `errors.targets.N` for a missing, malformed or own-address target, or one whose mail would loop back, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`) */
+            /** @description Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` for a missing list or more than 50 targets, `errors.targets.N` for a malformed or own-address target, or one whose mail would loop back or pass through more than 1000 addresses, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`) */
             422: {
                 headers: {
                     [name: string]: unknown;

@@ -1331,7 +1331,7 @@
                     {
                         "name": "actor",
                         "in": "query",
-                        "description": "A user id, `mailbox:` plus a mailbox's address, `cli` or `system` (GET /audit-log/actors lists them).",
+                        "description": "A user id, `mailbox:` plus a mailbox's address, `cli` or `system` (GET /audit-log/actors lists them). Anything else is a 422; an id or address nobody has gives an empty page.",
                         "schema": {
                             "type": [
                                 "string",
@@ -1343,7 +1343,7 @@
                     {
                         "name": "action_group",
                         "in": "query",
-                        "description": "Only rows of this group of actions. Any other value is a 422.",
+                        "description": "Only rows of this group of actions. The groups are the core's and those of the modules loaded on the server, so one not listed here may exist; a name the server does not know is a 422.",
                         "schema": {
                             "type": [
                                 "string",
@@ -1363,7 +1363,7 @@
                     {
                         "name": "from",
                         "in": "query",
-                        "description": "Inclusive: an ISO 8601 date-time with an offset (`Z` or `\u00b1hh:mm`); seconds and fractions optional.",
+                        "description": "Inclusive: an ISO 8601 date-time with an offset (`Z` or `\u00b1hh:mm`); seconds and fractions optional. Any other form, or a date that does not exist, is a 422.",
                         "schema": {
                             "type": [
                                 "string",
@@ -1376,7 +1376,7 @@
                     {
                         "name": "to",
                         "in": "query",
-                        "description": "Exclusive: an ISO 8601 date-time with an offset, as `from`.",
+                        "description": "Exclusive: an ISO 8601 date-time with an offset, as `from`, and a 422 in the same cases.",
                         "schema": {
                             "type": [
                                 "string",
@@ -1389,7 +1389,7 @@
                     {
                         "name": "before_id",
                         "in": "query",
-                        "description": "The paging anchor: only rows with an id up to this one. Send the first page's newest id\nwith every later page, so rows written meanwhile don't shift the pages; drop it when the\nfilters change.",
+                        "description": "The paging anchor: only rows with an id up to this one. Send the first page's newest id\nwith every later page, so rows written meanwhile don't shift the pages; drop it when the\nfilters change. Not a positive integer: 422.",
                         "schema": {
                             "type": [
                                 "integer",
@@ -5738,7 +5738,7 @@
                         }
                     },
                     "422": {
-                        "description": "Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` or `errors.targets.N` for a missing, malformed or own-address target, or one whose mail would loop back, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`)",
+                        "description": "Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` for a missing list or more than 50 targets, `errors.targets.N` for a malformed or own-address target, or one whose mail would loop back or pass through more than 1000 addresses, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
