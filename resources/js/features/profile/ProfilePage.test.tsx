@@ -19,6 +19,7 @@ const ME = {
     two_factor_required: false,
     second_factor: false,
     passkeys: 0,
+    capabilities: { schema_extension: { receiving: false, sendonly: false }, catch_all: false, api_tokens: false },
 };
 const ME_ON = { ...ME, second_factor: true, two_factor: { enabled: true, confirmed: true, recovery_codes_left: 8 } };
 const SECRET = 'JBSWY3DPEHPK3PXP';

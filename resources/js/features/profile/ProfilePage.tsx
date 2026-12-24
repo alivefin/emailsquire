@@ -12,6 +12,7 @@ import { useToast } from '../../components/ui/Toast';
 import { isLocale, setLocale, useLocale, type Locale } from '../../i18n';
 import { mustSetUpTwoFactor, useMe, type Me } from '../auth/useMe';
 import { errorText } from '../domain/shared';
+import { ApiTokensSection } from './ApiTokensSection';
 import { PasswordSection } from './PasswordSection';
 import { PasskeysSection } from './PasskeysSection';
 import { ProfileSection } from './ProfileSection';
@@ -39,6 +40,8 @@ export function ProfilePage() {
             <PasswordSection />
             <TwoFactorSection me={me} />
             <PasskeysSection />
+            {/* The server refuses the token list until two-factor is set up. */}
+            {me.capabilities?.api_tokens === true && !mustSetUpTwoFactor(me) && <ApiTokensSection />}
             <SessionsSection />
         </div>
     );
@@ -140,6 +143,7 @@ function DetailsSection({ me }: { me: Me }) {
 
 function SessionsSection() {
     const { t } = useTranslation('profile');
+    const queryClient = useQueryClient();
     const toast = useToast();
     const [open, setOpen] = useState(false);
     const [busy, setBusy] = useState(false);
@@ -155,6 +159,7 @@ function SessionsSection() {
             await apiFetch('/auth/logout-all', { method: 'POST' });
             setOpen(false);
             toast.show({ kind: 'success', text: t('sessions.done') });
+            void queryClient.invalidateQueries({ queryKey: queryKeys.apiTokens });
         } catch (err) {
             setError(errorText(err, t('sessions.failed')));
         } finally {

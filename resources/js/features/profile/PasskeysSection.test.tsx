@@ -12,6 +12,7 @@ import { ProfilePage } from './ProfilePage';
 const ME = {
     id: 1, name: 'Anna', email: 'anna@example.org', is_server_admin: true, locale: 'en', second_factor: false,
     passkeys: 0, two_factor: { enabled: false, confirmed: false, recovery_codes_left: 0 }, two_factor_required: true,
+    capabilities: { schema_extension: { receiving: false, sendonly: false }, catch_all: false, api_tokens: false },
 };
 const PASSKEY = { id: 7, name: 'My phone', created_at: '2026-10-10T09:00:00Z', last_used_at: null, disabled: false };
 const CODES = ['aaaaaaaaaa-1111111111', 'bbbbbbbbbb-2222222222'];

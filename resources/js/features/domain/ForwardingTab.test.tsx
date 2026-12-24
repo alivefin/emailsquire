@@ -56,7 +56,7 @@ function server() {
             return Promise.resolve({
                 ...ME,
                 is_server_admin: state.role === 'admin',
-                capabilities: { schema_extension: { receiving: false, sendonly: false }, catch_all: state.catchAll },
+                capabilities: { schema_extension: { receiving: false, sendonly: false }, catch_all: state.catchAll, api_tokens: false },
             });
         }
         if (path.endsWith('/addresses/check')) return Promise.resolve({ address: '', status: 'invalid', message: '' });

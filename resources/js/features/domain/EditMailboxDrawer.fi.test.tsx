@@ -65,7 +65,7 @@ describe('EditMailboxDrawer mail delivery switches in Finnish', () => {
     it('words the switches and the note', async () => {
         await setLocale('fi');
         mocked.mockImplementation(((path: string) => {
-            if (path === '/me') return Promise.resolve({ ...ME, capabilities: { schema_extension: { receiving: true, sendonly: true }, catch_all: false } });
+            if (path === '/me') return Promise.resolve({ ...ME, capabilities: { schema_extension: { receiving: true, sendonly: true }, catch_all: false, api_tokens: false } });
             if (path === '/domains/names') return Promise.resolve({ data: NAMES });
             if (path.endsWith('/forwarding')) return Promise.resolve({ data: [], meta: { page: 1, per_page: 200, total: 0, last_page: 1 } });
             if (path.endsWith('/usage')) return Promise.reject(new ApiProblem({ status: 503, title: 'Service Unavailable' }));
