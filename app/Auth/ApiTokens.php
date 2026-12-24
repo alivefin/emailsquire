@@ -9,7 +9,9 @@ use App\MailServer\Models\Domain;
 use App\Models\ApiToken;
 use App\Models\ApiTokenDomain;
 use App\Models\User;
+use Illuminate\Auth\AuthenticationException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
 
 /**
@@ -51,12 +53,24 @@ class ApiTokens
      * is not kept anywhere. `read` is always among the abilities, which are stored in canonical order.
      * $domains lists the guide domains it reaches, null for all of them.
      *
+     * The domains are locked first, shared and in id order, as every write that adds rows under a domain
+     * does: a delete either waits and then removes the new rows too, or went first, and the answer is the
+     * validation's own 422 for a domain that does not exist.
+     *
      * The owner's row is locked FOR UPDATE before the live tokens are counted, so two requests cannot
-     * both take the last place. At the limit: 409 `token_limit`.
+     * both take the last place. At the limit: 409 `token_limit`. $user is the user as the request signed
+     * them in. What a change that committed while we waited for the lock did to their tokens holds for
+     * this one too: 403 `api_tokens_disabled` when they may have none any more, and when their password or
+     * role is another one now, 401 `unauthenticated`, because that change ended their sessions as well.
      *
      * @param  list<string>  $abilities
      * @param  list<Domain>|null  $domains
      * @return array{0: ApiToken, 1: string}
+     *
+     * @throws ApiTokensDisabled
+     * @throws AuthenticationException
+     * @throws Conflict
+     * @throws ValidationException
      */
     public function create(User $user, string $name, array $abilities, ?array $domains, int $days): array
     {
@@ -71,10 +85,15 @@ class ApiTokens
         $plain = self::PREFIX.rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
 
         $token = DB::transaction(function () use ($user, $name, $abilities, $domains, $days, $plain): ApiToken {
+            $domains = $domains === null ? null : $this->lockDomains($domains);
             $owner = User::query()->whereKey($user->getKey())->lockForUpdate()->firstOrFail();
             // The fresh row decides: a deactivation or demotion that committed while we waited for the lock.
             if (! $this->allowedFor($owner)) {
                 throw new ApiTokensDisabled;
+            }
+            // A model that was only just saved may lack is_server_admin; the column's default is false.
+            if ($owner->password !== $user->password || $owner->is_server_admin !== ($user->is_server_admin === true)) {
+                throw new AuthenticationException;
             }
             if (ApiToken::query()->where('user_id', $owner->id)->whereNull('revoked_at')->where('expires_at', '>', now())->count() >= self::LIMIT) {
                 throw new Conflict('token_limit', __('emailsquire.api_tokens.limit', ['max' => self::LIMIT]));
@@ -173,6 +192,31 @@ class ApiTokens
 
             return $live->count();
         });
+    }
+
+    /**
+     * The guide rows of $domains, locked in share mode; a domain that is gone or renamed is a 422.
+     *
+     * @param  list<Domain>  $domains
+     * @return list<Domain> in id order
+     */
+    private function lockDomains(array $domains): array
+    {
+        $names = [];
+        foreach ($domains as $domain) {
+            $names[$domain->id] = strtolower($domain->name);
+        }
+        $live = [];
+        foreach (Domain::query()->whereIn('id', array_keys($names))->orderBy('id')->sharedLock()->get() as $domain) {
+            if (strtolower($domain->name) === $names[$domain->id]) {
+                $live[] = $domain;
+            }
+        }
+        if (count($live) !== count($names)) {
+            throw ValidationException::withMessages(['domains' => [__('emailsquire.api_tokens.domains_unknown')]]);
+        }
+
+        return $live;
     }
 
     /** Marks a token revoked and audits it; the caller holds the row's lock inside a transaction. */

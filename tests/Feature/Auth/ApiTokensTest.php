@@ -3,13 +3,16 @@
 use App\Auth\ApiTokens;
 use App\MailServer\Exceptions\ApiTokensDisabled;
 use App\MailServer\Exceptions\Conflict;
+use App\MailServer\GuideSchema;
 use App\MailServer\Models\Domain;
 use App\Models\ApiToken;
 use App\Models\AuditEntry;
 use App\Models\User;
+use Illuminate\Auth\AuthenticationException;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Validation\ValidationException;
 use Tests\Support\GuideFixture;
 
 beforeEach(function () {
@@ -247,6 +250,71 @@ test('create refuses a user who may no longer have tokens, by their fresh row, a
         ->and(ApiToken::query()->count())->toBe(0)
         ->and(AuditEntry::query()->where('action', 'api_token.created')->count())->toBe(0);
 })->with(['deactivated', 'demoted', 'off']);
+
+test('create refuses a user whose password or role changed since the request signed them in, and writes nothing', function (bool $admin, array $change) {
+    // Each of these revoked the tokens the user had. Everyone may have tokens, so only the change can refuse this one.
+    config(['emailsquire.api_tokens' => 'everyone']);
+    $this->admin->forceFill(['is_server_admin' => $admin])->save();
+    $stale = User::query()->findOrFail($this->admin->id);
+    DB::table('users')->where('id', $stale->id)->update($change);
+
+    expect(fn () => app(ApiTokens::class)->create($stale, 'Late', [], null, 30))->toThrow(AuthenticationException::class)
+        ->and(ApiToken::query()->count())->toBe(0)
+        ->and(AuditEntry::query()->where('action', 'api_token.created')->count())->toBe(0);
+
+    app(ApiTokens::class)->create($stale->refresh(), 'Again', [], null, 30);
+    expect(ApiToken::query()->pluck('name')->all())->toBe(['Again']);
+})->with([
+    'password' => [true, ['password' => 'another hash']],
+    'demoted' => [true, ['is_server_admin' => false]],
+    'promoted' => [false, ['is_server_admin' => true]],
+]);
+
+test('create takes a user it was just given, before the row is read back', function () {
+    config(['emailsquire.api_tokens' => 'everyone']);
+    // Without is_server_admin, which the model then does not know; the column's default is false.
+    $user = new User;
+    $user->forceFill(['name' => 'Ben', 'email' => 'ben@console.test', 'password' => 'a passphrase of ben', 'status' => User::STATUS_ACTIVE])->save();
+
+    app(ApiTokens::class)->create($user, 'Laptop', [], null, 30);
+
+    expect(ApiToken::query()->where('user_id', $user->id)->count())->toBe(1);
+});
+
+test('create refuses a domain that was deleted or renamed meanwhile, and writes nothing', function (Closure $change) {
+    GuideFixture::load('trixie');
+    $domain = Domain::query()->where('name', 'example.org')->sole();
+    $change(DB::table(GuideSchema::table('virtual_domains'))->where('id', $domain->id));
+
+    try {
+        app(ApiTokens::class)->create($this->admin, 'Late', [], [$domain], 30);
+        $this->fail('Expected a ValidationException.');
+    } catch (ValidationException $e) {
+        expect($e->errors())->toBe(['domains' => [__('emailsquire.api_tokens.domains_unknown')]]);
+    }
+    expect(ApiToken::query()->count())->toBe(0)->and(AuditEntry::query()->where('action', 'api_token.created')->count())->toBe(0);
+})->with([
+    'deleted' => [fn ($row) => $row->delete()],
+    'renamed' => [fn ($row) => $row->update(['name' => 'other.org'])],
+]);
+
+test('create locks the domains shared, in id order, before the user', function () {
+    GuideFixture::load('trixie');
+    DB::table(GuideSchema::table('virtual_domains'))->insert(['id' => 11, 'name' => 'example.net']);
+    $domains = Domain::query()->orderByDesc('id')->get()->all();
+    $locks = [];
+    DB::listen(function (QueryExecuted $q) use (&$locks) {
+        if (preg_match('/lock in share mode|for update/', $q->sql) === 1) {
+            $locks[] = $q->sql;
+        }
+    });
+
+    app(ApiTokens::class)->create($this->admin, 'Scoped', [], $domains, 30);
+
+    expect($locks)->toHaveCount(2)
+        ->and($locks[0])->toContain('virtual_domains')->toContain('order by `id` asc lock in share mode')
+        ->and($locks[1])->toContain('`users`')->toEndWith('for update');
+});
 
 test('revokeAllFor refuses a reason it does not know', function () {
     app(ApiTokens::class)->revokeAllFor($this->admin, 'because');

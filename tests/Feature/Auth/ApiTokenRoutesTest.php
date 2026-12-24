@@ -8,6 +8,7 @@ use App\Models\ApiToken;
 use App\Models\AuditEntry;
 use App\Models\User;
 use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Mail;
@@ -146,6 +147,58 @@ test('a manager gets 403 when only admins may have tokens', function () {
     $this->actingAs(atrManager());
 
     atrCreate()->assertForbidden()->assertJsonPath('code', 'api_tokens_disabled');
+});
+
+/** Runs $fn once, just before creating a token locks the user's row: what committed while the request waited. */
+function atrWhileWaiting(Closure $fn): void
+{
+    $done = false;
+    DB::connection()->beforeExecuting(function (string $sql) use (&$done, $fn) {
+        if (! $done && str_contains($sql, 'from `users`') && str_ends_with($sql, 'for update')) {
+            $done = true;
+            $fn();
+        }
+    });
+}
+
+test('a request that waited while its session was ended answers like that session: 401', function (array $change) {
+    config(['emailsquire.api_tokens' => 'everyone']);
+    Mail::fake();
+    $this->actingAs($this->admin);
+    atrWhileWaiting(fn () => DB::table('users')->where('id', $this->admin->id)->update($change));
+
+    atrCreate()->assertUnauthorized()->assertJsonPath('code', 'unauthenticated')->assertJsonMissingPath('token');
+
+    expect(ApiToken::query()->count())->toBe(0);
+    Mail::assertNothingQueued();
+})->with([
+    'password changed' => [['password' => 'another hash']],
+    'role lost' => [['is_server_admin' => false]],
+]);
+
+test('a request that waited while its user lost the right to tokens gets 403', function (array $change) {
+    $this->actingAs($this->admin);
+    atrWhileWaiting(fn () => DB::table('users')->where('id', $this->admin->id)->update($change));
+
+    atrCreate()->assertForbidden()->assertJsonPath('code', 'api_tokens_disabled');
+    expect(ApiToken::query()->count())->toBe(0);
+})->with([
+    'role lost' => [['is_server_admin' => false]],
+    'deactivated' => [['status' => 'deactivated']],
+]);
+
+test('signing in with a password hash that is renewed on the way does not stop the user from creating a token', function () {
+    config(['emailsquire.api_tokens' => 'everyone', 'emailsquire.require_two_factor' => 'off']);
+    $old = password_hash('the old passphrase 1', PASSWORD_BCRYPT, ['cost' => 6]);
+    DB::table('users')->where('id', $this->admin->id)->update(['password' => $old]);
+
+    // The console's own sign-in keeps the hash as it is today; the framework's renews one of another cost.
+    expect(Auth::guard('web')->attempt(['email' => 'ada@console.test', 'password' => 'the old passphrase 1']))->toBeTrue();
+
+    expect(DB::table('users')->where('id', $this->admin->id)->value('password'))->not->toBe($old);
+    // The same user object that the sign-in left behind, then a new request.
+    app(ApiTokens::class)->create(Auth::guard('web')->user(), 'First', [], null, 30);
+    atrCreate()->assertCreated();
 });
 
 test('the eleventh live token is refused with 409 token_limit', function () {
@@ -350,6 +403,32 @@ test('listing and revoking still work when the setting no longer allows tokens',
     $this->deleteJson("/api/v1/me/tokens/{$token->id}")->assertNoContent();
     expect($token->fresh()->revoked_at)->not->toBeNull();
 });
+
+test('a user the setting no longer covers lists and revokes their own tokens', function () {
+    config(['emailsquire.api_tokens' => 'everyone']);
+    $user = User::factory()->create(['is_server_admin' => false, 'password_set_at' => now()]);
+    [$token, $plain] = app(ApiTokens::class)->create($user, 'Laptop', [], null, 30);
+    config(['emailsquire.api_tokens' => 'admins']);
+    $this->actingAs($user);
+
+    $this->getJson('/api/v1/me')->assertOk()->assertJsonPath('capabilities.api_tokens', false);
+    $this->getJson('/api/v1/me/tokens')->assertOk()->assertJsonPath('data.*.name', ['Laptop']);
+    $this->deleteJson("/api/v1/me/tokens/{$token->id}")->assertNoContent();
+    $this->getJson('/api/v1/me/tokens')->assertOk()->assertJsonCount(0, 'data');
+
+    // Allowed again, the revoked token stays dead.
+    config(['emailsquire.api_tokens' => 'everyone']);
+    withToken($plain, 'GET', 'self')->assertUnauthorized();
+});
+
+test('a user who must set up two-factor first is refused the list, whatever the setting', function (string $setting) {
+    config(['emailsquire.api_tokens' => $setting, 'emailsquire.require_two_factor' => 'admins']);
+    $token = ApiToken::factory()->create(['user_id' => $this->admin->id]);
+    $this->actingAs($this->admin);
+
+    $this->getJson('/api/v1/me/tokens')->assertForbidden()->assertJsonPath('code', 'two_factor_required');
+    $this->deleteJson("/api/v1/me/tokens/{$token->id}")->assertForbidden()->assertJsonPath('code', 'two_factor_required');
+})->with(['off', 'admins']);
 
 test('deleting revokes the token without step-up, audits it and answers 204', function () {
     $this->actingAs($this->admin);
