@@ -397,7 +397,8 @@ describe('creating an API token', () => {
         expect(dialog).toHaveTextContent('200 domains chosen');
         expect(describedBy(box(dialog, 'd200.example'))).toBe('You can choose at most 200 domains.');
         expect(box(dialog, 'd3.example')).toBeEnabled();
-    });
+    // Every one of the 199 clicks renders 201 rows: over 5 seconds on a slow CI runner.
+    }, 20_000);
 
     it('says when there are no domains to choose, and lets a failed list be retried', async () => {
         names = [];
