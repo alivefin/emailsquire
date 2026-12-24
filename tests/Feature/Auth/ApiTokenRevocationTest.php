@@ -224,6 +224,18 @@ it('keeps the browser that changed the password signed in, without the tokens', 
     withToken($this->plain, 'GET', 'self')->assertUnauthorized();
 });
 
+it('revokes the tokens of a server admin who loses the role', function () {
+    $this->user->forceFill(['is_server_admin' => true])->save();
+    $this->actingAs($this->admin);
+    confirmStepUp();
+
+    $this->patchJson("/api/v1/users/{$this->user->id}", ['is_server_admin' => false])->assertOk();
+
+    withToken($this->plain, 'GET', 'self')->assertUnauthorized()->assertJsonPath('code', 'token_invalid');
+    expect($this->token->refresh()->revoked_at)->not->toBeNull()
+        ->and(AuditEntry::query()->where('action', 'api_token.revoked')->sole()->changes)->toBe(['name' => 'Laptop', 'reason' => 'sessions_ended']);
+});
+
 it('keeps a token revoked when its user is reactivated', function () {
     atrSucceed('deactivation');
     $this->patchJson("/api/v1/users/{$this->user->id}", ['status' => 'active'])->assertOk();

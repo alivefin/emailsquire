@@ -99,10 +99,10 @@
         },
         "roleDialog": {
             "promoteTitle": "Tehdäänkö käyttäjästä {{name}} palvelimen ylläpitäjä?",
-            "promoteBody": "{{name}} näkee kaikki verkkotunnukset ja voi hallita käyttäjiä. Verkkotunnuskohtaiset roolit poistetaan, ja hänet kirjataan ulos kaikkialta.",
+            "promoteBody": "{{name}} näkee kaikki verkkotunnukset ja voi hallita käyttäjiä. Verkkotunnuskohtaiset roolit poistetaan, hänet kirjataan ulos kaikkialta, ja hänen API-tunnuksensa poistetaan käytöstä.",
             "promote": "Tee palvelimen ylläpitäjäksi",
             "demoteTitle": "Poistetaanko käyttäjältä {{name}} palvelimen ylläpitäjän rooli?",
-            "demoteBody": "{{name}} ei näe yhtään verkkotunnusta ennen kuin lisäät niitä alta. Hänet kirjataan myös ulos kaikkialta.",
+            "demoteBody": "{{name}} ei näe yhtään verkkotunnusta ennen kuin lisäät niitä alta. Hänet kirjataan myös ulos kaikkialta, ja hänen API-tunnuksensa poistetaan käytöstä.",
             "demote": "Poista ylläpitäjän rooli",
             "promoted": "{{name}} on nyt palvelimen ylläpitäjä.",
             "demoted": "{{name}} ei ole enää palvelimen ylläpitäjä.",
@@ -117,7 +117,7 @@
         },
         "statusDialog": {
             "deactivateTitle": "Poistetaanko käyttäjä {{name}} käytöstä?",
-            "deactivateBody": "Tämä kirjaa käyttäjän ulos kaikkialta. Hän ei voi kirjautua sisään ennen kuin otat hänet uudelleen käyttöön. Verkkotunnuskohtaiset roolit säilyvät.",
+            "deactivateBody": "Tämä kirjaa käyttäjän ulos kaikkialta ja poistaa hänen API-tunnuksensa käytöstä. Hän ei voi kirjautua sisään ennen kuin otat hänet uudelleen käyttöön. Verkkotunnuskohtaiset roolit säilyvät.",
             "deactivate": "Poista käytöstä",
             "reactivateTitle": "Otetaanko käyttäjä {{name}} uudelleen käyttöön?",
             "reactivateBody": "{{name}} voi taas kirjautua sisään, ja verkkotunnuskohtaiset roolit ovat ennallaan.",
