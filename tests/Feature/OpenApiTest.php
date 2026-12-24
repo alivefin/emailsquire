@@ -2,6 +2,7 @@
 
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Route;
+use Tests\Support\TokenRoutes;
 
 function openApiSpec(): array
 {
@@ -243,4 +244,131 @@ test('the login body documents the mailbox flag, and its 429 the per-IP mailbox 
         ->and($body['properties']['mailbox']['description'])->toContain('console')
         ->and($body['required'])->toBe(['email', 'password'])
         ->and($login['responses']['429']['description'])->toContain('30 a minute per IP address');
+});
+
+function tokenSpec(): array
+{
+    return json_decode((string) file_get_contents(base_path('clients/agent/emailsquire/reference/openapi.json')), true, 512, JSON_THROW_ON_ERROR);
+}
+
+/** "METHOD /path" of every operation in the token document. */
+function tokenOperations(array $spec): array
+{
+    $operations = [];
+    foreach ($spec['paths'] as $path => $methods) {
+        foreach ($methods as $method => $operation) {
+            $operations[strtoupper($method).' '.$path] = $operation;
+        }
+    }
+
+    return $operations;
+}
+
+test('the token document has exactly the token routes, under the token server', function () {
+    $spec = tokenSpec();
+    $expected = array_map(fn (string $key) => preg_replace('/^(\w+) /', '$1 /', $key), array_keys(TokenRoutes::ABILITIES));
+    $actual = array_keys(tokenOperations($spec));
+    sort($expected);
+    sort($actual);
+
+    expect($actual)->toBe($expected)
+        ->and($spec['servers'])->toBe([['url' => '/api/v1/token']])
+        ->and($spec['security'])->toBe([['ApiToken' => []]])
+        ->and($spec['components']['securitySchemes'])->toBe(['ApiToken' => ['type' => 'apiKey', 'in' => 'header', 'name' => 'X-EmailSquire-Token', 'description' => $spec['components']['securitySchemes']['ApiToken']['description']]]);
+});
+
+test('the token document has no session answers, and every operation answers a bad token', function () {
+    foreach (tokenOperations(tokenSpec()) as $key => $operation) {
+        $codes = array_keys($operation['responses']);
+        expect($codes)->not->toContain(419, 423, "$key");
+        expect($operation['responses']['401']['description'])->toContain('token_invalid');
+        expect($operation['responses']['429']['description'])->toContain('too_many_requests', '120', '30');
+    }
+});
+
+test('each token operation names the ability its route needs, from the route itself', function () {
+    $abilities = [];
+    foreach (Route::getRoutes() as $route) {
+        if (! str_starts_with($route->uri(), 'api/v1/token/')) {
+            continue;
+        }
+        foreach ($route->gatherMiddleware() as $middleware) {
+            if (is_string($middleware) && str_starts_with($middleware, 'token-can:')) {
+                foreach (array_diff($route->methods(), ['HEAD']) as $method) {
+                    $abilities[$method.' /'.substr($route->uri(), strlen('api/v1/token/'))] = substr($middleware, strlen('token-can:'));
+                }
+            }
+        }
+    }
+
+    foreach (tokenOperations(tokenSpec()) as $key => $operation) {
+        $ability = $abilities[$key] ?? null;
+        if ($ability === null) {
+            expect($key)->toBe('GET /self');
+            expect($operation['description'])->toContain('no ability');
+            expect($operation['responses']['403']['description'])->not->toContain('token_ability');
+
+            continue;
+        }
+        expect($operation['description'])->toContain("`$ability`");
+        // Every token can read, so a read has no ability to lack.
+        $ability === 'read'
+            ? expect($operation['responses']['403']['description'])->not->toContain('token_ability')
+            : expect($operation['responses']['403']['description'])->toContain('token_ability', "`$ability`");
+    }
+});
+
+test('the token document says what a token cannot do', function () {
+    $operations = tokenOperations(tokenSpec());
+    $spec = json_encode(tokenSpec());
+    $create = $operations['POST /domains/{domain}/mailboxes'];
+
+    expect(tokenSpec()['components']['schemas']['StoreTokenMailboxRequest']['properties'])->not->toHaveKey('password')
+        ->and($create['requestBody']['content']['application/json']['schema']['$ref'])->toBe('#/components/schemas/StoreTokenMailboxRequest')
+        ->and($create['description'])->toContain('password_set')
+        ->and($create['responses']['201']['content']['application/json']['schema']['allOf'][1]['properties']['password_set']['enum'])->toBe([false])
+        ->and($operations['PUT /domains/{domain}/forwarding/{local}']['responses']['403']['description'])->toContain('forwarding_sensitive')
+        ->and($operations['DELETE /domains/{domain}/forwarding/{local}']['responses']['403']['description'])->toContain('forwarding_sensitive')
+        ->and($operations['PUT /domains/{domain}/forwarding/{local}']['description'])->toContain('catch-all')
+        ->and($spec)->not->toContain('step_up', 'csrf', 'session', 'confirm-password', '\/auth\/', 'actors', 'SPA', 'ApiDocumentTransformer', 'portal', 'passkey');
+});
+
+test('the token document is self-contained: every reference resolves and every component is used', function () {
+    $spec = tokenSpec();
+    $used = [];
+    array_walk_recursive($spec['paths'], function ($value, $key) use (&$used) {
+        if ($key === '$ref') {
+            $used[$value] = true;
+        }
+    });
+    // A component may be used by another one.
+    $changed = true;
+    while ($changed) {
+        $changed = false;
+        foreach ($spec['components']['schemas'] as $name => $schema) {
+            if (! isset($used["#/components/schemas/$name"])) {
+                continue;
+            }
+            array_walk_recursive($schema, function ($value, $key) use (&$used, &$changed) {
+                if ($key === '$ref' && ! isset($used[$value])) {
+                    $used[$value] = true;
+                    $changed = true;
+                }
+            });
+        }
+    }
+    $defined = array_map(fn (string $name) => "#/components/schemas/$name", array_keys($spec['components']['schemas']));
+
+    expect(array_diff(array_keys($used), $defined))->toBe([])
+        ->and(array_diff($defined, array_keys($used)))->toBe([]);
+});
+
+test('the committed token document is current, and --token refuses --module', function () {
+    $tmp = tempnam(sys_get_temp_dir(), 'openapi');
+    expect(Artisan::call('emailsquire:openapi', ['--token' => true, '--output' => $tmp]))->toBe(0);
+    $fresh = file_get_contents($tmp);
+    unlink($tmp);
+
+    expect($fresh)->toBe(file_get_contents(base_path('clients/agent/emailsquire/reference/openapi.json')))
+        ->and(Artisan::call('emailsquire:openapi', ['--token' => true, '--module' => 'x', '--output' => '/dev/null']))->not->toBe(0);
 });

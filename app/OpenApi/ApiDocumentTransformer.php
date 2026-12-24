@@ -247,9 +247,12 @@ class ApiDocumentTransformer implements DocumentTransformer
         foreach ($document->paths as $path) {
             foreach ($path->operations as $operation) {
                 $route = '/'.ltrim($path->path, '/');
-                $this->fixOperation($operation, $route);
+                // An API token route answers as its console twin does where the code is shared, so it
+                // finds that twin's extra problems and path fixes; the middleware lists use the full path.
+                $twin = str_starts_with($route, '/token/') ? substr($route, strlen('/token')) : $route;
+                $this->fixOperation($operation, $twin);
                 $key = strtolower($operation->method).' '.$route;
-                $extra = self::EXTRA_PROBLEMS[$key] ?? [];
+                $extra = self::EXTRA_PROBLEMS[strtolower($operation->method).' '.$twin] ?? [];
                 if (isset($stepUp[$key])) {
                     $extra += [423 => self::DESCRIPTIONS[423]];
                 }

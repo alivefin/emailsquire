@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Modules\ModuleRegistry;
+use App\OpenApi\TokenDocument;
 use Dedoc\Scramble\Contracts\Diagnostics\Diagnostic;
 use Dedoc\Scramble\Contracts\RouteProvider;
 use Dedoc\Scramble\Diagnostics\DiagnosticSeverity;
@@ -14,7 +15,10 @@ use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 
-/** Writes the OpenAPI 3.1 document the SPA generates its TypeScript types from. Needs no database. */
+/**
+ * Writes the OpenAPI 3.1 document the SPA generates its TypeScript types from, a module's, or with
+ * --token the API token routes' for agents. Needs no database.
+ */
 class ExportOpenApiCommand extends Command
 {
     /**
@@ -29,8 +33,14 @@ class ExportOpenApiCommand extends Command
      */
     private const EXPECTED_DIAGNOSTICS = ['MD001', 'JR001'];
 
+    private const DEFAULT_PATH = 'resources/js/api/openapi.json';
+
+    /** Where the agent skill reads the token routes' document. */
+    private const TOKEN_PATH = 'clients/agent/emailsquire/reference/openapi.json';
+
     protected $signature = 'emailsquire:openapi {path=resources/js/api/openapi.json : Where to write the document}
         {--module= : Export only this loaded module\'s routes}
+        {--token : Export only the API token routes, as the agents\' reference (default path: clients/agent/emailsquire/reference/openapi.json)}
         {--output= : Where to write the document (overrides the path argument)}';
 
     protected $description = 'Export the OpenAPI document for the /api/v1 routes';
@@ -40,7 +50,20 @@ class ExportOpenApiCommand extends Command
         $output = $this->option('output');
         $path = is_string($output) && $output !== '' ? $output : $this->input()->string('path')->value();
         $module = $this->option('module');
-        if (is_string($module) && $module !== '') {
+        $token = (bool) $this->option('token');
+        if ($token && is_string($module) && $module !== '') {
+            $this->error('--token and --module cannot be combined.');
+
+            return self::FAILURE;
+        }
+        if ($token) {
+            if ($path === self::DEFAULT_PATH) {
+                $path = self::TOKEN_PATH;
+            }
+            Scramble::configure()->routes(fn (Route $route) => str_starts_with($route->uri(), 'api/v1/token/'));
+            // Like the core's document, it names the core's audit groups only.
+            app()->instance(ModuleRegistry::class, new ModuleRegistry);
+        } elseif (is_string($module) && $module !== '') {
             if (app(ModuleRegistry::class)->find($module) === null) {
                 $this->error("No loaded module is named \"{$module}\".");
 
@@ -76,7 +99,8 @@ class ExportOpenApiCommand extends Command
             DB::purge('openapi');
         }
 
-        File::put($path, json_encode($result->spec(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+        $spec = $token ? TokenDocument::from($result->spec()) : $result->spec();
+        File::put($path, json_encode($spec, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
 
         $failed = false;
         /** @var Diagnostic $diagnostic */

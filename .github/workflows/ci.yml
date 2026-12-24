@@ -25,6 +25,7 @@ jobs:
       - run: vendor/bin/psalm --taint-analysis --no-cache
       - run: composer audit
       - run: php artisan emailsquire:openapi /tmp/openapi.json && diff -u resources/js/api/openapi.json /tmp/openapi.json
+      - run: php artisan emailsquire:openapi --token --output=/tmp/token.json && diff -u clients/agent/emailsquire/reference/openapi.json /tmp/token.json
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
