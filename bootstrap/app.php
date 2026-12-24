@@ -14,6 +14,7 @@ use App\MailServer\Exceptions\ApiTokensDisabled;
 use App\MailServer\Exceptions\ClaimRefused;
 use App\MailServer\Exceptions\Conflict;
 use App\MailServer\Exceptions\DomainLimitExceeded;
+use App\MailServer\Exceptions\ForwardingSensitive;
 use App\MailServer\Exceptions\InvitationInvalid;
 use App\MailServer\Exceptions\SchemaExtensionMissing;
 use App\MailServer\Exceptions\SelfServiceDisabled;
@@ -55,7 +56,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request) => $request->is('api/*') || $request->expectsJson(),
         );
-        $exceptions->dontReport([PasskeyRefused::class, Conflict::class, ClaimRefused::class, DomainLimitExceeded::class, InvitationInvalid::class, SelfServiceDisabled::class, ApiTokensDisabled::class]);
+        $exceptions->dontReport([PasskeyRefused::class, Conflict::class, ClaimRefused::class, DomainLimitExceeded::class, InvitationInvalid::class, SelfServiceDisabled::class, ApiTokensDisabled::class, ForwardingSensitive::class]);
 
         // Laravel has already turned model-not-found, authorization and token-mismatch
         // exceptions into HttpExceptions by the time this runs.
@@ -115,6 +116,7 @@ return Application::configure(basePath: dirname(__DIR__))
                 ),
                 $e instanceof SelfServiceDisabled => Problem::response(403, 'Forbidden', __('emailsquire.portal.self_service_disabled'), 'self_service_disabled'),
                 $e instanceof ApiTokensDisabled => Problem::response(403, 'Forbidden', __('emailsquire.api_tokens.disabled'), 'api_tokens_disabled'),
+                $e instanceof ForwardingSensitive => Problem::response(403, 'Forbidden', __('emailsquire.api_tokens.forwarding_sensitive'), 'forwarding_sensitive'),
                 $e instanceof InvitationInvalid => Problem::response(410, 'Gone', $e->detail(), 'invitation_invalid', ['state' => $e->state]),
                 $e instanceof HttpResponseException => $e->getResponse(),
                 $e instanceof HttpExceptionInterface => Problem::fromHttpException($e),

@@ -11,7 +11,6 @@ use App\Models\DomainGrant;
 use App\Models\ServerStorage;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Route;
 use Tests\Support\AuthorizationMatrix as Matrix;
 
 // What a token may reach: its domains cut from its user's current roles. DomainAccess answers for every
@@ -29,16 +28,6 @@ beforeEach(function () {
 function tdaToken(User $user, ?array $domains): ApiToken
 {
     return app(ApiTokens::class)->create($user, 'Laptop', ['mailboxes', 'domains', 'blocked'], $domains, 30)[0];
-}
-
-/** The console's own route $method $uri, controller and `can:` included, on a token route. */
-function tdaRoute(string $method, string $uri): void
-{
-    $routes = collect(Route::getRoutes()->getRoutes());
-    $self = $routes->sole(fn ($r) => $r->uri() === 'api/v1/token/self');
-    $console = $routes->sole(fn ($r) => $r->uri() === "api/v1/{$uri}" && in_array($method, $r->methods(), true));
-    $can = array_filter($console->gatherMiddleware(), fn (string $m) => str_starts_with($m, 'can:'));
-    Route::match([$method], "api/v1/token/{$uri}", $console->getAction('uses'))->middleware([...$self->gatherMiddleware(), ...$can]);
 }
 
 test('a limited token of a server admin is a manager on its domains and nothing elsewhere', function () {
@@ -184,9 +173,6 @@ test('lists, search, the dashboard and the audit log show a server admin’s lim
             'action' => $action, 'object_type' => 'mailbox', 'object_key' => "{$action} {$domain}", 'domain_name' => $domain,
         ]);
     }
-    foreach (['dashboard', 'search', 'addresses', 'audit-log', 'domains', 'domains/names', 'blocked-addresses'] as $uri) {
-        tdaRoute('GET', $uri);
-    }
     $get = fn (string $uri) => withToken($this->limitedToA, 'GET', $uri)->assertOk();
 
     expect($get('domains')->json('data.*.name'))->toBe(['a.org'])
@@ -204,10 +190,6 @@ test('lists, search, the dashboard and the audit log show a server admin’s lim
 });
 
 test('a server admin’s limited token does no admin’s work, and other domains are 404', function () {
-    foreach ([['GET', 'domains/{domain}/settings'], ['PATCH', 'domains/{domain}/settings'], ['POST', 'domains'], ['POST', 'blocked-addresses'], ['GET', 'domains/{domain}/mailboxes'], ['GET', 'domains/{domain}/forwarding']] as [$method, $uri]) {
-        tdaRoute($method, $uri);
-    }
-
     foreach (['settings', 'mailboxes', 'forwarding'] as $under) {
         withToken($this->limitedToA, 'GET', "domains/a.org/{$under}")->assertOk();
         withToken($this->limitedToA, 'GET', "domains/b.org/{$under}")->assertNotFound();
@@ -219,7 +201,6 @@ test('a server admin’s limited token does no admin’s work, and other domains
 });
 
 test('a change made with a token names the token in its audit row', function () {
-    tdaRoute('PATCH', 'domains/{domain}/settings');
     $token = tdaToken($this->admin, null);
 
     withToken($token, 'PATCH', 'domains/a.org/settings', ['max_mailboxes' => 5])->assertOk();

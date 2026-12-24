@@ -131,6 +131,7 @@ return [
         'domains_unknown' => 'Jotakin verkkotunnusta ei ole tai et voi käyttää sitä.',
         'sensitive_needs_forwarding' => 'Oikeus “forwarding:sensitive” vaatii oikeuden “forwarding”.',
         'needs_all_domains' => 'Oikeudet “domains” ja “blocked” ovat vain API-tunnuksille, jotka ulottuvat kaikkiin verkkotunnuksiin.',
+        'forwarding_sensitive' => 'Tällä API-tunnuksella ei voi muuttaa postilaatikon edelleenlähetystä eikä lisätä kohdetta, joka on API-tunnuksen verkkotunnusten ulkopuolella. Siihen tarvitaan oikeus “forwarding:sensitive”.',
     ],
     'two_factor' => [
         'code_invalid' => 'Koodi on väärä tai vanhentunut.',

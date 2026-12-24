@@ -131,6 +131,7 @@ return [
         'domains_unknown' => 'One of the domains does not exist or is not one you can use.',
         'sensitive_needs_forwarding' => 'The permission “forwarding:sensitive” needs the permission “forwarding”.',
         'needs_all_domains' => 'The permissions “domains” and “blocked” are only for tokens that reach all domains.',
+        'forwarding_sensitive' => 'This API token can’t change a mailbox’s forwarding or add a destination outside the token’s domains. That needs the permission “forwarding:sensitive”.',
     ],
     'two_factor' => [
         'code_invalid' => 'The code is wrong or has expired.',
