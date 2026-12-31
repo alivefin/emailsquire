@@ -5,13 +5,16 @@ use App\MailServer\Dns\DnsResolver;
 use App\MailServer\Dovecot\DoveadmClient;
 use App\MailServer\Dovecot\DovecotAuthClient;
 use App\MailServer\Dovecot\PasswordChecker;
+use App\Models\ApiToken;
 use App\Models\Passkey;
 use App\Models\User;
 use Illuminate\Foundation\Testing\DatabaseTruncation;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Testing\TestResponse;
 use Laravel\Fortify\Fortify;
 use Laravel\Fortify\RecoveryCode;
 use Laravel\Passkeys\Support\WebAuthn;
@@ -156,6 +159,36 @@ function passkeyEnrol(User $user, FakeAuthenticator $authenticator, string $name
     }
 
     return $passkey;
+}
+
+/**
+ * Sends a request to /api/v1/token/$uri with $token in the header, as a new request to a fresh PHP-FPM
+ * worker would arrive: one test's requests share an application, and a cached user would hide a
+ * revocation. Anyone signed in with actingAs() is forgotten.
+ *
+ * Of a model only the hash is known, so it is first given a plaintext the helper knows; the plaintext
+ * ApiTokens::create() answered stops working then.
+ *
+ * @param  array<string, mixed>  $body
+ */
+function withToken(ApiToken|string $token, string $method, string $uri, array $body = []): TestResponse
+{
+    if ($token instanceof ApiToken) {
+        $plain = "esq_test_{$token->id}";
+        DB::table('api_tokens')->where('id', $token->id)->update(['token_hash' => hash('sha256', $plain)]);
+        $token = $plain;
+    }
+    $default = Auth::getDefaultDriver();
+    Auth::forgetGuards();
+    app()->forgetScopedInstances();
+
+    try {
+        return test()->json($method, "/api/v1/token/{$uri}", $body, ['X-EmailSquire-Token' => $token]);
+    } finally {
+        // auth:token made `token` the default guard; the next request starts with the usual one.
+        Auth::forgetGuards();
+        Auth::shouldUse($default);
+    }
 }
 
 /** A fixture module's directory, as an operator would list it (relative to the app's base directory). */

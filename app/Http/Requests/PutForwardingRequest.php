@@ -21,8 +21,11 @@ class PutForwardingRequest extends FormRequest
     public function rules(): array
     {
         return [
+            /** The addresses the mail goes to, 1 to 50, replacing the whole list: send the ones that stay too. Repeats count once. */
             'targets' => ['required', 'array', 'min:1', 'max:50'],
+            /** Only for an address that is a mailbox: `true` keeps a copy of each mail in the mailbox as well. Left out, no copy is kept. */
             'keep_copy' => ['sometimes', 'boolean'],
+            /** Only for an address that is a mailbox: `true` confirms that its mail goes only to `targets` and none stays in the mailbox. Needed when `keep_copy` is not true, else 422 `redirect_not_confirmed`. */
             'redirect_mailbox' => ['sometimes', 'boolean'],
         ];
     }

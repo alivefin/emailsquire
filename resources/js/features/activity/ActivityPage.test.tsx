@@ -107,6 +107,15 @@ describe('ActivityPage', () => {
         }
     });
 
+    it('names the API token after the person, in the person column and in the sentence', async () => {
+        serve({ rows: [row(41, { via_token: 'Laptop' })] });
+        renderAt('/activity');
+        const cell = await screen.findByText('deleted mailbox old@bücher.example');
+        const tr = cell.closest('tr')!;
+        expect(within(tr).getAllByText('Bob Builder (with token Laptop)')).toHaveLength(2);
+        expect(within(tr).getAllByRole('cell')[2]).toHaveTextContent('Bob Builder (with token Laptop) deleted mailbox old@bücher.example');
+    });
+
     it('reads every filter from the URL and sends it to the API', async () => {
         // Two pages, so the out-of-range clamp can't move page 2 back to page 1 before the assertion.
         serve({ meta: { page: 2, per_page: 10, total: 15, last_page: 2 } });

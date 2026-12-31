@@ -61,6 +61,8 @@
         "user.passkey_added",
         "user.passkey_removed",
         "user.passkey_renamed",
+        "api_token.created",
+        "api_token.revoked",
         "admin.create",
         "admin.setup"
     ]

@@ -86,6 +86,7 @@ it('fills env.production.in into the .env of the quick install', function () {
         'EMAILSQUIRE_WEBMAIL_URL' => 'https://webmail.example.org',
         'EMAILSQUIRE_HIBP' => 'true',
         'EMAILSQUIRE_REQUIRE_TWO_FACTOR' => 'admins',
+        'EMAILSQUIRE_API_TOKENS' => 'admins',
         'DOVEADM_URL' => 'http://127.0.0.1:8081/doveadm/v1',
         'DOVEADM_API_KEY' => 'doveadm-secret-4567',
         'DOVECOT_AUTH_SOCKET' => '/run/dovecot/emailsquire-auth',

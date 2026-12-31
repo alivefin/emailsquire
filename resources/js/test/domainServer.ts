@@ -78,6 +78,8 @@ export interface AuditFixtureRow {
     occurred_at: string;
     actor_kind: 'you' | 'user' | 'deleted_user' | 'cli' | 'system' | 'mailbox';
     actor_name: string;
+    /** The name of the API token the change was made with. */
+    via_token?: string | null;
     action: string;
     object_type: string;
     object_key: string;

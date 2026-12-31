@@ -683,6 +683,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps addresses containing this text, or forwarding to an address containing it, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -690,13 +691,20 @@
                     {
                         "name": "type",
                         "in": "query",
+                        "description": "Which addresses: `all` (default), `mailbox`, or `forward` for the forwarding sources that are not mailboxes. Any other value, `forwarding` included, is read as `all`: nothing is refused and nothing is filtered.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "all",
+                                "mailbox",
+                                "forward"
+                            ]
                         }
                     },
                     {
                         "name": "domain",
                         "in": "query",
+                        "description": "Only this domain, by name in any case, ASCII or Unicode. A name that is malformed, unknown or out of reach gives an empty list, not an error.",
                         "schema": {
                             "type": "string"
                         }
@@ -704,6 +712,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -712,6 +721,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -857,6 +867,7 @@
                     {
                         "name": "local",
                         "in": "query",
+                        "description": "The part of the address before the `@`, such as `sales`. An empty or malformed one answers 200 with `status` `invalid` and a message, not an error.",
                         "schema": {
                             "type": "string"
                         }
@@ -963,10 +974,344 @@
                 }
             }
         },
+        "/me/tokens": {
+            "get": {
+                "operationId": "apiToken.index",
+                "summary": "The user's live tokens, newest first",
+                "tags": [
+                    "ApiToken"
+                ],
+                "responses": {
+                    "200": {
+                        "description": "",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "id": {
+                                                        "type": "integer"
+                                                    },
+                                                    "name": {
+                                                        "type": "string"
+                                                    },
+                                                    "last_four": {
+                                                        "type": "string"
+                                                    },
+                                                    "abilities": {
+                                                        "type": "array",
+                                                        "items": {
+                                                            "type": "string"
+                                                        }
+                                                    },
+                                                    "domains": {
+                                                        "anyOf": [
+                                                            {
+                                                                "type": "array",
+                                                                "items": {
+                                                                    "type": "string"
+                                                                }
+                                                            },
+                                                            {
+                                                                "type": "string",
+                                                                "enum": [
+                                                                    "all"
+                                                                ]
+                                                            }
+                                                        ]
+                                                    },
+                                                    "created_at": {
+                                                        "type": [
+                                                            "string",
+                                                            "null"
+                                                        ]
+                                                    },
+                                                    "expires_at": {
+                                                        "type": "string"
+                                                    },
+                                                    "last_used_at": {
+                                                        "type": [
+                                                            "string",
+                                                            "null"
+                                                        ]
+                                                    }
+                                                },
+                                                "required": [
+                                                    "id",
+                                                    "name",
+                                                    "last_four",
+                                                    "abilities",
+                                                    "domains",
+                                                    "created_at",
+                                                    "expires_at",
+                                                    "last_used_at"
+                                                ]
+                                            }
+                                        }
+                                    },
+                                    "required": [
+                                        "data"
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Not signed in",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Not allowed (`forbidden`), or two-factor authentication must be set up first (`two_factor_required`)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "operationId": "apiToken.store",
+                "description": "Needs step-up. `read` is always among the abilities. An email notice follows.",
+                "summary": "Creates a token and answers it with its plaintext, shown only here",
+                "tags": [
+                    "ApiToken"
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/StoreApiTokenRequest"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "token": {
+                                            "type": "string"
+                                        },
+                                        "api_token": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {
+                                                    "type": "integer"
+                                                },
+                                                "name": {
+                                                    "type": "string"
+                                                },
+                                                "last_four": {
+                                                    "type": "string"
+                                                },
+                                                "abilities": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "string"
+                                                    }
+                                                },
+                                                "domains": {
+                                                    "anyOf": [
+                                                        {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "string"
+                                                            }
+                                                        },
+                                                        {
+                                                            "type": "string",
+                                                            "enum": [
+                                                                "all"
+                                                            ]
+                                                        }
+                                                    ]
+                                                },
+                                                "created_at": {
+                                                    "type": [
+                                                        "string",
+                                                        "null"
+                                                    ]
+                                                },
+                                                "expires_at": {
+                                                    "type": "string"
+                                                },
+                                                "last_used_at": {
+                                                    "type": [
+                                                        "string",
+                                                        "null"
+                                                    ]
+                                                }
+                                            },
+                                            "required": [
+                                                "id",
+                                                "name",
+                                                "last_four",
+                                                "abilities",
+                                                "domains",
+                                                "created_at",
+                                                "expires_at",
+                                                "last_used_at"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "token",
+                                        "api_token"
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Not signed in",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "The user may have no API tokens (`api_tokens_disabled`: the `api_tokens` setting is `off`, or `admins` and the user is not a server admin, or they are deactivated). Checked after step-up and before the body",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "409": {
+                        "description": "The user already has 10 live tokens (`token_limit`)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "419": {
+                        "description": "CSRF token missing or wrong (`csrf_mismatch`)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "Validation failed (`validation_failed`): `errors.name`, `errors.days`, `errors.domains` (not `\"all\"` or 1\u2013200 distinct domain names; a name that does not exist and one outside the user's scope give the same message) or `errors.abilities` (an unknown name, `forwarding:sensitive` without `forwarding`, or `domains`/`blocked` on a token limited to some domains)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "423": {
+                        "description": "Step-up required (`step_up_required`): confirm the password, a code or a passkey with POST /auth/confirm-password, then retry",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/me/tokens/{id}": {
+            "delete": {
+                "operationId": "apiToken.destroy",
+                "summary": "Revokes one of the user's live tokens. No step-up. 404 for another user's, an unknown, an already revoked or an expired one",
+                "tags": [
+                    "ApiToken"
+                ],
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {
+                            "type": "integer"
+                        }
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No content"
+                    },
+                    "401": {
+                        "description": "Not signed in",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Not allowed (`forbidden`), or two-factor authentication must be set up first (`two_factor_required`)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not one of your live tokens (`not_found`): another user's, an unknown, an already revoked or an expired one",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    },
+                    "419": {
+                        "description": "CSRF token missing or wrong (`csrf_mismatch`)",
+                        "content": {
+                            "application/problem+json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Problem"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/audit-log": {
             "get": {
                 "operationId": "auditLog.index",
-                "description": "Anyone else sees the rows of the domains they have a role on, without account and server\nhistory (`admin.*`, `maildir.*`, `user.*` except `user.invited`). `domain` follows the console's\ndomain rules (422 when malformed); one that is unknown or outside the user's domains gives an\nempty page. `actor` is a user id, `mailbox:` plus a mailbox's address, `cli` or `system`\n(GET /audit-log/actors lists them). `from` (inclusive) and `to` (exclusive) are ISO 8601\ndate-times with an offset. `before_id` anchors the pages: send the first page's newest id with\nevery later page, so rows written in between don't shift them.",
+                "description": "Anyone else sees the rows of the domains they have a role on, without account and server\nhistory (`admin.*`, `maildir.*`, `api_token.*`, `user.*` except `user.invited`). `domain` follows the console's\ndomain rules (422 when malformed); one that is unknown or outside the user's domains gives an\nempty page. `actor` is a user id, `mailbox:` plus a mailbox's address, `cli` or `system`\n(GET /audit-log/actors lists them). `from` (inclusive) and `to` (exclusive) are ISO 8601\ndate-times with an offset. `before_id` anchors the pages: send the first page's newest id with\nevery later page, so rows written in between don't shift them.",
                 "summary": "What happened on the user's domains, newest first (ties broken by id); a server admin sees every row",
                 "tags": [
                     "AuditLog"
@@ -986,7 +1331,7 @@
                     {
                         "name": "actor",
                         "in": "query",
-                        "description": "A user id, `mailbox:` plus a mailbox's address, `cli` or `system` (GET /audit-log/actors lists them).",
+                        "description": "A user id, `mailbox:` plus a mailbox's address, `cli` or `system` (GET /audit-log/actors lists them). Anything else is a 422; an id or address nobody has gives an empty page.",
                         "schema": {
                             "type": [
                                 "string",
@@ -998,6 +1343,7 @@
                     {
                         "name": "action_group",
                         "in": "query",
+                        "description": "Only rows of this group of actions. The groups are the core's and those of the modules loaded on the server, so one not listed here may exist; a name the server does not know is a 422.",
                         "schema": {
                             "type": [
                                 "string",
@@ -1017,7 +1363,7 @@
                     {
                         "name": "from",
                         "in": "query",
-                        "description": "Inclusive: an ISO 8601 date-time with an offset (`Z` or `\u00b1hh:mm`); seconds and fractions optional.",
+                        "description": "Inclusive: an ISO 8601 date-time with an offset (`Z` or `\u00b1hh:mm`); seconds and fractions optional. Any other form, or a date that does not exist, is a 422.",
                         "schema": {
                             "type": [
                                 "string",
@@ -1030,7 +1376,7 @@
                     {
                         "name": "to",
                         "in": "query",
-                        "description": "Exclusive: an ISO 8601 date-time with an offset, as `from`.",
+                        "description": "Exclusive: an ISO 8601 date-time with an offset, as `from`, and a 422 in the same cases.",
                         "schema": {
                             "type": [
                                 "string",
@@ -1043,7 +1389,7 @@
                     {
                         "name": "before_id",
                         "in": "query",
-                        "description": "The paging anchor: only rows with an id up to this one. Send the first page's newest id\nwith every later page, so rows written meanwhile don't shift the pages; drop it when the\nfilters change.",
+                        "description": "The paging anchor: only rows with an id up to this one. Send the first page's newest id\nwith every later page, so rows written meanwhile don't shift the pages; drop it when the\nfilters change. Not a positive integer: 422.",
                         "schema": {
                             "type": [
                                 "integer",
@@ -1055,6 +1401,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -1063,6 +1410,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it. `per_page` does the same and wins when both are sent.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -1342,11 +1690,16 @@
                                                         "catch_all": {
                                                             "type": "boolean",
                                                             "description": "`true` when Postfix's virtual_alias_maps include the email2email map, so a catch-all is safe."
+                                                        },
+                                                        "api_tokens": {
+                                                            "type": "boolean",
+                                                            "description": "`true` when the user may create API tokens now (the `api_tokens` setting). Listing and revoking their tokens works either way."
                                                         }
                                                     },
                                                     "required": [
                                                         "schema_extension",
-                                                        "catch_all"
+                                                        "catch_all",
+                                                        "api_tokens"
                                                     ]
                                                 },
                                                 "kind": {
@@ -1471,6 +1824,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps blocked addresses containing this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -1478,6 +1832,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -1486,6 +1841,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -2260,6 +2616,12 @@
                                                     "actor_name": {
                                                         "type": "string"
                                                     },
+                                                    "via_token": {
+                                                        "type": [
+                                                            "string",
+                                                            "null"
+                                                        ]
+                                                    },
                                                     "action": {
                                                         "type": "string"
                                                     },
@@ -2288,6 +2650,7 @@
                                                     "occurred_at",
                                                     "actor_kind",
                                                     "actor_name",
+                                                    "via_token",
                                                     "action",
                                                     "object_type",
                                                     "object_key",
@@ -2373,6 +2736,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps domains whose name contains this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -2380,6 +2744,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -2388,6 +2753,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -5140,6 +5506,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps sources whose address, or any of whose targets, contains this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -5147,13 +5514,20 @@
                     {
                         "name": "kind",
                         "in": "query",
+                        "description": "Which sources: `all` (default), `local` (some target is a mailbox on this server) or `external` (some target is off this server, or out of reach). Any other value is read as `all`.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "all",
+                                "local",
+                                "external"
+                            ]
                         }
                     },
                     {
                         "name": "target",
                         "in": "query",
+                        "description": "Only sources that forward to this address (a mailbox's own keep-copy row does not count). An empty or malformed address is ignored: no filter, no error.",
                         "schema": {
                             "type": "string"
                         }
@@ -5161,6 +5535,7 @@
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -5169,6 +5544,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -5362,7 +5738,7 @@
                         }
                     },
                     "422": {
-                        "description": "Validation failed",
+                        "description": "Validation failed (`validation_failed`: `errors.local` for a malformed address; `errors.targets` for a missing list or more than 50 targets, `errors.targets.N` for a malformed or own-address target, or one whose mail would loop back or pass through more than 1000 addresses, and, where the domain has a catch-all, one on the domain that is neither a mailbox nor forwarding), or the address is refused: `blocked` (it is on the blocked list; `errors.local`) or `redirect_not_confirmed` (the address is a mailbox and neither `keep_copy` nor `redirect_mailbox` is true; `errors.redirect_mailbox`)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -5860,6 +6236,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Keeps mailboxes whose address or display name contains this text, in any case. Empty: no filter.",
                         "schema": {
                             "type": "string"
                         }
@@ -5867,20 +6244,33 @@
                     {
                         "name": "status",
                         "in": "query",
+                        "description": "Which mailboxes: `all` (default), `active`, `disabled` (switched off with disable), or `full` (at 80 % of the quota or more at the last usage reading). Any other value is read as `all`.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "all",
+                                "active",
+                                "disabled",
+                                "full"
+                            ]
                         }
                     },
                     {
                         "name": "sort",
                         "in": "query",
+                        "description": "Order by address: `asc` (default) or `desc`. Any other value is read as `asc`.",
                         "schema": {
-                            "type": "string"
+                            "type": "string",
+                            "enum": [
+                                "asc",
+                                "desc"
+                            ]
                         }
                     },
                     {
                         "name": "page",
                         "in": "query",
+                        "description": "The page, counted from 1; a lower value reads as 1.",
                         "schema": {
                             "type": "integer",
                             "default": 1
@@ -5889,6 +6279,7 @@
                     {
                         "name": "limit",
                         "in": "query",
+                        "description": "Rows a page holds: 10 by default, at most 200; a value outside 1-200 is brought into it.",
                         "schema": {
                             "type": "integer",
                             "default": 10
@@ -6061,7 +6452,7 @@
                         }
                     },
                     "422": {
-                        "description": "Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage)",
+                        "description": "Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage), or the address is taken or refused, all on `errors.local`: `blocked` (it is on the blocked list), `exists_mailbox` (a mailbox is there already) or `exists_forwarding` (the address forwards somewhere: remove that first)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -6093,9 +6484,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6161,9 +6552,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6238,7 +6629,7 @@
                         }
                     },
                     "422": {
-                        "description": "Validation failed (`validation_failed`), or the domain's mailbox or total storage limit is reached (`domain_limit`, with the message in `errors.local` for the mailbox count or `errors.quota_bytes` for storage), or `receiving` / `sendonly` is asked for while the server lacks the optional column (`schema_extension_missing`, `errors.receiving` or `errors.sendonly`; nothing of the request is applied)",
+                        "description": "Validation failed (`validation_failed`), or the new quota would take the domain over its total storage limit (`domain_limit`, with the message in `errors.quota_bytes`), or `receiving` / `sendonly` is asked for while the server lacks the optional column (`schema_extension_missing`, `errors.receiving` or `errors.sendonly`; nothing of the request is applied)",
                         "content": {
                             "application/problem+json": {
                                 "schema": {
@@ -6269,9 +6660,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6477,9 +6868,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6603,9 +6994,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6686,9 +7077,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6769,9 +7160,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -6870,9 +7261,9 @@
                         "name": "mailbox",
                         "in": "path",
                         "required": true,
-                        "description": "The mailbox ID",
+                        "description": "The mailbox's local part: `anna` for anna@example.org, in any case.",
                         "schema": {
-                            "type": "integer"
+                            "type": "string"
                         }
                     }
                 ],
@@ -7043,11 +7434,15 @@
                                                 },
                                                 "catch_all": {
                                                     "type": "boolean"
+                                                },
+                                                "api_tokens": {
+                                                    "type": "boolean"
                                                 }
                                             },
                                             "required": [
                                                 "schema_extension",
-                                                "catch_all"
+                                                "catch_all",
+                                                "api_tokens"
                                             ]
                                         },
                                         "modules": {
@@ -7248,11 +7643,15 @@
                                                 },
                                                 "catch_all": {
                                                     "type": "boolean"
+                                                },
+                                                "api_tokens": {
+                                                    "type": "boolean"
                                                 }
                                             },
                                             "required": [
                                                 "schema_extension",
-                                                "catch_all"
+                                                "catch_all",
+                                                "api_tokens"
                                             ]
                                         },
                                         "modules": {
@@ -8767,6 +9166,7 @@
                     {
                         "name": "q",
                         "in": "query",
+                        "description": "Text to find in domain names and addresses. Under 2 characters answers empty lists. At most 5 domains and 10 addresses come back.",
                         "schema": {
                             "type": "string"
                         }
@@ -8962,11 +9362,16 @@
                                                         "catch_all": {
                                                             "type": "boolean",
                                                             "description": "`true` when Postfix's virtual_alias_maps include the email2email map, so a catch-all is safe."
+                                                        },
+                                                        "api_tokens": {
+                                                            "type": "boolean",
+                                                            "description": "`true` when the user may create API tokens now (the `api_tokens` setting). Listing and revoking their tokens works either way."
                                                         }
                                                     },
                                                     "required": [
                                                         "schema_extension",
-                                                        "catch_all"
+                                                        "catch_all",
+                                                        "api_tokens"
                                                     ]
                                                 }
                                             },
@@ -10697,6 +11102,13 @@
                         "type": "string",
                         "description": "The user's name, or the mailbox's address; an English label for the other kinds."
                     },
+                    "via_token": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The name of the API token the change was made with; null for none."
+                    },
                     "action": {
                         "type": "string"
                     },
@@ -10725,6 +11137,7 @@
                     "occurred_at",
                     "actor_kind",
                     "actor_name",
+                    "via_token",
                     "action",
                     "object_type",
                     "object_key",
@@ -11193,7 +11606,7 @@
                             "boolean",
                             "null"
                         ],
-                        "description": "`false` while the mailbox's mail is refused; null when the server lacks the optional `enabled` column (backend plan section 10)"
+                        "description": "`false` while the mailbox's mail is refused; null when the server lacks the optional `enabled` column"
                     },
                     "sendonly": {
                         "type": [
@@ -11349,6 +11762,7 @@
                 "properties": {
                     "targets": {
                         "type": "array",
+                        "description": "The addresses the mail goes to, 1 to 50, replacing the whole list: send the ones that stay too. Repeats count once.",
                         "items": {
                             "type": "string"
                         },
@@ -11356,10 +11770,12 @@
                         "maxItems": 50
                     },
                     "keep_copy": {
-                        "type": "boolean"
+                        "type": "boolean",
+                        "description": "Only for an address that is a mailbox: `true` keeps a copy of each mail in the mailbox as well. Left out, no copy is kept."
                     },
                     "redirect_mailbox": {
-                        "type": "boolean"
+                        "type": "boolean",
+                        "description": "Only for an address that is a mailbox: `true` confirms that its mail goes only to `targets` and none stays in the mailbox. Needed when `keep_copy` is not true, else 422 `redirect_not_confirmed`."
                     }
                 },
                 "required": [
@@ -11454,6 +11870,66 @@
                 ],
                 "title": "StoreAliasRequest"
             },
+            "StoreApiTokenRequest": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "A name to tell the token apart, 1\u201360 characters of plain text (no control or format characters).",
+                        "pattern": "^[^\\p{C}]+$",
+                        "minLength": 1,
+                        "maxLength": 60
+                    },
+                    "abilities": {
+                        "type": "array",
+                        "description": "What the token may do besides reading, which it always may: a list of `mailboxes`, `forwarding`, `forwarding:sensitive` (needs `forwarding`), `domains` and `blocked` (both need `\"all\"` domains).",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "read",
+                                "mailboxes",
+                                "forwarding",
+                                "forwarding:sensitive",
+                                "domains",
+                                "blocked"
+                            ]
+                        }
+                    },
+                    "domains": {
+                        "description": "`\"all\"`, or 1\u2013200 distinct names of domains the user may reach.",
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": [
+                                    "all"
+                                ]
+                            },
+                            {
+                                "type": "array",
+                                "items": {
+                                    "type": "string"
+                                }
+                            }
+                        ]
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "How long the token lasts: 30, 90 or 365 days.",
+                        "enum": [
+                            30,
+                            90,
+                            365
+                        ]
+                    }
+                },
+                "required": [
+                    "name",
+                    "abilities",
+                    "domains",
+                    "days"
+                ],
+                "title": "StoreApiTokenRequest"
+            },
             "StoreBlockedAddressRequest": {
                 "type": "object",
                 "properties": {
@@ -11539,13 +12015,15 @@
                 "type": "object",
                 "properties": {
                     "local": {
-                        "type": "string"
+                        "type": "string",
+                        "description": "The part of the new address before the `@`, such as `anna`; it is saved in lowercase."
                     },
                     "display_name": {
                         "type": [
                             "string",
                             "null"
                         ],
+                        "description": "A name shown for the mailbox, up to 100 characters.",
                         "maxLength": 100
                     },
                     "password": {
@@ -11553,6 +12031,7 @@
                     },
                     "quota_bytes": {
                         "type": "integer",
+                        "description": "The storage limit in bytes, from 1 MiB to 1 TiB.",
                         "minimum": 1048576,
                         "maximum": 1099511627776
                     }
@@ -11683,7 +12162,7 @@
                             "integer",
                             "null"
                         ],
-                        "description": "null is unlimited.",
+                        "description": "How many mailboxes the domain may have, 1 to 100000; `null` is no limit.",
                         "minimum": 1,
                         "maximum": 100000
                     },
@@ -11692,6 +12171,7 @@
                             "integer",
                             "null"
                         ],
+                        "description": "The most storage, in bytes, the domain's mailboxes may be given together, from 1 MiB to 1 PiB; `null` is no limit.",
                         "minimum": 1048576,
                         "maximum": 1125899906842624
                     }

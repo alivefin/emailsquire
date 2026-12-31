@@ -32,6 +32,7 @@ use App\Http\Controllers\MailboxPasswordController;
 use App\Http\Controllers\MailboxStateController;
 use App\Http\Controllers\MailboxUsageController;
 use App\Http\Controllers\MailboxWelcomeController;
+use App\Http\Controllers\Me\ApiTokenController;
 use App\Http\Controllers\Me\PasskeyController;
 use App\Http\Controllers\Me\PasswordController;
 use App\Http\Controllers\Me\RecoveryCodesController;
@@ -50,6 +51,7 @@ use App\Http\Middleware\EnsureActiveUser;
 use App\Http\Middleware\EnsureSameOrigin;
 use App\Http\Middleware\RequireSelfService;
 use App\Http\Middleware\RequireTwoFactor;
+use App\Http\Middleware\SetLocale;
 use App\MailServer\Dkim;
 use App\MailServer\Models\Alias;
 use App\MailServer\Models\Domain;
@@ -135,6 +137,11 @@ Route::middleware(['web', EnsureSameOrigin::class])->group(function () {
         Route::post('me/passkeys', [PasskeyController::class, 'store'])->middleware(['step-up', 'throttle:step-up']);
         Route::patch('me/passkeys/{id}', [PasskeyController::class, 'update'])->where('id', '[0-9]{1,18}');
         Route::delete('me/passkeys/{id}', [PasskeyController::class, 'destroy'])->where('id', '[0-9]{1,18}')->middleware('step-up');
+
+        // The signed-in user's own API tokens (App\Auth\ApiTokens). Creating one needs step-up, revoking doesn't.
+        Route::get('me/tokens', [ApiTokenController::class, 'index']);
+        Route::post('me/tokens', [ApiTokenController::class, 'store'])->middleware('step-up');
+        Route::delete('me/tokens/{id}', [ApiTokenController::class, 'destroy'])->where('id', '[0-9]{1,18}');
 
         // Every route below carries a can: middleware (RouteAuthorizationTest enforces it) and a row in
         // the role matrix (Tests\Support\AuthorizationMatrix). Collections every signed-in user may open
@@ -240,3 +247,9 @@ Route::middleware(['web', EnsureSameOrigin::class])->group(function () {
         Route::delete('blocked-addresses/{address}', [BlockedAddressController::class, 'destroy'])->middleware('can:delete,'.BlockedAddress::class);
     });
 });
+
+// API tokens (X-EmailSquire-Token), outside the `web` group: no session, cookie or CSRF, and a session
+// cookie sent along is ignored. SetLocale comes after auth:token, because it reads the user's language.
+Route::prefix('token')
+    ->middleware(['auth:token', SetLocale::class, RequireTwoFactor::class, 'throttle:api-token'])
+    ->group(base_path('routes/token.php'));

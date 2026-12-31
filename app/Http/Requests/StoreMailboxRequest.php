@@ -22,9 +22,12 @@ class StoreMailboxRequest extends FormRequest
     public function rules(): array
     {
         return [
+            /** The part of the new address before the `@`, such as `anna`; it is saved in lowercase. */
             'local' => ['required', 'string'],
+            /** A name shown for the mailbox, up to 100 characters. */
             'display_name' => ['nullable', 'string', 'max:100'],
             'password' => ['required', 'string', new MailboxPassword],
+            /** The storage limit in bytes, from 1 MiB to 1 TiB. */
             'quota_bytes' => ['required', 'integer', 'min:'.self::MIN_QUOTA, 'max:'.self::MAX_QUOTA],
         ];
     }

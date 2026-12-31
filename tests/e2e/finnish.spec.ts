@@ -102,6 +102,23 @@ test('creating a mailbox shows the Finnish shown-once password panel', async ({ 
     await expect(page.getByRole('listitem').filter({ hasText: `Sinä loit postilaatikon ${ADDRESS}` })).toBeVisible();
 });
 
+test('My profile offers the API tokens in Finnish, and the create dialog reads in Finnish', async ({ page }) => {
+    await signInFinnish(page);
+    await page.goto('/profile');
+    await expect(page.getByRole('heading', { name: 'API-tunnukset', exact: true })).toBeVisible();
+    await expect(page.getByText('Sinulla ei ole API-tunnuksia.')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Luo API-tunnus', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Luo API-tunnus' });
+    await expect(dialog.getByLabel('Nimi', { exact: true })).toBeVisible();
+    await expect(dialog.getByRole('group', { name: 'Verkkotunnukset' })).toBeVisible();
+    await expect(dialog.getByRole('checkbox', { name: 'Postilaatikot', exact: true })).toBeVisible();
+    await expect(dialog.getByLabel('Voimassaoloaika')).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Luo tunnus', exact: true })).toBeVisible();
+    await dialog.getByRole('button', { name: 'Peruuta', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+});
+
 test('every main screen fits the width in Finnish and breaks no CSP rule', async ({ page }) => {
     const consoleErrors = await watchCsp(page);
 

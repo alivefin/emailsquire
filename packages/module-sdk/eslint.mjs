@@ -27,6 +27,7 @@ export function noLiteralStrings({ files = ['src/**/*.{ts,tsx}'], ignores = ['**
                             'placeholder',
                             'alt',
                             'label',
+                            'legend',
                             'hint',
                             'subtitle',
                             'note',

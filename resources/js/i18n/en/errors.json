@@ -21,7 +21,9 @@
         "passkey_failed": "That passkey could not be verified. Try again or use another sign-in method.",
         "passkey_cloned": "This passkey may have been copied and was disabled. Use another sign-in method, then remove it from My profile.",
         "last_second_factor": "You cannot remove your last second factor. Add another passkey or set up an authenticator app first.",
-        "too_many_passkeys": "You can have at most 10 passkeys. Remove one before adding another."
+        "too_many_passkeys": "You can have at most 10 passkeys. Remove one before adding another.",
+        "api_tokens_disabled": "API tokens are not available for your account.",
+        "token_limit": "You can have at most 10 API tokens. Revoke one before creating another."
     },
     "unreachable": "The server could not be reached.",
     "unreachableRetry": "The server could not be reached. Try again."

@@ -21,7 +21,7 @@ class SecurityNotice extends Mailable implements ShouldQueue
 {
     use Queueable, SerializesModels;
 
-    public const KINDS = ['password_changed', 'password_reset', 'two_factor_disabled', 'passkey_added', 'passkey_removed', 'passkey_cloned', 'sessions_revoked', 'email_changed'];
+    public const KINDS = ['password_changed', 'password_reset', 'two_factor_disabled', 'passkey_added', 'passkey_removed', 'passkey_cloned', 'sessions_revoked', 'email_changed', 'api_token_created'];
 
     /** A user deleted before the worker runs must not end up in failed_jobs. */
     public bool $deleteWhenMissingModels = true;
@@ -34,16 +34,25 @@ class SecurityNotice extends Mailable implements ShouldQueue
 
     public CarbonImmutable $at;
 
+    /**
+     * Free text about what changed, such as a token's name; shown escaped, on a line of its own. An
+     * ordinary property with a default, not a promoted one: a notice queued by the previous release
+     * has no `detail` in its payload and must still render after an upgrade.
+     */
+    public ?string $detail = null;
+
     public function __construct(
         public User $user,
         public string $kind,
         public ?string $ip,
         ?CarbonInterface $at = null,
+        ?string $detail = null,
     ) {
         if (! in_array($kind, self::KINDS, true)) {
             throw new InvalidArgumentException("Unknown security notice kind '{$kind}'.");
         }
         $this->at = CarbonImmutable::instance($at ?? now());
+        $this->detail = $detail;
     }
 
     public function envelope(): Envelope
@@ -64,6 +73,7 @@ class SecurityNotice extends Mailable implements ShouldQueue
                     ->settings(['locale' => $locale])
                     ->setTimezone(config()->string('app.timezone'))
                     ->isoFormat('LL LT (z)'),
+                'detail' => $this->detail === null ? null : __("mail.security.{$this->kind}.detail", ['name' => $this->detail]),
                 'from' => $this->ip === null || $this->ip === ''
                     ? __('mail.security.from_unknown')
                     : __('mail.security.from_ip', ['ip' => $this->ip]),

@@ -5,13 +5,16 @@ use App\Http\Locale;
 use App\Http\Middleware\Authenticate;
 use App\Http\Middleware\RefuseDebugInProduction;
 use App\Http\Middleware\RequireStepUp;
+use App\Http\Middleware\RequireTokenAbility;
 use App\Http\Middleware\SecurityHeaders;
 use App\Http\Middleware\SetLocale;
 use App\Http\Middleware\ValidateCsrfToken;
 use App\Http\Problem;
+use App\MailServer\Exceptions\ApiTokensDisabled;
 use App\MailServer\Exceptions\ClaimRefused;
 use App\MailServer\Exceptions\Conflict;
 use App\MailServer\Exceptions\DomainLimitExceeded;
+use App\MailServer\Exceptions\ForwardingSensitive;
 use App\MailServer\Exceptions\InvitationInvalid;
 use App\MailServer\Exceptions\SchemaExtensionMissing;
 use App\MailServer\Exceptions\SelfServiceDisabled;
@@ -46,13 +49,14 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->authenticateSessions();
         // Routes that need a fresh password or code (POST /auth/confirm-password) answer 423 without one.
         // `auth` also ends a portal session whose mailbox is gone or disabled (App\Http\Middleware\Authenticate).
-        $middleware->alias(['step-up' => RequireStepUp::class, 'auth' => Authenticate::class]);
+        // `token-can:<ability>` guards the API token routes (routes/token.php).
+        $middleware->alias(['step-up' => RequireStepUp::class, 'auth' => Authenticate::class, 'token-can' => RequireTokenAbility::class]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request) => $request->is('api/*') || $request->expectsJson(),
         );
-        $exceptions->dontReport([PasskeyRefused::class, Conflict::class, ClaimRefused::class, DomainLimitExceeded::class, InvitationInvalid::class, SelfServiceDisabled::class]);
+        $exceptions->dontReport([PasskeyRefused::class, Conflict::class, ClaimRefused::class, DomainLimitExceeded::class, InvitationInvalid::class, SelfServiceDisabled::class, ApiTokensDisabled::class, ForwardingSensitive::class]);
 
         // Laravel has already turned model-not-found, authorization and token-mismatch
         // exceptions into HttpExceptions by the time this runs.
@@ -76,6 +80,9 @@ return Application::configure(basePath: dirname(__DIR__))
                     'validation_failed',
                     ['errors' => $e->errors()],
                 ),
+                // One answer, so it tells nobody which: the token is missing, unknown (its user was deleted, say),
+                // expired or revoked, its user is deactivated, or the setting no longer lets them have tokens.
+                $e instanceof AuthenticationException && in_array('token', $e->guards(), true) => Problem::response(401, 'Unauthorized', __('emailsquire.api_tokens.invalid'), 'token_invalid'),
                 $e instanceof AuthenticationException => Problem::response(401, 'Unauthorized', __('emailsquire.problem.unauthenticated'), 'unauthenticated'),
                 $e instanceof Conflict && $e->retryAfter !== null => Problem::response(409, 'Conflict', $e->getMessage(), $e->errorCode, ['retry_after' => $e->retryAfter])
                     ->header('Retry-After', (string) $e->retryAfter),
@@ -109,6 +116,8 @@ return Application::configure(basePath: dirname(__DIR__))
                     ['errors' => [$e->field => [$e->getMessage()]]],
                 ),
                 $e instanceof SelfServiceDisabled => Problem::response(403, 'Forbidden', __('emailsquire.portal.self_service_disabled'), 'self_service_disabled'),
+                $e instanceof ApiTokensDisabled => Problem::response(403, 'Forbidden', __('emailsquire.api_tokens.disabled'), 'api_tokens_disabled'),
+                $e instanceof ForwardingSensitive => Problem::response(403, 'Forbidden', __('emailsquire.api_tokens.forwarding_sensitive'), 'forwarding_sensitive'),
                 $e instanceof InvitationInvalid => Problem::response(410, 'Gone', $e->detail(), 'invitation_invalid', ['state' => $e->state]),
                 $e instanceof HttpResponseException => $e->getResponse(),
                 $e instanceof HttpExceptionInterface => Problem::fromHttpException($e),

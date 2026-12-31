@@ -10,15 +10,15 @@ use Illuminate\Support\Str;
 /**
  * Recovery for a console user who lost their authenticator app or passkeys and the recovery codes. A
  * setup link (`create-admin --reset`) alone can't get them in: a user with a second factor still has to
- * pass the challenge after it. Turns off confirmed two-factor and deletes every passkey
- * (TwoFactorAccount::reset()).
+ * pass the challenge after it. Turns off confirmed two-factor, deletes every passkey and revokes the
+ * user's API tokens (TwoFactorAccount::reset()).
  */
 class ResetTwoFactorCommand extends Command
 {
     protected $signature = 'emailsquire:reset-two-factor
         {email : The console user\'s email address}';
 
-    protected $description = 'Turn off a console user\'s two-factor authentication and delete their passkeys (they lost them and the recovery codes)';
+    protected $description = 'Turn off a console user\'s two-factor authentication, delete their passkeys and revoke their API tokens (they lost their factors and the recovery codes)';
 
     public function handle(TwoFactorAccount $account): int
     {
@@ -37,7 +37,7 @@ class ResetTwoFactorCommand extends Command
             return self::FAILURE;
         }
 
-        $this->line("Two-factor authentication is off and the passkeys are deleted for {$email}; they can sign in with their password and set it up again.");
+        $this->line("Two-factor authentication is off, and the passkeys are deleted and the API tokens revoked for {$email}; they can sign in with their password and set it up again.");
 
         return self::SUCCESS;
     }

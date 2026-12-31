@@ -197,6 +197,14 @@ describe('DashboardPage', () => {
         expect(screen.getByRole('link', { name: 'Open activity log →' })).toHaveAttribute('href', '/activity');
     });
 
+    it('names the API token beside the actor of a change it made', async () => {
+        const [first] = dashboard().recent_activity;
+        route(dashboard({ recent_activity: [{ ...first, via_token: 'Laptop with a very long name that has to wrap' }] }));
+        renderPage();
+        expect(await screen.findByText('Markus (with token Laptop with a very long name that has to wrap)')).toBeInTheDocument();
+        expect(screen.getByText('deleted mailbox old@example.org', { exact: false })).toBeInTheDocument();
+    });
+
     it('shows empty states', async () => {
         route(dashboard({ near_full: { count: 0, items: [] }, recent_activity: [] }));
         renderPage();

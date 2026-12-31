@@ -19,6 +19,7 @@ const ME = {
     two_factor_required: false,
     second_factor: false,
     passkeys: 0,
+    capabilities: { schema_extension: { receiving: false, sendonly: false }, catch_all: false, api_tokens: false },
 };
 const ME_ON = { ...ME, second_factor: true, two_factor: { enabled: true, confirmed: true, recovery_codes_left: 8 } };
 const SECRET = 'JBSWY3DPEHPK3PXP';
@@ -166,6 +167,7 @@ describe('ProfilePage', () => {
     it('changes the password, clears the fields and toasts', async () => {
         const { user } = setup();
         on('PUT /me/password', noContent());
+        expect(screen.getByRole('region', { name: 'Password' })).toHaveTextContent('This also revokes your API tokens.');
         await user.type(screen.getByLabelText('Current password'), 'old-password-123');
         await user.type(screen.getByLabelText('New password'), 'Correct-Horse-Battery-9');
         await user.type(screen.getByLabelText('Confirm new password'), 'Correct-Horse-Battery-9');
@@ -182,6 +184,7 @@ describe('ProfilePage', () => {
         await user.click(screen.getByRole('button', { name: 'Sign out everywhere' }));
         const dialog = await screen.findByRole('dialog', { name: 'Sign out everywhere?' });
         expect(calls()).not.toContain('POST /auth/logout-all');
+        expect(dialog).toHaveTextContent('This also revokes your API tokens.');
         await user.click(within(dialog).getByRole('button', { name: 'Sign out everywhere' }));
 
         expect(await screen.findByText('Signed out everywhere else. This browser stays signed in.')).toBeInTheDocument();
@@ -409,7 +412,7 @@ describe('ProfilePage', () => {
 
     it('renders in Finnish', async () => {
         await setLocale('fi');
-        setup({ ...ME, locale: 'fi', two_factor_required: true });
+        const { user } = setup({ ...ME, locale: 'fi', two_factor_required: true });
         expect(screen.getByRole('heading', { name: 'Profiili' })).toBeInTheDocument();
         expect(screen.getByLabelText('Nimi')).toHaveValue('Anna Admin');
         expect(screen.getByLabelText('Kieli')).toHaveValue('fi');
@@ -419,5 +422,8 @@ describe('ProfilePage', () => {
         expect(screen.getByRole('button', { name: 'Ota käyttöön' })).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Kirjaudu ulos kaikkialta' })).toBeInTheDocument();
         expect(screen.getByText('Ota kaksivaiheinen tunnistautuminen käyttöön jatkaaksesi.')).toBeInTheDocument();
+        expect(screen.getByRole('region', { name: 'Salasana' })).toHaveTextContent('Samalla API-tunnuksesi poistetaan käytöstä.');
+        await user.click(screen.getByRole('button', { name: 'Kirjaudu ulos kaikkialta' }));
+        expect(await screen.findByRole('dialog')).toHaveTextContent('Samalla API-tunnuksesi poistetaan käytöstä.');
     });
 });

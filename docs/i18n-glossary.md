@@ -74,6 +74,13 @@ Style: plain, polite and concise. Address the reader as "sinä" (second person s
 | passkey | pääsyavain | A WebAuthn credential (a device's fingerprint, face or PIN) that signs in to the console. Plural "pääsyavaimet"; "pääsyavaimen", "pääsyavainta" ("enintään 10 pääsyavainta"). Activity: "lisäsi pääsyavaimen käyttäjälle …", "poisti käyttäjän … pääsyavaimen", "nimesi uudelleen käyttäjän … pääsyavaimen". |
 | passkey name | pääsyavaimen nimi | A plain-text device label chosen by you, such as "Puhelimeni". |
 | use your passkey | käytä pääsyavaintasi | The two-factor sign-in button; singular "sinä" style. Step-up: "Käytä pääsyavainta"; passwordless sign-in: "Kirjaudu pääsyavaimella". |
+| API token | API-tunnus | A limited bearer token of a console user for scripts and agents. Inflects "API-tunnuksen", "API-tunnuksia". Activity: "loi API-tunnuksen …", "poisti API-tunnuksen … käytöstä"; beside the actor of a change made with one: "Sinä (tunnuksella Laptop) loit …". The name is free text and is not inflected. |
+| permission (of an API token) | API-tunnuksen oikeus | What a token may do; the ability's name stays in English: "Tällä API-tunnuksella ei ole oikeutta “mailboxes”." Not "käyttöoikeus", which is access to a domain. |
+| permission names (of an API token) | Lukeminen, Postilaatikot, Edelleenlähetys, Arkaluonteinen edelleenlähetys, Verkkotunnukset, Estetyt osoitteet | The labels of `read`, `mailboxes`, `forwarding`, `forwarding:sensitive`, `domains` and `blocked` on My profile. The server's messages quote the ability's own name. |
+| revoke (an API token) | poista käytöstä | Ends a token for good: "Poistetaanko API-tunnus käytöstä?", "API-tunnus poistettu käytöstä." An invitation is "peruttu" instead. |
+| turned off (API tokens, for an account) | ei käytössä | The server's setting doesn't cover the user: "API-tunnukset eivät ole käytössä tililläsi tällä palvelimella …". Not "poistettu käytöstä", which means revoked. |
+| expires (an API token) | vanhenee | "Vanhenee: 8.10.2026", "Vanhenee pian: …", "Vanhentunut: …". The choice of 30, 90 or 365 days is "Voimassaoloaika". |
+| script / AI agent | skripti / tekoälyagentti | What uses an API token: "Anna skriptien ja tekoälyagenttien käyttää EmailSquirea puolestasi." |
 | last used (a passkey) | viimeksi käytetty | The passkey list's date label. A never-used passkey: "Ei koskaan". |
 | way to use two-factor (TOTP or a passkey) | tunnistautumistapa | The last-factor refusal: "… et voi poistaa viimeistä tunnistautumistapaasi." |
 | copied (cloned) passkey | kopioitu pääsyavain | A passkey whose signature counter didn't go up; the app turns it off ("poistettiin käytöstä"). |

@@ -10,6 +10,7 @@ use App\Doctor\Checks\PasswordSchemes;
 use App\Doctor\Doctor;
 use App\Doctor\Status;
 use App\MailServer\GuideSchema;
+use App\Models\ApiToken;
 use App\Models\User;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -321,6 +322,26 @@ it('app.orphans reports pinned domains for a missing domain', function () {
     expect($result->status)->toBe(Status::Warn)
         ->and($result->items)->toHaveCount(1)
         ->and($result->items[0])->toContain('pinned_domains')->toContain('gone.test');
+});
+
+it('app.orphans reports the domains of API tokens that are gone or renamed', function () {
+    GuideFixture::load('trixie');
+
+    $token = ApiToken::factory()->create(['user_id' => User::factory()->create()->id, 'all_domains' => false]);
+    $other = ApiToken::factory()->create(['user_id' => $token->user_id, 'all_domains' => false]);
+    DB::table('api_token_domains')->insert([
+        ['id' => 501, 'api_token_id' => $token->id, 'domain_id' => 999, 'domain_name' => 'gone.test'],
+        ['id' => 502, 'api_token_id' => $token->id, 'domain_id' => 10, 'domain_name' => 'example.org'],
+        ['id' => 503, 'api_token_id' => $other->id, 'domain_id' => 10, 'domain_name' => 'renamed.test'],
+    ]);
+
+    $result = doctorResultsById()['app.orphans'];
+
+    expect($result->status)->toBe(Status::Warn)
+        ->and($result->items)->toBe([
+            'api_token_domains 501: domain_id 999 (gone.test) no longer exists',
+            'api_token_domains 503: domain_id 10 is now example.org, not renamed.test',
+        ]);
 });
 
 it('app.orphans reports mailbox usage for a missing mailbox', function () {

@@ -175,7 +175,7 @@ it('audits user.invited with the role and no token or hash anywhere in the row',
         'object_key' => 'newbie@example.net', 'domain_name' => 'inv.org', 'changes' => ['role' => 'viewer'],
     ]);
     $row = json_encode(DB::table('audit_log')->where('id', $audit->id)->first());
-    expect($row)->not->toContain($token)->not->toContain(hash('sha256', $token))->not->toMatch('/"[^"]*(token|hash)[^"]*":/i');
+    expect($row)->not->toContain($token)->not->toContain(hash('sha256', $token))->not->toMatch('/"(?!api_token_(id|name)")[^"]*(token|hash)[^"]*":/i');
 });
 
 it('sends the mail in the invitation language: a Finnish invitation has the Finnish subject', function () {

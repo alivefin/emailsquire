@@ -11,6 +11,7 @@ use App\MailServer\MailboxSessions;
 use App\MailServer\Models\Alias;
 use App\MailServer\Models\Domain;
 use App\MailServer\Models\Mailbox;
+use App\Models\ApiTokenDomain;
 use App\Models\DisabledMailbox;
 use App\Models\DomainDkim;
 use App\Models\DomainDnsCheck;
@@ -97,6 +98,8 @@ class DomainRepository
             PinnedDomain::query()->where('domain_id', $id)->delete();
             // Nobody keeps a role on a domain that is gone, nor on a later one that might reuse its id.
             DomainGrant::query()->where('domain_id', $id)->delete();
+            // Nor does an API token keep it. One that loses its last domain reaches nothing: `all_domains` stays false.
+            ApiTokenDomain::query()->where('domain_id', $id)->delete();
             // Its open invitations die with it (their links answer `revoked`); the domain.delete row records why.
             Invitation::query()->where('domain_id', $id)->whereNull('accepted_at')->whereNull('revoked_at')->update(['revoked_at' => now()]);
             DomainSetting::query()->where('domain_id', $id)->delete();

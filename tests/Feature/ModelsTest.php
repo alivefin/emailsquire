@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\ApiToken;
 use App\Models\AuditEntry;
 use App\Models\DisabledMailbox;
 use App\Models\MailboxSetting;
@@ -40,4 +41,23 @@ it('casts the user admin flag and timestamps', function () {
         ->and($user->fresh()->password_set_at)->toBeInstanceOf(DateTimeInterface::class)
         ->and($user->fresh()->last_login_at)->toBeNull()
         ->and($user->fresh()->toArray())->not->toHaveKeys(['password', 'remember_token']);
+});
+
+test('an API token is live until it expires or is revoked', function () {
+    $token = ApiToken::factory()->create(['expires_at' => now()->addMinute()]);
+    expect($token->isLive())->toBeTrue();
+    $this->travel(61)->seconds();
+    expect($token->isLive())->toBeFalse();
+    expect(ApiToken::factory()->create(['revoked_at' => now()])->isLive())->toBeFalse();
+});
+
+test('an API token can only do what its abilities say, and always read', function () {
+    $token = ApiToken::factory()->create(['abilities' => ['read', 'mailboxes']]);
+
+    expect($token->can('read'))->toBeTrue()
+        ->and($token->can('mailboxes'))->toBeTrue()
+        ->and($token->can('forwarding'))->toBeFalse()
+        ->and(ApiToken::factory()->create(['abilities' => []])->can('read'))->toBeTrue()
+        ->and(ApiToken::ABILITIES)->toBe(['read', 'mailboxes', 'forwarding', 'forwarding:sensitive', 'domains', 'blocked'])
+        ->and($token->toArray())->not->toHaveKey('token_hash');
 });

@@ -28,6 +28,7 @@
         "title": "Viimeisimmät tapahtumat",
         "empty": "Ei vielä tapahtumia",
         "openLog": "Avaa tapahtumaloki →",
+        "viaToken": "{{actor}} (tunnuksella {{token}})",
         "actor": {
             "you": "Sinä",
             "cli": "Komentorivi",
@@ -102,6 +103,10 @@
         "userPasskeyRenamed_you": "nimesit uudelleen käyttäjän {{object}} pääsyavaimen",
         "userSessionsRevoked": "kirjasi käyttäjän {{object}} ulos kaikkialta muualta",
         "userSessionsRevoked_you": "kirjasit käyttäjän {{object}} ulos kaikkialta muualta",
+        "apiTokenCreated": "loi API-tunnuksen {{name}}",
+        "apiTokenCreated_you": "loit API-tunnuksen {{name}}",
+        "apiTokenRevoked": "poisti API-tunnuksen {{name}} käytöstä",
+        "apiTokenRevoked_you": "poistit API-tunnuksen {{name}} käytöstä",
         "userInvited": "kutsui osoitteen {{object}} verkkotunnukselle {{domain}} {{role}}",
         "userInvited_you": "kutsuit osoitteen {{object}} verkkotunnukselle {{domain}} {{role}}",
         "userInvitedServer": "kutsui osoitteen {{object}} palvelimen ylläpitäjäksi",

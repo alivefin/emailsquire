@@ -31,6 +31,21 @@ describe('activityText in Finnish', () => {
     });
 
     it.each([
+        ['you', 'You', 'Sinä (tunnuksella Laptop)'],
+        ['user', 'Bob Other', 'Bob Other (tunnuksella Laptop)'],
+        ['deleted_user', 'Deleted user', 'Poistettu käyttäjä (tunnuksella Laptop)'],
+    ] as const)('names the token after the %s actor in Finnish', async (actor_kind, actor_name, expected) => {
+        await setLocale('fi');
+        expect(actorLabel({ actor_kind, actor_name, via_token: 'Laptop' })).toBe(expected);
+    });
+
+    it('names no token after an actor that has none, or when none was used', async () => {
+        await setLocale('fi');
+        expect(actorLabel({ actor_kind: 'user', actor_name: 'Bob Other', via_token: null })).toBe('Bob Other');
+        expect(actorLabel({ actor_kind: 'cli', actor_name: 'Command line', via_token: 'Laptop' })).toBe('Komentorivi');
+    });
+
+    it.each([
         ['user.password_changed', 'vaihtoi käyttäjän anna@example.org salasanan', 'vaihdoit käyttäjän anna@example.org salasanan'],
         ['user.password_reset', 'nollasi käyttäjän anna@example.org salasanan palautuslinkillä', 'nollasit käyttäjän anna@example.org salasanan palautuslinkillä'],
         ['user.two_factor_enabled', 'otti käyttäjän anna@example.org kaksivaiheisen tunnistautumisen käyttöön', 'otit käyttäjän anna@example.org kaksivaiheisen tunnistautumisen käyttöön'],
@@ -58,6 +73,8 @@ describe('activityText in Finnish', () => {
     });
 
     it.each([
+        ['api_token.created', { object_key: B, domain_name: null, changes: { name: 'Kannettava' } }, 'loi API-tunnuksen Kannettava', 'loit API-tunnuksen Kannettava'],
+        ['api_token.revoked', { object_key: B, domain_name: null, changes: { name: 'Kannettava', reason: 'user' } }, 'poisti API-tunnuksen Kannettava käytöstä', 'poistit API-tunnuksen Kannettava käytöstä'],
         ['user.invited', { object_key: B, domain_name: D, changes: { role: 'manager' } }, 'kutsui osoitteen bob@example.org verkkotunnukselle example.org hallinnoijaksi', 'kutsuit osoitteen bob@example.org verkkotunnukselle example.org hallinnoijaksi'],
         ['user.invited', { object_key: B, domain_name: null, changes: { role: 'server_admin' } }, 'kutsui osoitteen bob@example.org palvelimen ylläpitäjäksi', 'kutsuit osoitteen bob@example.org palvelimen ylläpitäjäksi'],
         ['invitation.resent', { object_key: B, domain_name: D, changes: { role: 'viewer' } }, 'lähetti kutsun uudelleen osoitteeseen bob@example.org', 'lähetit kutsun uudelleen osoitteeseen bob@example.org'],

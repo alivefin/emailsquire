@@ -20,6 +20,7 @@ final class AppOrphans extends BaseCheck
     /** table => [row label column, SQL for the domain name the row expects] */
     private const TABLES = [
         'domain_grants' => ['id', 'r.domain_name'],
+        'api_token_domains' => ['id', 'r.domain_name'],
         'domain_settings' => ['domain_id', 'r.domain_name'],
         'mailbox_settings' => ['mailbox_email', "SUBSTRING_INDEX(r.mailbox_email, '@', -1)"],
         'invitations' => ['id', 'r.domain_name'],

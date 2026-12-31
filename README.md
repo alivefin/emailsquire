@@ -2,7 +2,7 @@
 
 EmailSquire is a Laravel 13 / PHP 8.4 admin console with a React SPA for an existing mail server built with the workaround.org ISPmail guide, Debian Trixie edition: Postfix, Dovecot 2.4, MariaDB and rspamd.
 
-You can manage domains, mailboxes, passwords, quotas, forwarding, aliases, catch-all forwarding and blocked addresses. The console also manages domain access, invitations, DKIM keys and DNS checks, and records changes in an audit log. Mailbox owners can change their password and manage forwarding and aliases when their domain allows it. Console accounts support TOTP and passkeys.
+You can manage domains, mailboxes, passwords, quotas, forwarding, aliases, catch-all forwarding and blocked addresses. The console also manages domain access, invitations, DKIM keys and DNS checks, and records changes in an audit log. Mailbox owners can change their password and manage forwarding and aliases when their domain allows it. Console accounts support TOTP and passkeys. Server admins, and other console users if the server's settings allow it, can create limited API tokens for scripts and AI agents; [clients/agent](clients/agent/README.md) has a skill for Claude Code and Codex with a small command-line client.
 
 Run EmailSquire on the mail server itself. You need PHP 8.4 with FPM, CLI, MySQL, intl, mbstring, XML and curl support, its own Apache HTTPS virtual host, and systemd. The ISPmail server already runs Apache with certbot; EmailSquire uses a dedicated FPM master while Roundcube keeps mod_php. Builds use Composer 2 and Node.js 22.12 or later in the 22 series with npm; production uses built assets and production PHP dependencies.
 

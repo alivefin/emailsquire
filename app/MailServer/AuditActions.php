@@ -75,6 +75,8 @@ final class AuditActions
             'user.passkey_added',
             'user.passkey_removed',
             'user.passkey_renamed',
+            'api_token.created',
+            'api_token.revoked',
             'admin.create',
             'admin.setup',
         ],
@@ -82,7 +84,7 @@ final class AuditActions
 
     /**
      * The core actions people with a limited DomainScope may read: every core action except `admin.*`,
-     * `maildir.*` and `user.*` other than `user.invited`. An allowlist, so what a module records (loaded,
+     * `maildir.*`, `api_token.*` and `user.*` other than `user.invited`. An allowlist, so what a module records (loaded,
      * unloaded or undeclared) is never in it.
      *
      * @return list<string>
@@ -93,6 +95,7 @@ final class AuditActions
             array_merge(...array_values(self::GROUPS)),
             fn (string $action): bool => ! (str_starts_with($action, 'admin.')
                 || str_starts_with($action, 'maildir.')
+                || str_starts_with($action, 'api_token.')
                 || (str_starts_with($action, 'user.') && $action !== 'user.invited')),
         ));
     }

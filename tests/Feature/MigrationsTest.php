@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\ApiToken;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -10,7 +11,7 @@ it('creates every app table', function () {
         'users', 'domain_grants', 'invitations', 'domain_settings', 'mailbox_settings',
         'disabled_mailboxes', 'blocked_addresses', 'helper_tasks', 'audit_log',
         'sessions', 'cache', 'jobs', 'failed_jobs', 'password_reset_tokens', 'admin_setup_tokens',
-        'domain_dkim', 'domain_dns_checks', 'passkeys',
+        'domain_dkim', 'domain_dns_checks', 'passkeys', 'api_tokens', 'api_token_domains',
     ];
 
     foreach ($tables as $table) {
@@ -81,4 +82,49 @@ it('creates domain_dkim with one row per selector of a domain, and domain_dns_ch
     expect($unique)->not->toBeNull()
         ->and($primary['columns'])->toBe(['domain_id'])
         ->and(collect(Schema::getColumns('domain_dkim'))->firstWhere('name', 'txt')['type'])->toBe('text');
+});
+
+it('creates api_tokens and api_token_domains, and the token columns on audit_log', function () {
+    expect(Schema::hasColumns('api_tokens', [
+        'id', 'user_id', 'name', 'token_hash', 'last_four', 'abilities', 'all_domains',
+        'expires_at', 'last_used_at', 'last_used_ip', 'revoked_at', 'created_at', 'updated_at',
+    ]))->toBeTrue()
+        ->and(Schema::hasColumns('api_token_domains', ['id', 'api_token_id', 'domain_id', 'domain_name']))->toBeTrue()
+        ->and(Schema::hasColumn('api_token_domains', 'created_at'))->toBeFalse();
+
+    $column = fn (string $table, string $name) => collect(Schema::getColumns($table))->firstWhere('name', $name);
+    $type = fn (string $table, string $name) => preg_replace(
+        '/^(tinyint|smallint|int|bigint)\(\d+\)/', '$1', $column($table, $name)['type'],
+    );
+
+    expect($type('api_tokens', 'name'))->toBe('varchar(60)')
+        ->and($type('api_tokens', 'token_hash'))->toBe('char(64)')
+        ->and($type('api_tokens', 'last_four'))->toBe('char(4)')
+        ->and($type('api_tokens', 'last_used_ip'))->toBe('varchar(45)')
+        ->and($column('api_tokens', 'last_used_at')['nullable'])->toBeTrue()
+        ->and($column('api_tokens', 'last_used_ip')['nullable'])->toBeTrue()
+        ->and($column('api_tokens', 'revoked_at')['nullable'])->toBeTrue()
+        ->and($type('api_token_domains', 'domain_id'))->toBe('int')
+        ->and($type('api_token_domains', 'domain_name'))->toBe('varchar(50)')
+        ->and($type('audit_log', 'api_token_id'))->toBe('bigint unsigned')
+        ->and($column('audit_log', 'api_token_id')['nullable'])->toBeTrue()
+        ->and($type('audit_log', 'api_token_name'))->toBe('varchar(60)')
+        ->and($column('audit_log', 'api_token_name')['nullable'])->toBeTrue();
+
+    $hash = collect(Schema::getIndexes('api_tokens'))->first(fn ($i) => $i['unique'] && $i['columns'] === ['token_hash']);
+    $pair = collect(Schema::getIndexes('api_token_domains'))->first(fn ($i) => $i['unique'] && $i['columns'] === ['api_token_id', 'domain_id']);
+
+    expect($hash)->not->toBeNull()
+        ->and($pair)->not->toBeNull()
+        ->and(collect(Schema::getForeignKeys('audit_log'))->where('columns', ['api_token_id']))->toBeEmpty();
+});
+
+it('deletes a user\'s tokens and their domains with the user', function () {
+    $token = ApiToken::factory()->create(['all_domains' => false]);
+    $token->domains()->create(['domain_id' => 10, 'domain_name' => 'example.org']);
+
+    $token->user->delete();
+
+    expect(DB::table('api_tokens')->count())->toBe(0)
+        ->and(DB::table('api_token_domains')->count())->toBe(0);
 });

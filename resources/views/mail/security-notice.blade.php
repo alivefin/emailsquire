@@ -3,6 +3,10 @@
 
 {{ $what }}
 
+@if ($detail !== null)
+<x-mail::literal :value="$detail" />
+
+@endif
 {{ __('mail.security.when', ['time' => $time]) }}
 
 {{ $from }}

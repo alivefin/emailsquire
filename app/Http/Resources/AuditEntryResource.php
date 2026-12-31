@@ -82,6 +82,8 @@ class AuditEntryResource extends JsonResource
             'actor_kind' => $kind,
             /** @var string The user's name, or the mailbox's address; an English label for the other kinds. */
             'actor_name' => $name,
+            /** @var string|null The name of the API token the change was made with; null for none. */
+            'via_token' => $e->api_token_name,
             /** @var string */
             'action' => $e->action,
             /** @var string */

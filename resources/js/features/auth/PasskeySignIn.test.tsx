@@ -18,7 +18,7 @@ vi.mock('../../api/client', () => ({
 const ME = {
     id: 1, name: 'Anna', email: 'anna@example.org', is_server_admin: true, locale: 'en', second_factor: true,
     passkeys: 1, two_factor: { enabled: false, confirmed: false, recovery_codes_left: 8 }, two_factor_required: true,
-    capabilities: { schema_extension: { receiving: true, sendonly: true }, catch_all: true },
+    capabilities: { schema_extension: { receiving: true, sendonly: true }, catch_all: true, api_tokens: false },
 };
 const routes = [{ path: '/signin', element: <SignInPage /> }, { path: '/setup/:token', element: <SetupPage /> }];
 let credentials: ReturnType<typeof mockWebAuthn>;

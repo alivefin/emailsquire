@@ -99,10 +99,10 @@
         },
         "roleDialog": {
             "promoteTitle": "Make {{name}} a server admin?",
-            "promoteBody": "{{name}} will see every domain and manage users. Their domain roles are removed, and they are signed out everywhere.",
+            "promoteBody": "{{name}} will see every domain and manage users. Their domain roles are removed, they are signed out everywhere, and their API tokens are revoked.",
             "promote": "Make server admin",
             "demoteTitle": "Remove {{name}}'s server admin role?",
-            "demoteBody": "{{name}} will see no domains until you add some below, and is signed out everywhere.",
+            "demoteBody": "{{name}} will see no domains until you add some below. They are also signed out everywhere, and their API tokens are revoked.",
             "demote": "Remove server admin",
             "promoted": "{{name}} is now a server admin.",
             "demoted": "{{name}} is no longer a server admin.",
@@ -117,7 +117,7 @@
         },
         "statusDialog": {
             "deactivateTitle": "Deactivate {{name}}?",
-            "deactivateBody": "This signs them out everywhere. They can't sign in until you reactivate them. Their domain roles are kept.",
+            "deactivateBody": "This signs them out everywhere and revokes their API tokens. They can't sign in until you reactivate them. Their domain roles are kept.",
             "deactivate": "Deactivate",
             "reactivateTitle": "Reactivate {{name}}?",
             "reactivateBody": "{{name}} can sign in again, with the domain roles they had.",

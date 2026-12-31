@@ -33,7 +33,7 @@ class MailboxResource extends JsonResource
             'usage_checked_at' => $r['usage_checked_at'],
             /** @var int */
             'forwarding_count' => $r['forwarding_count'],
-            /** @var bool|null `false` while the mailbox's mail is refused; null when the server lacks the optional `enabled` column (backend plan section 10) */
+            /** @var bool|null `false` while the mailbox's mail is refused; null when the server lacks the optional `enabled` column */
             'receiving' => $r['receiving'] ?? null,
             /** @var bool|null `true` for a mailbox that sends but receives nothing; null when the server lacks the optional `sendonly` column */
             'sendonly' => $r['sendonly'] ?? null,

@@ -49,6 +49,11 @@ return [
             'driver' => 'session',
             'provider' => 'mailboxes',
         ],
+        // API tokens of console users (App\Auth\ApiTokenGuard, registered in AppServiceProvider): no
+        // session, and only the /api/v1/token/* routes take it.
+        'token' => [
+            'driver' => 'api-token',
+        ],
     ],
 
     /*

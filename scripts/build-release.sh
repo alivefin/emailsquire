@@ -45,7 +45,7 @@ test -f "$work/scripts/emailsquire-setup"
         npm ci
         npm run build
     fi
-    rm -rf node_modules packages tests docs docker .github compose.yml phpunit.xml phpstan.neon psalm.xml pint.json AGENTS.md CLAUDE.md \
+    rm -rf node_modules packages clients tests docs docker .github compose.yml phpunit.xml phpstan.neon psalm.xml pint.json AGENTS.md CLAUDE.md \
         .env.e2e playwright.config.ts vitest.config.ts
 )
 

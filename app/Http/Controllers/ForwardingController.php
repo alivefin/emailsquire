@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Auth\CurrentApiToken;
+use App\Auth\DomainScope;
 use App\Http\Requests\PutForwardingRequest;
 use App\Http\Resources\ForwardingResource;
 use App\MailServer\Address\AddressNormalizer;
@@ -56,14 +58,14 @@ class ForwardingController extends Controller
         $scope = $this->domainScope($request);
         $created = $list->find($scope, $domain, $source->address()) === null;
 
-        $aliases->replace($domain, $source, $request->targets(), $request->keepCopy(), $request->redirectMailbox());
+        $aliases->replace($domain, $source, $request->targets(), $request->keepCopy(), $request->redirectMailbox(), $this->reach($request));
 
         $row = $list->find($scope, $domain, $source->address()) ?? abort(404);
 
         return (new ForwardingResource($row))->response()->setStatusCode($created ? 201 : 200);
     }
 
-    public function destroy(Domain $domain, string $local, AddressNormalizer $normalizer, AliasRepository $aliases): Response
+    public function destroy(Request $request, Domain $domain, string $local, AddressNormalizer $normalizer, AliasRepository $aliases): Response
     {
         try {
             $address = $normalizer->addressIn($local, $normalizer->domain($domain->name));
@@ -71,9 +73,20 @@ class ForwardingController extends Controller
             abort(404);
         }
 
-        $aliases->remove($domain, $address->local);
+        $aliases->remove($domain, $address->local, $this->reach($request));
 
         return response()->noContent();
+    }
+
+    /**
+     * What limits this change (AliasRepository::replace()): the domains an API token without
+     * `forwarding:sensitive` reaches; null, no limit, for a console session and a token that has it.
+     */
+    private function reach(Request $request): ?DomainScope
+    {
+        $token = app(CurrentApiToken::class)->get();
+
+        return $token === null || $token->can('forwarding:sensitive') ? null : $this->domainScope($request);
     }
 
     /** The `target` filter as a normalised address; an empty or invalid one means no filter. */

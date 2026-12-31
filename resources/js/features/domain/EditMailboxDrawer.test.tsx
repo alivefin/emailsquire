@@ -48,7 +48,7 @@ function server() {
             if (path === '/domains/names') return Promise.resolve({ data: NAMES.map((n) => ({ ...n, role: state.role ?? n.role })) });
             if (path === '/me') {
                 const ext = state.ext ?? { receiving: false, sendonly: false };
-                return Promise.resolve({ ...ME, capabilities: { schema_extension: ext, catch_all: false } });
+                return Promise.resolve({ ...ME, capabilities: { schema_extension: ext, catch_all: false, api_tokens: false } });
             }
             if (path.endsWith('/forwarding')) {
                 return Promise.resolve({ data: state.forwarding, meta: { page: 1, per_page: 200, total: state.forwarding.length, last_page: 1 } });

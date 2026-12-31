@@ -2,6 +2,7 @@
 
 namespace App\MailServer;
 
+use App\Auth\CurrentApiToken;
 use App\Auth\Mailbox\MailboxPrincipal;
 use App\Models\AuditEntry;
 use App\Models\User;
@@ -26,6 +27,9 @@ class AuditLog
      * as a user resetting their password with an emailed link; otherwise the signed-in user is. A
      * mailbox owner signed in to the portal acts as `mailbox`, keyed by the mailbox's stored address.
      *
+     * A change made with an API token is still its user's; the row also gets the token's id and a copy
+     * of its name, which outlives the token.
+     *
      * @param  array<string, mixed>  $changes
      */
     public function record(string $action, string $objectType, string $objectKey, ?string $domainName = null, array $changes = [], ?User $actor = null): void
@@ -49,10 +53,17 @@ class AuditLog
             $actorId = null;
         }
 
+        $token = app(CurrentApiToken::class)->get();
+        if (! $user instanceof User || $token?->user_id !== $user->id) {
+            $token = null;
+        }
+
         AuditEntry::create([
             'occurred_at' => now(),
             'actor_type' => $actorType,
             'actor_id' => $actorId,
+            'api_token_id' => $token?->id,
+            'api_token_name' => $token?->name,
             'ip' => request()->ip(),
             'action' => $action,
             'object_type' => $objectType,
